@@ -170,7 +170,8 @@ static int compare(bool time_projection = false) {
         M5LinearWeight fc1{M5_WEIGHT_BF16, latent, h, weight.p};
         M5LinearWeight fc2{M5_WEIGHT_BF16, h, latent, weight.p};
         auto latent_path = [&](unsigned first, unsigned n, bool single) {
-            native_w4_test_helper::TreeDispatch tiles(n == 8 ? 2 : 0);
+            // Widths 5..8 use the verifier's paired dispatch (one router launch + one top-k finalize).
+            native_w4_test_helper::TreeDispatch tiles(n > 4 ? 2 : 0);
             bf* y = (single ? zref.p : z.p) + first*latent;
             launch_linear_bf16(x.p + first*h, fc1, y, n, false, st);
             launch_linear_bf16(y, fc2, (single ? ref.p : out.p) + first*h, n, false, st);
@@ -222,7 +223,7 @@ static int compare(bool time_projection = false) {
         }
         CHECK(ids.upload() && rw.upload(), "top-10 routing");
         auto run = [&](unsigned t, unsigned n, bf* dst) {
-            native_w4_test_helper::TreeDispatch tiles(n == 8 ? 2 : 0);
+            native_w4_test_helper::TreeDispatch tiles(n > 4 ? 2 : 0);
             launch_m5_routed_experts(in.p + t*L, ex, ids.p + t*K, rw.p + t*K, dst + t*L,
                                      mid.p, acc.p, n, K, 16.f, st);
         };

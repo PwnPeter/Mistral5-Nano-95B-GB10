@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 796" width="960" height="796" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
   <title id="t">Mistral 5 Nano 95B on 1x NVIDIA DGX Spark GB10: 100% Native Engine vs Community Stacks</title>
-  <desc id="d">Cold prompt prefill on 1x GB10 (tok/s): This Engine (2 GHz cap, 51.2K) 7,021 (Native #1), PlusTen-AI v1.1.7 (32K) 5,756 (Native), SmallTide v0.4.4 Strict (8K) 4,838 (Native), SparkChonk 0.8 Strict (32K) 4,527 (Native), Nosia v10.3 INT4 (32K) 7,648 (Quant), Sparkles v3.23 NVFP4 (32K) 8,866 (Quant), spark.cu v11.0.3 NVFP4 (32K) 11,134 (Quant), SparkChonk 0.8.3 Spark (32K) 11,646 (Quant). Single-stream C1 decode on 1x GB10 (tok/s): This Engine (2 GHz cap) 65.3-69.8 server / 98.8-103.3 CLI code (Native #1), SmallTide v0.4.4 Strict 60.2-66.8 (Native), PlusTen-AI v1.1.7/1.2 55.7-65.6 (Native), SparkChonk 0.8 Strict 59.3-60.4 (Native), Stock Mistral vLLM 19.2-29.5 (Native), Nosia v10.3 INT4 93.5-93.9 (Quant), Sparkles v3.23 NVFP4 101.8-113.5 (Quant), spark.cu v11.0.3 NVFP4 94.5-121.8 (Quant).</desc>
+  <desc id="d">Cold prompt prefill on 1x GB10 (tok/s): This Engine (2 GHz cap, 51.2K) 7,009 (Native #1), PlusTen-AI v1.1.7 (32K) 5,756 (Native), SmallTide v0.4.4 Strict (8K) 4,838 (Native), SparkChonk 0.8 Strict (32K) 4,527 (Native), Nosia v10.3 INT4 (32K) 7,648 (Quant), Sparkles v3.23 NVFP4 (32K) 8,866 (Quant), spark.cu v11.0.3 NVFP4 (32K) 11,134 (Quant), SparkChonk 0.8.3 Spark (32K) 11,646 (Quant). Single-stream C1 decode on 1x GB10 (tok/s): This Engine (2 GHz cap) 62.5-74.1 server (74.9 pk) / 98.8-104.5 CLI code (Native #1), SmallTide v0.4.4 Strict 60.2-66.8 (Native), PlusTen-AI v1.1.7/1.2 55.7-65.6 (Native), SparkChonk 0.8 Strict 59.3-60.4 (Native), Stock Mistral vLLM 19.2-29.5 (Native), Nosia v10.3 INT4 93.5-93.9 (Quant), Sparkles v3.23 NVFP4 101.8-113.5 (Quant), spark.cu v11.0.3 NVFP4 94.5-121.8 (Quant).</desc>
   <defs>
     <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0" stop-color="#76B900"/>
@@ -63,8 +63,8 @@
   <line x1="676.5" y1="125" x2="676.5" y2="352" stroke="#30363d" stroke-dasharray="3 3"/>
 
   <text x="225" y="143.2" text-anchor="end" font-size="12" font-weight="700" fill="#f0f6fc">This Engine (2 GHz cap)</text>
-  <path d="M236 131h254.4a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-254.4z" fill="url(#hero)"/>
-  <text x="688" y="143.2" font-size="11.8" font-weight="700" fill="#f0f6fc">7,021 (51.2K)</text>
+  <path d="M236 131h254.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-254.0z" fill="url(#hero)"/>
+  <text x="688" y="143.2" font-size="11.8" font-weight="700" fill="#f0f6fc">7,009 (51.2K)</text>
   <rect x="844" y="129.5" width="76" height="19" rx="9.5" fill="#10b981"/>
   <text x="882" y="142.7" text-anchor="middle" font-size="10.2" font-weight="700" fill="#04130d">NATIVE #1</text>
 
@@ -132,9 +132,9 @@
   <line x1="676.5" y1="423" x2="676.5" y2="650" stroke="#30363d" stroke-dasharray="3 3"/>
 
   <text x="225" y="441.2" text-anchor="end" font-size="12" font-weight="700" fill="#f0f6fc">This Engine (2 GHz cap)</text>
-  <path d="M236 429h321.7a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-321.7z" fill="#34d399" fill-opacity="0.24" stroke="#34d399" stroke-opacity="0.65"/>
-  <path d="M236 429h216.4a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-216.4z" fill="url(#hero)"/>
-  <text x="688" y="441.2" font-size="11.5" font-weight="700" fill="#f0f6fc">65.3–69.8 · 103.3 CLI</text>
+  <path d="M236 429h325.4a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-325.4z" fill="#34d399" fill-opacity="0.24" stroke="#34d399" stroke-opacity="0.65"/>
+  <path d="M236 429h229.9a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-229.9z" fill="url(#hero)"/>
+  <text x="688" y="441.2" font-size="11.5" font-weight="700" fill="#f0f6fc">62.5–74.1 · 104.5 CLI</text>
   <rect x="844" y="427.5" width="76" height="19" rx="9.5" fill="#10b981"/>
   <text x="882" y="440.7" text-anchor="middle" font-size="10.2" font-weight="700" fill="#04130d">NATIVE #1</text>
 
@@ -198,16 +198,16 @@
   <text x="44" y="710" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">KEY TAKEAWAYS (VERIFIED 2026-12-29)</text>
 
   <text x="44" y="730" font-size="12.5" font-weight="700" fill="#34d399">#1 Native Prefill &amp; C8</text>
-  <text x="44" y="747" font-size="11.4" fill="#c9d1d9">7,021 PP (+22% vs PlusTen, +45% SmallTide)</text>
-  <text x="44" y="763" font-size="11.4" fill="#c9d1d9">236.8 C8 beats quantized Nosia INT4 (218.5)</text>
+  <text x="44" y="747" font-size="11.4" fill="#c9d1d9">7,009 PP (+22% vs PlusTen, +45% SmallTide)</text>
+  <text x="44" y="763" font-size="11.4" fill="#c9d1d9">236.7 C8 beats quantized Nosia INT4 (218.5)</text>
 
   <line x1="336.5" y1="720" x2="336.5" y2="766" stroke="#30363d"/>
   <text x="352" y="730" font-size="12.5" font-weight="700" fill="#fdba74">0.0% [THINK] Tax &amp; Exact</text>
-  <text x="352" y="747" font-size="11.4" fill="#c9d1d9">Deferred KV commit: 67.6 DF2 = 67.5 MTP</text>
+  <text x="352" y="747" font-size="11.4" fill="#c9d1d9">Deferred KV commit: 67.8 DF2 = 67.7 MTP</text>
   <text x="352" y="763" font-size="11.4" fill="#c9d1d9">4/4 EXACT_512 · 4/4 0.00000 logprob oracle</text>
 
   <line x1="636.5" y1="720" x2="636.5" y2="766" stroke="#30363d"/>
-  <text x="652" y="730" font-size="12.5" font-weight="700" fill="#fde047">Full-262K Spec &amp; Vision</text>
-  <text x="652" y="747" font-size="11.4" fill="#c9d1d9">98.8 DF2 Tree · 103.3 MTP code · 66.1 @ 100K</text>
-  <text x="652" y="763" font-size="11.4" fill="#c9d1d9">Pixtral BF16 active (0.53 s) · 0 spills</text>
+  <text x="652" y="730" font-size="12.5" font-weight="700" fill="#fde047">Paired 6-Row &amp; 100K C1/C4</text>
+  <text x="652" y="747" font-size="11.4" fill="#c9d1d9">74.1 med / 74.9 pk C1 · 69.3 @ 100K (PASS)</text>
+  <text x="652" y="763" font-size="11.4" fill="#c9d1d9">162.8 C4 · 104.5 MTP code · Pixtral 0.54 s</text>
 </svg>

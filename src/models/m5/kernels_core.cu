@@ -2718,7 +2718,7 @@ __global__ void __launch_bounds__(WARPS * 32) k_idx_wk_w_bf16_tm(
         X   += size_t(first) * cols;
         Y_k += size_t(first) * rows_k;
         Y_w += size_t(first) * rows_w;
-        T = NT;  // Launched only for complete width-four tiles.
+        T = NT;  // Launched only for two equal tiles.
     }
     __shared__ __align__(16) uint4 s_x[NT][32];
 
@@ -3245,7 +3245,7 @@ __global__ void __launch_bounds__(WARPS * 32) k_linear_mxfp8_t1(
  *   - Caller guarantees T % NT == 0, rows % ROWS_PER_W == 0, cols % 32 == 0, 32B-aligned W & 16B-aligned X,
  *     and m5_tm_smem_idx32_ok(rows, cols, T) (32-bit element indexing). */
 template <int WIDTH, int WARPS, int ROWS_PER_W, bool IS_LM_HEAD, bool FUSE_RELU2 = false>
-__global__ void __launch_bounds__(WARPS * 32, (ROWS_PER_W == 1 && WIDTH != 3 ? 5 : 4)) k_linear_mxfp8_tm_smem(
+__global__ void __launch_bounds__(WARPS * 32, (ROWS_PER_W == 1 && WIDTH != 3 && WIDTH != 6 ? 5 : 4)) k_linear_mxfp8_tm_smem(
     const __nv_bfloat16* __restrict__ X,
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ W_scale,
@@ -3254,11 +3254,10 @@ __global__ void __launch_bounds__(WARPS * 32, (ROWS_PER_W == 1 && WIDTH != 3 ? 5
     bool accumulate,
     float relu2_clamp = 0.0f)
 {
-    // WIDTH=8 uses the very same four-row FMA chain, but consecutive
-    // CTAs consume the same weight rows for the two halves of the tree.
-    // The usual WIDTH=2/3/4 kernels retain their original x-major grid.
-    constexpr bool PAIRED = WIDTH == 8;
-    constexpr int NT = PAIRED ? 4 : WIDTH;
+    // Two neighboring blocks share a weight tile through L2. Give
+    // Linear6 two complete triples, avoiding a second matrix traversal.
+    constexpr bool PAIRED = WIDTH == 6 || WIDTH == 8;
+    constexpr int NT = PAIRED ? WIDTH / 2 : WIDTH;
     constexpr uint32_t K_TILE_BLKS = 32u;
     constexpr uint32_t STRIDE      = 36u; /* 32 + 4 pad floats = 144B -> 0 LDS.128 bank conflicts */
     __shared__ __align__(16) float s_x[(uint32_t)NT * K_TILE_BLKS * STRIDE];
@@ -9192,19 +9191,21 @@ static bool try_launch_tree_mxfp8(const __nv_bfloat16* X, const M5LinearWeight& 
                                   void* Y, uint32_t T, bool two_rows, bool accumulate, float clamp,
                                   cudaStream_t stream) {
     if (T < 5u || T > 8u) return false;
-    // T=8: keep fast dim3(2, tiles) L2-paired k_linear_mxfp8_tm_smem<8> (measured 31.3 us vs 39.8 us
-    // for single-CTA T=8 at 3072x3072 on SM120 Blackwell due to 2x higher warp occupancy).
-    if (T == 8u) {
-        if (W.rows < 768u || !m5_tree_pair_tiles()) return false;
-        const uint32_t tiles = (W.rows + (two_rows ? 15u : 7u)) >> (two_rows ? 4u : 3u);
-        if (tiles > 65535u) return false;
-        auto* kernel = two_rows ? k_linear_mxfp8_tm_smem<8, 8, 2, FP32, FUSE_RELU2>
-                                : k_linear_mxfp8_tm_smem<8, 8, 1, FP32, FUSE_RELU2>;
+    // Keep the 32-element scale groups and the causal warp reduction
+    // unchanged. Adjacent CTAs process two groups of three or four tokens.
+    const uint32_t tiles = (W.rows + (two_rows ? 15u : 7u)) >> (two_rows ? 4u : 3u);
+    if ((T == 6u || T == 8u) && W.rows >= 768u && tiles <= 65535u && m5_tree_pair_tiles()) {
+        auto* kernel = T == 6u
+            ? (two_rows ? k_linear_mxfp8_tm_smem<6, 8, 2, FP32, FUSE_RELU2>
+                        : k_linear_mxfp8_tm_smem<6, 8, 1, FP32, FUSE_RELU2>)
+            : (two_rows ? k_linear_mxfp8_tm_smem<8, 8, 2, FP32, FUSE_RELU2>
+                        : k_linear_mxfp8_tm_smem<8, 8, 1, FP32, FUSE_RELU2>);
         m5_launch_pdl(kernel, dim3(2u, tiles), dim3(256u), 0, stream,
-                      X, static_cast<const uint8_t*>(W.data), W.scale, Y, 8u, W.rows, W.cols, accumulate, clamp);
+                      X, static_cast<const uint8_t*>(W.data), W.scale, Y, T, W.rows, W.cols, accumulate, clamp);
         return true;
     }
-    // T in {5, 6, 7} (e.g. Linear6 K=6): exact width-4 + tail chunks (0-ULP bit-exact to T=1).
+    if (T == 8u) return false;
+    // Odd widths, short matrices and the unpaired control use 4 + tail.
     const size_t y_elem = FP32 ? sizeof(float) : sizeof(__nv_bfloat16);
     auto* y_bytes = static_cast<uint8_t*>(Y);
     const uint32_t gx8  = (W.rows + 7u) >> 3;
@@ -9559,7 +9560,7 @@ void launch_idx_wk_w_bf16(
     uint32_t T,
     cudaStream_t stream)
 {
-    if (m5_causal_decode && T > 4u && !(m5_tree_verify && T == 8u)) {
+    if (m5_causal_decode && T > 4u && !(m5_tree_verify && (T == 6u || T == 8u))) {
         for (uint32_t t = 0; t < T; t += 4u)
             launch_idx_wk_w_bf16(X + t * W_k.cols, W_k, W_w, Y_k + t * W_k.rows,
                                  Y_w + t * W_w.rows, std::min(T - t, 4u), stream);
@@ -9592,6 +9593,11 @@ void launch_idx_wk_w_bf16(
     if (T == 1u) {
         m5_launch_pdl(k_idx_wk_w_bf16_t1<2>, dim3((total_rows + 1u) / 2u), dim3(64u), 0, stream,
             X, Wk_p, Ww_p, Y_k, Y_w, W_k.rows, W_w.rows, cols);
+        return;
+    }
+    if (T == 6u && m5_tree_verify) {
+        m5_launch_pdl(k_idx_wk_w_bf16_tm<3, 2, true>, dim3((total_rows + 1u) / 2u, 2u),
+            dim3(64u), 0, stream, X, Wk_p, Ww_p, Y_k, Y_w, T, W_k.rows, W_w.rows, cols);
         return;
     }
     if (T == 8u && m5_tree_verify) {

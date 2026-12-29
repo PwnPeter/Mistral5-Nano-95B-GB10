@@ -126,6 +126,11 @@ static int check_tree_tiles(const M5LinearWeight& gdp, const M5LinearWeight& q,
             if (got != ref) std::fprintf(stderr, "%s width %u differs at word %zu\n", names[kind], width,
                 size_t(std::mismatch(got.begin(), got.end(), ref.begin()).first - got.begin()));
             CHECK(got == ref, "one-row and tiled projections differ");
+            if (width == 6u) {
+                CHECK(cudaMemsetAsync(out, 0xff, words * 2, st) == cudaSuccess && body(2, width) &&
+                      cudaMemcpyAsync(got.data(), out, words * 2, cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+                      cudaStreamSynchronize(st) == cudaSuccess && got == ref, "paired Linear6 native projection");
+            }
         }
         if (bench && kind < 4) {
             std::array<std::vector<float>, 4> samples;

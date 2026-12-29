@@ -8455,7 +8455,10 @@ void launch_m5_moe_router(
     M5RouterBiasSpace bias_space,
     cudaStream_t stream)
 {
-    if (m5_causal_decode && T > 4u && !(m5_tree_verify && T == 8u)) {
+    // The width-four router masks its last tile. Keep the same FMA
+    // path for every causal tail, with a single top-k finalization.
+    const bool paired = m5_tree_verify && T > 4u && T <= 8u;
+    if (m5_causal_decode && T > 4u && !paired) {
         for (uint32_t t = 0; t < T; t += 4u)
             launch_m5_moe_router(x_routed + t * H, gate_w, gate_w_fp32, e_score_bias,
                 topk_ids + t * top_k, topk_weights + t * top_k, std::min(T - t, 4u),
@@ -8484,9 +8487,7 @@ void launch_m5_moe_router(
 
         /* Single-pass SM121 HMMA.16816 BF16->FP32 Router for T=5..32 (1x gate_w read, 128 CTAs across 48 SMs!).
          * T=1..4 (AR & MTP-3 verify) keep exact IEEE-754 FMA parity with T=1 AR (0.00000 KL + 100% AR==MTP-3). */
-        // Preserve the single-pass T<=4 reduction for both four-row tiles.
-        const bool df8 = T == 8u && m5_tree_verify;
-        const bool can_hmma_bf16 = !df8 &&
+        const bool can_hmma_bf16 = !paired &&
             (gate_w_fp32 == nullptr) && (gate_w != nullptr) &&
             (T >= 5u && T <= 32u) && (E <= 512u) &&
             ((H & 127u) == 0u) && (H >= 128u) &&
@@ -8517,8 +8518,8 @@ void launch_m5_moe_router(
         } else if (vec8_ok && T == 1u && row_bytes <= M5_ROUTER_SMEM_CAP) {
             m5_launch_pdl(k_m5_moe_router_gemv_smem<1u>, dim3(grid_x, 1u), dim3(128u), row_bytes, stream,
                 x_routed, gate_w, gate_w_fp32, T, H, E);
-        } else if (vec8_ok && (T <= 4u || df8) && std::min(T, 4u) * row_bytes <= M5_ROUTER_SMEM_CAP) {
-            m5_launch_pdl(k_m5_moe_router_gemv_smem<4u>, dim3(grid_x, df8 ? 2u : 1u), dim3(128u), std::min(T, 4u) * row_bytes, stream,
+        } else if (vec8_ok && (T <= 4u || paired) && std::min(T, 4u) * row_bytes <= M5_ROUTER_SMEM_CAP) {
+            m5_launch_pdl(k_m5_moe_router_gemv_smem<4u>, dim3(grid_x, paired ? 2u : 1u), dim3(128u), std::min(T, 4u) * row_bytes, stream,
                 x_routed, gate_w, gate_w_fp32, T, H, E);
         } else if (vec8_ok && T <= 8u && ((H & 1023u) == 0u)) {
             m5_launch_pdl(k_m5_moe_router_gemv_ktile<8u, 1024u>, dim3(grid_x, 1u), dim3(128u), 0, stream,
@@ -8542,7 +8543,7 @@ void launch_m5_moe_router(
             }
         }
 
-        if (E <= 512u && (T <= 4u || df8)) {
+        if (E <= 512u && (T <= 4u || paired)) {
             if (router_split_k == 4u) {
                 m5_launch_pdl(k_m5_moe_router_topk_finalize_128<4u>, dim3(T), dim3(128u), 0, stream,
                     e_score_bias, topk_ids, topk_weights, T, E, top_k,

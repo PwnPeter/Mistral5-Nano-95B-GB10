@@ -3,7 +3,8 @@ Copyright (c) 2026 PwnPeter
 Copyright (c) 2026 Sparkles Contributors
 
 All custom SM 12.1a CUDA kernel optimizations for Mistral 5 Nano 95B —
-including zero-redundant-quant MXFP8 prefill, full-262K Tekken v15 DFlash-2
+including zero-redundant-quant MXFP8 prefill, paired 6-row MTP verification
+tiles (single MXFP8 weight traversal at depth 5), full-262K Tekken v15 DFlash-2
 proposer acceleration (4-way Split-K NVFP4 projections, cached-panel Q2 screen,
 WarpMergeSort shortlist), fused 8-row dense Linear8 MQA, immediate [THINK]
 hybrid MTP <-> DFlash-2 arbiter with deferred batched KV commits, single-read

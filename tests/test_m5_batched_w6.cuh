@@ -25,9 +25,14 @@ static int compare(bool bench = false) {
     for (unsigned s = 0; s < max_b; ++s)
         for (unsigned j = 0; j < max_pages; ++j)
             pt.host[s*max_pages+j] = s*pages + (pages - 1 - j%pages);
-    CHECK(q.upload() && k.upload() && v.upload() && ks.upload() && vs.upload() && pt.upload(), "batched KV");
     cudaStream_t st{};
     CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess, "MQA stream");
+    // A pageable host-to-device copy may return after staging. Put all
+    // uploads on the same stream as the two kernels that consume them.
+    auto upload = [&](auto& data) {
+        return cudaMemcpyAsync(data.p, data.host.data(), data.bytes(), cudaMemcpyHostToDevice, st) == cudaSuccess;
+    };
+    CHECK(upload(q) && upload(k) && upload(v) && upload(ks) && upload(vs) && upload(pt), "batched KV");
     for (unsigned B : {2u,4u,8u}) for (unsigned width : {2u,3u,4u}) {
         const unsigned rows = B*width;
         for (unsigned pattern = 0; pattern < 7; ++pattern) {
@@ -45,7 +50,7 @@ static int compare(bool bench = false) {
                     ids.host[t*top+j] = pattern == 6 ? j : (pattern == 5 ? 95000 : 0) + 2*j + offset;
                 }
             }
-            CHECK(slots.upload() && lengths.upload() && ids.upload() && counts.upload(), "slot metadata");
+            CHECK(upload(slots) && upload(lengths) && upload(ids) && upload(counts), "slot metadata");
             auto launch = [&](bool fast) {
                 launch_nope_mqa_decode_batch(q.p, k.p, v.p, ks.p, vs.p, pt.p, slots.p, lengths.p,
                     sparse ? ids.p : nullptr, sparse ? counts.p : nullptr, fast ? out.p : ref.p,
@@ -54,17 +59,20 @@ static int compare(bool bench = false) {
             launch(false);
             launch(true);
             CHECK(cudaStreamSynchronize(st) == cudaSuccess && out.read() && ref.read(), "paired readback");
-            CHECK(!std::memcmp(ref.host.data(),out.host.data(),size_t(rows)*Q*2), "batched MQA parity");
+            if (std::memcmp(ref.host.data(), out.host.data(), size_t(rows)*Q*sizeof(bf))) {
+                std::fprintf(stderr, "batched MQA parity failed B=%u K=%u pattern=%u\n", B, width, pattern);
+                return 1;
+            }
             if (pattern == 5) {
                 // All other slots now point at an unrelated cache. No bit
                 // of the first slot's answers should move.
                 std::fill(slots.host.begin()+width, slots.host.end(), 0u);
-                CHECK(slots.upload(), "change partners");
+                CHECK(upload(slots), "change partners");
                 launch(true);
                 CHECK(cudaStreamSynchronize(st) == cudaSuccess && out.read() &&
                       !std::memcmp(ref.host.data(),out.host.data(),size_t(width)*Q*2), "slot isolation");
                 for (unsigned i = 0; i < rows; ++i) slots.host[i] = B - 1 - i/width;
-                CHECK(slots.upload(), "restore partners");
+                CHECK(upload(slots), "restore partners");
             }
             if (bench && (pattern == 1 || pattern == 5)) {
                 cudaEvent_t start, end;
