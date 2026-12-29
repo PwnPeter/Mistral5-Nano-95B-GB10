@@ -35,23 +35,32 @@
 
 ## Benchmarks
 
-### Live GB10 Measurements (2,000 MHz Cap · 100% Native + Vision)
+### Live GB10 Measurements — MTP vs DFlash-2 Hybrid (2,000 MHz Cap · 100% Native + Vision)
 
-| Task | Speed | Mode | Details |
-| :--- | ---: | :--- | :--- |
-| Prompt 51K | **7,009 tok/s** | MTP | 6,975 tok/s at 25K |
-| Prompt 100K | **6,734 tok/s** | MTP | 6,660 tok/s (DFlash-2) |
-| Decode (1 user) | **74.1 tok/s** | DFlash-2 | 74.9 peak · 62.5 prose |
-| Decode Code | **104.5 tok/s** | MTP | 98.8 tok/s (DFlash-2) |
-| 100K Context (1 user) | **69.3 tok/s** | DFlash-2 | 69.2 tok/s (MTP) |
-| Decode (4 users) | **162.8 tok/s** | DFlash-2 | 162.1 tok/s (MTP) |
-| 100K Context (4 users) | **162.6 tok/s** | MTP | 157.6 tok/s (DFlash-2) |
-| Decode (8 users) | **236.7 tok/s** | MTP | 232.1 tok/s end-to-end |
-| Reasoning `[THINK]` | **67.8 tok/s** | Hybrid | 0% switching overhead |
-| Vision | **0.54 s** | Pixtral BF16 | Active by default |
-| Cold Boot | **24 s** | MTP | 29 s with DFlash-2 |
+| Task | MTP (Default) | DFlash-2 Hybrid | Winner / Notes |
+| :--- | ---: | ---: | :--- |
+| Prompt 51K | **7,009 tok/s** | — | MTP (6,975 tok/s at 25K) |
+| Prompt 100K (1 user) | **6,734 tok/s** | 6,660 tok/s | MTP (zero tap capture) |
+| Prompt 100K (4 users) | **6,698 tok/s** | 6,651 tok/s | MTP (4/4 needles both) |
+| Decode (1 user, server) | — | **74.1 tok/s** | DFlash-2 (74.9 peak · 62.5 prose) |
+| Decode Code (1 user) | **104.5 tok/s** | 98.8 tok/s | MTP (+5.8% · Tree 98.8 / Lin 91.8) |
+| 100K Context (1 user) | 69.2 tok/s | **69.3 tok/s** | Tie (100K needle PASS both) |
+| Decode (4 users, short) | 162.1 tok/s | **162.8 tok/s** | Tie (163.0 peak) |
+| 100K Context (4 users) | **162.6 tok/s** | 157.6 tok/s | MTP (+3.2% · 4/4 needles) |
+| Decode (8 users) | **236.7 tok/s** | — | MTP (232.1 tok/s end-to-end) |
+| Reasoning `[THINK]` | 67.7 tok/s | **67.8 tok/s** | Hybrid (0.0% switch tax) |
+| Vision (Pixtral BF16) | **0.54 s** | **0.54 s** | Active by default in both modes |
+| Cold Boot | **24 s** | 29 s | MTP (no extra drafter file) |
 
-<sub>*6.5K prompt: 6,560 tok/s. All 100K 1-user and 4-user needle checks PASS. Exact 4/4 `0.00000` logprobs and 4/4 exact 512-token parity (0 tests skipped).*</sub>
+<sub>*6.5K prompt: 6,560 tok/s. All 100K 1-user and 4-user needle checks PASS in both modes. Exact 4/4 `0.00000` logprobs and 4/4 exact 512-token parity across AR, MTP, DFlash-2 linear, and DFlash-2 tree (0 tests skipped).*</sub>
+
+### When to Use MTP vs DFlash-2 Hybrid (In-Flight Dynamic Switching)
+
+Both speculative modes are included, lossless, and produce **bit-exact identical tokens**:
+
+- **Default (`MTP`, no extra weights):** Fastest choice for **multi-user serving (`100K` 4-user `162.6`, 8-user `236.7`)**, **predictable code (`104.5` vs `98.8`)**, **long prompt prefill**, and **cold boot (`24 s`)** because Mistral 5 Nano's built-in MTP head adds near-zero per-stream compute overhead.
+- **Hybrid (`--dflash2`, full 262K Tekken vocab):** Leads **single-user mixed/prose serving (`74.1` / `74.9` peak)** and short 4-user decode (`162.8`). Rather than running both drafters on the same token, `--dflash2` runs a **zero-tax dynamic arbiter inside a single generation**: it uses DFlash-2 on standard output, switches instantaneously to native MTP upon entering `[THINK]`, and switches right back to DFlash-2 on `[/THINK]`. Buffered tap rows (`pending_taps`) eliminate the `44.2 MB/cycle` KV re-commit tax (**0.0% switching overhead**), while keeping **4/4 exact 512-token parity** with autoregressive decoding.
+- **Next optimization track:** Extending this zero-tax in-flight arbiter beyond `[THINK]` to switch automatically based on **active concurrency (`C >= 4`)** and **live code/acceptance regime**, alongside `dmtp` (MTP token-0 + DFlash-2 block) chaining and sub-3 ms DFlash-2 drafting.
 
 ### Same-GPU Community Stacks (1× NVIDIA DGX Spark GB10 · 273 GB/s)
 
