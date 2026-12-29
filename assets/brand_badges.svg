@@ -1,53 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 48" width="760" height="48" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
-  <title id="t">NVIDIA DGX Spark GB10 SM 12.1a · Mistral 5 Nano 95B · 100% Native DFlash-2 MTP Vision</title>
-  <desc id="d">NVIDIA · DGX Spark GB10 (SM 12.1a) | Mistral 5 · Nano 95B | 100% Native · DFlash-2 + MTP · Vision</desc>
-  <defs>
-    <linearGradient id="surface" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#161b22"/>
-      <stop offset="1" stop-color="#0d1117"/>
-    </linearGradient>
-    <linearGradient id="nvTint" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#76B900" stop-opacity=".16"/>
-      <stop offset=".6" stop-color="#76B900" stop-opacity="0"/>
-    </linearGradient>
-    <linearGradient id="miTint" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#FF8205" stop-opacity=".16"/>
-      <stop offset=".6" stop-color="#FF8205" stop-opacity="0"/>
-    </linearGradient>
-    <linearGradient id="natTint" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#10b981" stop-opacity=".16"/>
-      <stop offset=".6" stop-color="#10b981" stop-opacity="0"/>
-    </linearGradient>
-  </defs>
-
-  <!-- Badge 1: NVIDIA · DGX Spark GB10 -->
-  <rect x="1" y="2" width="222" height="44" rx="12" fill="url(#surface)"/>
-  <rect x="1" y="2" width="222" height="44" rx="12" fill="url(#nvTint)" stroke="#76B900" stroke-opacity=".6" stroke-width="1.5"/>
-  <rect x="8" y="9" width="30" height="30" rx="8" fill="#0d1706" stroke="#76B900" stroke-opacity=".5" stroke-width="1.25"/>
-  <path transform="translate(12 13) scale(0.9167)" fill="#76B900" d="M8.948 8.798v-1.43a6.7 6.7 0 0 1 .424-.018c3.922-.124 6.493 3.374 6.493 3.374s-2.774 3.851-5.75 3.851c-.398 0-.787-.062-1.158-.185v-4.346c1.528.185 1.837.857 2.747 2.385l2.04-1.714s-1.492-1.952-4-1.952a6.016 6.016 0 0 0-.796.035m0-4.735v2.138l.424-.027c5.45-.185 9.01 4.47 9.01 4.47s-4.08 4.964-8.33 4.964c-.37 0-.733-.035-1.095-.097v1.325c.3.035.61.062.91.062 3.957 0 6.82-2.023 9.593-4.408.459.371 2.34 1.263 2.73 1.652-2.633 2.208-8.772 3.984-12.253 3.984-.335 0-.653-.018-.971-.053v1.864H24V4.063zm0 10.326v1.131c-3.657-.654-4.673-4.46-4.673-4.46s1.758-1.944 4.673-2.262v1.237H8.94c-1.528-.186-2.73 1.245-2.73 1.245s.68 2.412 2.739 3.11M2.456 10.9s2.164-3.197 6.5-3.533V6.201C4.153 6.59 0 10.653 0 10.653s2.35 6.802 8.948 7.42v-1.237c-4.84-.6-6.492-5.936-6.492-5.936z"/>
-  <text x="48" y="28.6" font-size="13.2" fill="#f0f6fc"><tspan font-weight="700" fill="#a3e635">NVIDIA</tspan><tspan fill="#6e7681"> · </tspan><tspan font-weight="600">DGX Spark GB10</tspan></text>
-
-  <!-- Badge 2: Mistral 5 · Nano 95B -->
-  <rect x="235" y="2" width="194" height="44" rx="12" fill="url(#surface)"/>
-  <rect x="235" y="2" width="194" height="44" rx="12" fill="url(#miTint)" stroke="#FF8205" stroke-opacity=".65" stroke-width="1.5"/>
-  <g transform="translate(242 9)">
-    <rect x="0.5" y="0.5" width="29" height="29" rx="7" fill="#1a1109" stroke="#FF8205" stroke-opacity="0.55"/>
-    <g transform="translate(4.5 4.525) scale(0.875)" shape-rendering="crispEdges">
-      <path d="M3.428 3.4h3.429v3.428H3.428V3.4zm13.714 0h3.43v3.428h-3.43V3.4z" fill="#FFD800"/>
-      <path d="M3.428 6.828h6.857v3.429H3.429V6.828zm10.286 0h6.857v3.429h-6.857V6.828z" fill="#FFAF00"/>
-      <path d="M3.428 10.258h17.144v3.428H3.428v-3.428z" fill="#FF8205"/>
-      <path d="M3.428 13.686h3.429v3.428H3.428v-3.428zm6.858 0h3.429v3.428h-3.429v-3.428zm6.856 0h3.43v3.428h-3.43v-3.428z" fill="#FA500F"/>
-      <path d="M0 17.114h10.286v3.429H0v-3.429zm13.714 0H24v3.429H13.714v-3.429z" fill="#E10500"/>
-    </g>
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="620" height="40" viewBox="0 0 620 40">
+  <title>NVIDIA DGX Spark GB10 &#183; Mistral 5 Nano 95B &#183; 100% Native &#183; Vision</title>
+  <rect x="0.5" y="0.5" width="619" height="39" rx="20" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <g transform="translate(30 11) scale(0.75)">
+    <path fill="#76B900" d="M8.948 8.798v-1.43a6.7 6.7 0 0 1 .424-.018c3.922-.124 6.493 3.374 6.493 3.374s-2.774 3.851-5.75 3.851c-.398 0-.787-.062-1.158-.185v-4.346c1.528.185 1.837.857 2.747 2.385l2.04-1.714s-1.492-1.952-4-1.952a6.016 6.016 0 0 0-.796.035m0-4.735v2.138l.424-.027c5.45-.185 9.01 4.47 9.01 4.47s-4.08 4.964-8.33 4.964c-.37 0-.733-.035-1.095-.097v1.325c.3.035.61.062.91.062 3.957 0 6.82-2.023 9.593-4.408.459.371 2.34 1.263 2.73 1.652-2.633 2.208-8.772 3.984-12.253 3.984-.335 0-.653-.018-.971-.053v1.864H24V4.063zm0 10.326v1.131c-3.657-.654-4.673-4.46-4.673-4.46s1.758-1.944 4.673-2.262v1.237H8.94c-1.528-.186-2.73 1.245-2.73 1.245s.68 2.412 2.739 3.11M2.456 10.9s2.164-3.197 6.5-3.533V6.201C4.153 6.59 0 10.653 0 10.653s2.35 6.802 8.948 7.42v-1.237c-4.84-.6-6.492-5.936-6.492-5.936z"/>
   </g>
-  <text x="282" y="28.6" font-size="13.2" fill="#f0f6fc"><tspan font-weight="700" fill="#ffffff">Mistral 5</tspan><tspan fill="#6e7681"> · </tspan><tspan font-weight="600">Nano 95B</tspan></text>
-
-  <!-- Badge 3: 100% Native · DFlash-2 + MTP · Vision -->
-  <rect x="441" y="2" width="318" height="44" rx="12" fill="url(#surface)"/>
-  <rect x="441" y="2" width="318" height="44" rx="12" fill="url(#natTint)" stroke="#10b981" stroke-opacity=".65" stroke-width="1.5"/>
-  <g transform="translate(448 9)">
-    <rect x="0.5" y="0.5" width="29" height="29" rx="7" fill="#0f2922" stroke="#10b981" stroke-opacity="0.55"/>
-    <path d="M8.8 15.6l4.2 4.2 8-8.9" fill="none" stroke="#34d399" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="199" y="12" width="1" height="16" fill="#30363d"/>
+  <g transform="translate(235 11) scale(0.75)" shape-rendering="crispEdges">
+    <path d="M3.428 3.4h3.429v3.428H3.428V3.4zm13.714 0h3.43v3.428h-3.43V3.4z" fill="#FFD800"/>
+    <path d="M3.428 6.828h6.857v3.429H3.429V6.828zm10.286 0h6.857v3.429h-6.857V6.828z" fill="#FFAF00"/>
+    <path d="M3.428 10.258h17.144v3.428H3.428v-3.428z" fill="#FF8205"/>
+    <path d="M3.428 13.686h3.429v3.428H3.428v-3.428zm6.858 0h3.429v3.428h-3.429v-3.428zm6.856 0h3.43v3.428h-3.43v-3.428z" fill="#FA500F"/>
+    <path d="M0 17.114h10.286v3.429H0v-3.429zm13.714 0H24v3.429H13.714v-3.429z" fill="#E10500"/>
   </g>
-  <text x="488" y="28.6" font-size="13.2" fill="#f0f6fc"><tspan font-weight="700" fill="#34d399">100% Native</tspan><tspan fill="#6e7681"> · </tspan><tspan font-weight="600">DFlash-2 + MTP · Vision</tspan></text>
+  <rect x="412" y="12" width="1" height="16" fill="#30363d"/>
+  <circle cx="451" cy="20" r="3" fill="#10b981"/>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#f0f6fc">
+    <text x="58" y="24.5">DGX Spark GB10</text>
+    <text x="263" y="24.5">Mistral 5 Nano 95B</text>
+    <text x="462" y="24.5">100% Native <tspan fill="#6e7681">&#183;</tspan> Vision</text>
+  </g>
 </svg>

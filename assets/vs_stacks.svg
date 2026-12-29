@@ -1,213 +1,73 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 796" width="960" height="796" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
-  <title id="t">Mistral 5 Nano 95B on 1x NVIDIA DGX Spark GB10: 100% Native Engine vs Community Stacks</title>
-  <desc id="d">Cold prompt prefill on 1x GB10 (tok/s): This Engine (2 GHz cap, 51.2K) 7,009 (Native #1), PlusTen-AI v1.1.7 (32K) 5,756 (Native), SmallTide v0.4.4 Strict (8K) 4,838 (Native), SparkChonk 0.8 Strict (32K) 4,527 (Native), Nosia v10.3 INT4 (32K) 7,648 (Quant), Sparkles v3.23 NVFP4 (32K) 8,866 (Quant), spark.cu v11.0.3 NVFP4 (32K) 11,134 (Quant), SparkChonk 0.8.3 Spark (32K) 11,646 (Quant). Single-stream C1 decode on 1x GB10 (tok/s): This Engine (2 GHz cap) 62.5-74.1 server (74.9 pk) / 98.8-104.5 CLI code (Native #1), SmallTide v0.4.4 Strict 60.2-66.8 (Native), PlusTen-AI v1.1.7/1.2 55.7-65.6 (Native), SparkChonk 0.8 Strict 59.3-60.4 (Native), Stock Mistral vLLM 19.2-29.5 (Native), Nosia v10.3 INT4 93.5-93.9 (Quant), Sparkles v3.23 NVFP4 101.8-113.5 (Quant), spark.cu v11.0.3 NVFP4 94.5-121.8 (Quant).</desc>
-  <defs>
-    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#76B900"/>
-      <stop offset="0.38" stop-color="#FF8205"/>
-      <stop offset="0.72" stop-color="#FFD800"/>
-      <stop offset="1" stop-color="#10b981"/>
-    </linearGradient>
-    <linearGradient id="hero" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#059669"/>
-      <stop offset="1" stop-color="#34d399"/>
-    </linearGradient>
-    <clipPath id="frame"><rect width="960" height="796" rx="14.75"/></clipPath>
-  </defs>
-
-  <!-- Card frame -->
-  <rect x="0.75" y="0.75" width="958.5" height="794.5" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
-  <rect width="960" height="4.5" fill="url(#accent)" clip-path="url(#frame)"/>
-
-  <!-- Header: NVIDIA eye -->
-  <rect x="28" y="19" width="38" height="38" rx="9" fill="#0d1706" stroke="#76B900" stroke-opacity=".5" stroke-width="1.25"/>
-  <path transform="translate(33 24) scale(1.1667)" fill="#76B900" d="M8.948 8.798v-1.43a6.7 6.7 0 0 1 .424-.018c3.922-.124 6.493 3.374 6.493 3.374s-2.774 3.851-5.75 3.851c-.398 0-.787-.062-1.158-.185v-4.346c1.528.185 1.837.857 2.747 2.385l2.04-1.714s-1.492-1.952-4-1.952a6.016 6.016 0 0 0-.796.035m0-4.735v2.138l.424-.027c5.45-.185 9.01 4.47 9.01 4.47s-4.08 4.964-8.33 4.964c-.37 0-.733-.035-1.095-.097v1.325c.3.035.61.062.91.062 3.957 0 6.82-2.023 9.593-4.408.459.371 2.34 1.263 2.73 1.652-2.633 2.208-8.772 3.984-12.253 3.984-.335 0-.653-.018-.971-.053v1.864H24V4.063zm0 10.326v1.131c-3.657-.654-4.673-4.46-4.673-4.46s1.758-1.944 4.673-2.262v1.237H8.94c-1.528-.186-2.73 1.245-2.73 1.245s.68 2.412 2.739 3.11M2.456 10.9s2.164-3.197 6.5-3.533V6.201C4.153 6.59 0 10.653 0 10.653s2.35 6.802 8.948 7.42v-1.237c-4.84-.6-6.492-5.936-6.492-5.936z"/>
-
-  <!-- Header: Mistral pixel-M -->
-  <g transform="translate(74 19)">
-    <rect x="0.5" y="0.5" width="37" height="37" rx="8.5" fill="#1a1109" stroke="#FF8205" stroke-opacity="0.55" stroke-width="1.25"/>
-    <g transform="translate(5 5.033) scale(1.16667)" shape-rendering="crispEdges">
-      <path d="M3.428 3.4h3.429v3.428H3.428V3.4zm13.714 0h3.43v3.428h-3.43V3.4z" fill="#FFD800"/>
-      <path d="M3.428 6.828h6.857v3.429H3.429V6.828zm10.286 0h6.857v3.429h-6.857V6.828z" fill="#FFAF00"/>
-      <path d="M3.428 10.258h17.144v3.428H3.428v-3.428z" fill="#FF8205"/>
-      <path d="M3.428 13.686h3.429v3.428H3.428v-3.428zm6.858 0h3.429v3.428h-3.429v-3.428zm6.856 0h3.43v3.428h-3.43v-3.428z" fill="#FA500F"/>
-      <path d="M0 17.114h10.286v3.429H0v-3.429zm13.714 0H24v3.429H13.714v-3.429z" fill="#E10500"/>
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="880" height="496" viewBox="0 0 880 496">
+  <title>Single-User Decode on 1&#215; NVIDIA DGX Spark GB10</title>
+  <rect x="0.5" y="0.5" width="879" height="495" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <text x="28" y="36" font-size="15.5" font-weight="600" fill="#f0f6fc">Single-User Decode on 1&#215; NVIDIA DGX Spark GB10</text>
+    <text x="28" y="56" font-size="12" fill="#8b949e">Measured tok/s on 273 GB/s UMA &#8212; 100% Native vs Quantized 4-bit</text>
+    <rect x="484" y="25" width="10" height="10" rx="2" fill="#10b981"/>
+    <rect x="638" y="25" width="10" height="10" rx="2" fill="#586575"/>
+    <rect x="748" y="25" width="10" height="10" rx="2" fill="#2b3440" stroke="#484f58" stroke-width="1"/>
+    <g font-size="12" fill="#8b949e">
+      <text x="500" y="34">This Engine (Native)</text>
+      <text x="654" y="34">Other Native</text>
+      <text x="764" y="34">Quantized 4-bit</text>
+    </g>
+    <g stroke="#21262d" stroke-width="1">
+      <line x1="354.2" y1="94" x2="354.2" y2="462"/>
+      <line x1="460.3" y1="94" x2="460.3" y2="462"/>
+      <line x1="566.5" y1="94" x2="566.5" y2="462"/>
+      <line x1="672.6" y1="94" x2="672.6" y2="462"/>
+    </g>
+    <line x1="248" y1="94" x2="248" y2="462" stroke="#30363d" stroke-width="1"/>
+    <line x1="28" y1="302.5" x2="852" y2="302.5" stroke="#30363d" stroke-width="1"/>
+    <g font-size="10.5" font-weight="600" letter-spacing="0.6" fill="#8b949e">
+      <text x="28" y="86">100% NATIVE WEIGHTS</text>
+      <text x="28" y="324">QUANTIZED (4-BIT &#183; UNCAPPED)</text>
+    </g>
+    <g font-size="12.5" text-anchor="end">
+      <text x="232" y="112.5" font-weight="600" fill="#f0f6fc">This Engine (2 GHz cap)</text>
+      <text x="232" y="146.5" fill="#c9d1d9">SmallTide v0.4.4</text>
+      <text x="232" y="180.5" fill="#c9d1d9">PlusTen-AI v1.1.7</text>
+      <text x="232" y="214.5" fill="#c9d1d9">Alzeo v1.73.12</text>
+      <text x="232" y="248.5" fill="#c9d1d9">SparkChonk 0.8 Strict</text>
+      <text x="232" y="282.5" fill="#c9d1d9">Stock Mistral vLLM</text>
+      <text x="232" y="350.5" fill="#8b949e">spark.cu v11.0.3 (NVFP4)</text>
+      <text x="232" y="384.5" fill="#8b949e">SparkChonk 0.8.3 (NVFP4)</text>
+      <text x="232" y="418.5" fill="#8b949e">Sparkles v3.23.0 (NVFP4)</text>
+      <text x="232" y="452.5" fill="#8b949e">Nosia v10.3.0 (INT4)</text>
+    </g>
+    <rect x="248" y="98" width="262.2" height="20" rx="4" fill="#10b981"/>
+    <g fill="#586575">
+      <rect x="248" y="132" width="236.4" height="20" rx="4"/>
+      <rect x="248" y="166" width="232.1" height="20" rx="4"/>
+      <rect x="248" y="200" width="214.8" height="20" rx="4"/>
+      <rect x="248" y="234" width="213.7" height="20" rx="4"/>
+      <rect x="248" y="268" width="104.4" height="20" rx="4"/>
+    </g>
+    <g fill="#2b3440" stroke="#484f58" stroke-width="1">
+      <rect x="248" y="336" width="431.0" height="20" rx="4"/>
+      <rect x="248" y="370" width="404.8" height="20" rx="4"/>
+      <rect x="248" y="404" width="401.6" height="20" rx="4"/>
+      <rect x="248" y="438" width="332.3" height="20" rx="4"/>
+    </g>
+    <g font-size="12.5" font-weight="500">
+      <text x="520.2" y="112.5" fill="#f0f6fc"><tspan font-weight="700" fill="#f0f6fc">74.1 tok/s</tspan><tspan dx="7" fill="#6e7681">&#183;</tspan><tspan dx="7" fill="#3fb950">104.5 code</tspan></text>
+      <text x="494.4" y="146.5" fill="#c9d1d9">66.8 tok/s</text>
+      <text x="490.1" y="180.5" fill="#c9d1d9">65.6 tok/s</text>
+      <text x="472.8" y="214.5" fill="#c9d1d9">60.7 tok/s</text>
+      <text x="471.7" y="248.5" fill="#c9d1d9">60.4 tok/s</text>
+      <text x="362.4" y="282.5" fill="#c9d1d9">29.5 tok/s</text>
+      <text x="689.0" y="350.5" fill="#8b949e">121.8 tok/s</text>
+      <text x="662.8" y="384.5" fill="#8b949e">114.4 tok/s</text>
+      <text x="659.6" y="418.5" fill="#8b949e">113.5 tok/s</text>
+      <text x="590.3" y="452.5" fill="#8b949e">93.9 tok/s</text>
+    </g>
+    <g font-size="11" fill="#6e7681" text-anchor="middle">
+      <text x="248" y="476">0</text>
+      <text x="354.2" y="476">30</text>
+      <text x="460.3" y="476">60</text>
+      <text x="566.5" y="476">90</text>
+      <text x="672.6" y="476">120</text>
     </g>
   </g>
-
-  <text x="126" y="35.5" font-size="18.2" font-weight="700" fill="#f0f6fc">100% Native Engine vs Community Stacks on 1× DGX Spark GB10</text>
-  <text x="126" y="53.5" font-size="12" fill="#8b949e">Mistral 5 Nano 95B A7B · SM 12.1a · Capped at 2,000 MHz (-33.4% vs Stock) · Verified 2026-12-29</text>
-
-  <!-- Legend -->
-  <rect x="28" y="69" width="16" height="11" rx="2.5" fill="url(#hero)"/>
-  <text x="50" y="79" font-size="11.8" font-weight="600" fill="#f0f6fc">This Engine <tspan fill="#34d399">[100% NATIVE, 2 GHz]</tspan></text>
-  <rect x="292" y="69" width="16" height="11" rx="2.5" fill="#0d9488"/>
-  <text x="314" y="79" font-size="11.8" font-weight="500" fill="#c9d1d9">Other <tspan font-weight="600" fill="#2dd4bf">[100% NATIVE]</tspan></text>
-  <rect x="476" y="69" width="16" height="11" rx="2.5" fill="#a16207"/>
-  <text x="498" y="79" font-size="11.8" font-weight="500" fill="#c9d1d9">Lossy <tspan font-weight="600" fill="#fcd34d">[QUANTIZED]</tspan></text>
-  <rect x="646.5" y="69.5" width="15" height="10" rx="2" fill="#8b949e" fill-opacity="0.24" stroke="#8b949e" stroke-opacity="0.7"/>
-  <text x="669" y="79" font-size="11.8" font-weight="500" fill="#c9d1d9">Lighter segment = range / CLI code</text>
-
-  <!-- PANEL 1: COLD PROMPT PREFILL · scale: 440px = 12,000 tok/s, x0=236 -->
-  <rect x="28.75" y="93.75" width="902.5" height="284.5" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
-  <rect x="44" y="92" width="34" height="3.5" rx="1.75" fill="#76B900"/>
-  <text x="44" y="114" font-size="11.5" font-weight="700" letter-spacing="0.7" fill="#f0f6fc">COLD PROMPT PREFILL ON 1× GB10 (25.6K–51.2K, TOK/S)</text>
-  <text x="688" y="114" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">TOK/S</text>
-  <text x="882" y="114" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">WEIGHTS</text>
-
-  <rect x="29.5" y="125" width="901" height="28" fill="#10b981" fill-opacity="0.1"/>
-  <line x1="236.5" y1="125" x2="236.5" y2="352" stroke="#6e7681"/>
-  <line x1="346.5" y1="125" x2="346.5" y2="352" stroke="#30363d" stroke-dasharray="3 3"/>
-  <line x1="456.5" y1="125" x2="456.5" y2="352" stroke="#30363d" stroke-dasharray="3 3"/>
-  <line x1="566.5" y1="125" x2="566.5" y2="352" stroke="#30363d" stroke-dasharray="3 3"/>
-  <line x1="676.5" y1="125" x2="676.5" y2="352" stroke="#30363d" stroke-dasharray="3 3"/>
-
-  <text x="225" y="143.2" text-anchor="end" font-size="12" font-weight="700" fill="#f0f6fc">This Engine (2 GHz cap)</text>
-  <path d="M236 131h254.0a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-254.0z" fill="url(#hero)"/>
-  <text x="688" y="143.2" font-size="11.8" font-weight="700" fill="#f0f6fc">7,009 (51.2K)</text>
-  <rect x="844" y="129.5" width="76" height="19" rx="9.5" fill="#10b981"/>
-  <text x="882" y="142.7" text-anchor="middle" font-size="10.2" font-weight="700" fill="#04130d">NATIVE #1</text>
-
-  <text x="225" y="171.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">PlusTen-AI v1.1.7 (32K)</text>
-  <path d="M236 159h208.1a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-208.1z" fill="#0d9488"/>
-  <text x="688" y="171.2" font-size="11.8" font-weight="500" fill="#c9d1d9">5,756 (uncap)</text>
-  <rect x="844" y="157.5" width="76" height="19" rx="9.5" fill="#0f2922" stroke="#10b981" stroke-opacity="0.6"/>
-  <text x="882" y="170.7" text-anchor="middle" font-size="10.2" font-weight="700" fill="#34d399">NATIVE</text>
-
-  <text x="225" y="199.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">SmallTide v0.4.4 Strict</text>
-  <path d="M236 187h174.4a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-174.4z" fill="#0d9488"/>
-  <text x="688" y="199.2" font-size="11.8" font-weight="500" fill="#c9d1d9">4,838 (8K/BF16)</text>
-  <rect x="844" y="185.5" width="76" height="19" rx="9.5" fill="#0f2922" stroke="#10b981" stroke-opacity="0.6"/>
-  <text x="882" y="198.7" text-anchor="middle" font-size="10.2" font-weight="700" fill="#34d399">NATIVE</text>
-
-  <text x="225" y="227.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">SparkChonk 0.8 Strict</text>
-  <path d="M236 215h163a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-163z" fill="#0d9488"/>
-  <text x="688" y="227.2" font-size="11.8" font-weight="500" fill="#c9d1d9">4,527 (32K)</text>
-  <rect x="844" y="213.5" width="76" height="19" rx="9.5" fill="#0f2922" stroke="#10b981" stroke-opacity="0.6"/>
-  <text x="882" y="226.7" text-anchor="middle" font-size="10.2" font-weight="700" fill="#34d399">NATIVE</text>
-
-  <text x="225" y="255.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Nosia v10.3 (INT4/FP4)</text>
-  <path d="M236 243h277.4a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-277.4z" fill="#a16207"/>
-  <text x="688" y="255.2" font-size="11.8" font-weight="500" fill="#c9d1d9">7,648 (32K)</text>
-  <rect x="844" y="241.5" width="76" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
-  <text x="882" y="254.7" text-anchor="middle" font-size="10.2" font-weight="700" fill="#fcd34d">QUANT</text>
-
-  <text x="225" y="283.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Sparkles v3.23 (NVFP4)</text>
-  <path d="M236 271h322.1a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-322.1z" fill="#a16207"/>
-  <text x="688" y="283.2" font-size="11.8" font-weight="500" fill="#c9d1d9">8,866 (32K)</text>
-  <rect x="844" y="269.5" width="76" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
-  <text x="882" y="282.7" text-anchor="middle" font-size="10.2" font-weight="700" fill="#fcd34d">QUANT</text>
-
-  <text x="225" y="311.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">spark.cu v11.0.3 (NVFP4)</text>
-  <path d="M236 299h405.2a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-405.2z" fill="#a16207"/>
-  <text x="688" y="311.2" font-size="11.8" font-weight="500" fill="#c9d1d9">11,134 (32K)</text>
-  <rect x="844" y="297.5" width="76" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
-  <text x="882" y="310.7" text-anchor="middle" font-size="10.2" font-weight="700" fill="#fcd34d">QUANT</text>
-
-  <text x="225" y="339.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">SparkChonk 0.8.3 (Spark)</text>
-  <path d="M236 327h424a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-424z" fill="#a16207"/>
-  <text x="688" y="339.2" font-size="11.8" font-weight="500" fill="#c9d1d9">11,646 (32K)</text>
-  <rect x="844" y="325.5" width="76" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
-  <text x="882" y="338.7" text-anchor="middle" font-size="10.2" font-weight="700" fill="#fcd34d">QUANT</text>
-
-  <text x="216" y="366" text-anchor="end" font-size="11" fill="#8b949e">tok/s, higher is better</text>
-  <text x="236" y="366" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">0</text>
-  <text x="346" y="366" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">3,000</text>
-  <text x="456" y="366" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">6,000</text>
-  <text x="566" y="366" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">9,000</text>
-  <text x="676" y="366" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">12,000</text>
-
-  <!-- PANEL 2: SINGLE-STREAM C1 DECODE · scale: 440px = 140 tok/s, x0=236 -->
-  <rect x="28.75" y="391.75" width="902.5" height="286.5" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
-  <rect x="44" y="390" width="34" height="3.5" rx="1.75" fill="#FF8205"/>
-  <text x="44" y="412" font-size="11.5" font-weight="700" letter-spacing="0.7" fill="#f0f6fc">SINGLE-STREAM C1 DECODE ON 1× GB10 (PROSE / CODE, TOK/S)</text>
-  <text x="688" y="412" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">TOK/S</text>
-  <text x="882" y="412" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">WEIGHTS</text>
-
-  <rect x="29.5" y="423" width="901" height="28" fill="#10b981" fill-opacity="0.1"/>
-  <line x1="236.5" y1="423" x2="236.5" y2="650" stroke="#6e7681"/>
-  <line x1="346.5" y1="423" x2="346.5" y2="650" stroke="#30363d" stroke-dasharray="3 3"/>
-  <line x1="456.5" y1="423" x2="456.5" y2="650" stroke="#30363d" stroke-dasharray="3 3"/>
-  <line x1="566.5" y1="423" x2="566.5" y2="650" stroke="#30363d" stroke-dasharray="3 3"/>
-  <line x1="676.5" y1="423" x2="676.5" y2="650" stroke="#30363d" stroke-dasharray="3 3"/>
-
-  <text x="225" y="441.2" text-anchor="end" font-size="12" font-weight="700" fill="#f0f6fc">This Engine (2 GHz cap)</text>
-  <path d="M236 429h325.4a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-325.4z" fill="#34d399" fill-opacity="0.24" stroke="#34d399" stroke-opacity="0.65"/>
-  <path d="M236 429h229.9a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-229.9z" fill="url(#hero)"/>
-  <text x="688" y="441.2" font-size="11.5" font-weight="700" fill="#f0f6fc">62.5–74.1 · 104.5 CLI</text>
-  <rect x="844" y="427.5" width="76" height="19" rx="9.5" fill="#10b981"/>
-  <text x="882" y="440.7" text-anchor="middle" font-size="10.2" font-weight="700" fill="#04130d">NATIVE #1</text>
-
-  <text x="225" y="469.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">SmallTide v0.4.4 Strict</text>
-  <path d="M236 457h206.9a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-206.9z" fill="#2dd4bf" fill-opacity="0.24" stroke="#2dd4bf" stroke-opacity="0.6"/>
-  <path d="M236 457h186.2a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-186.2z" fill="#0d9488"/>
-  <text x="688" y="469.2" font-size="11.5" font-weight="500" fill="#c9d1d9">60.2–66.8 (216 C8)</text>
-  <rect x="844" y="455.5" width="76" height="19" rx="9.5" fill="#0f2922" stroke="#10b981" stroke-opacity="0.6"/>
-  <text x="882" y="468.7" text-anchor="middle" font-size="10.2" font-weight="700" fill="#34d399">NATIVE</text>
-
-  <text x="225" y="497.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">PlusTen-AI v1.1.7 / 1.2</text>
-  <path d="M236 485h203.2a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-203.2z" fill="#2dd4bf" fill-opacity="0.24" stroke="#2dd4bf" stroke-opacity="0.6"/>
-  <path d="M236 485h172.1a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-172.1z" fill="#0d9488"/>
-  <text x="688" y="497.2" font-size="11.5" font-weight="500" fill="#c9d1d9">55.7–65.6 (205 C8)</text>
-  <rect x="844" y="483.5" width="76" height="19" rx="9.5" fill="#0f2922" stroke="#10b981" stroke-opacity="0.6"/>
-  <text x="882" y="496.7" text-anchor="middle" font-size="10.2" font-weight="700" fill="#34d399">NATIVE</text>
-
-  <text x="225" y="525.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">SparkChonk 0.8 Strict</text>
-  <path d="M236 513h186.8a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-186.8z" fill="#0d9488"/>
-  <text x="688" y="525.2" font-size="11.5" font-weight="500" fill="#c9d1d9">59.3–60.4 (207 C8)</text>
-  <rect x="844" y="511.5" width="76" height="19" rx="9.5" fill="#0f2922" stroke="#10b981" stroke-opacity="0.6"/>
-  <text x="882" y="524.7" text-anchor="middle" font-size="10.2" font-weight="700" fill="#34d399">NATIVE</text>
-
-  <text x="225" y="553.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Stock Mistral vLLM</text>
-  <path d="M236 541h89.7a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-89.7z" fill="#2dd4bf" fill-opacity="0.24" stroke="#2dd4bf" stroke-opacity="0.6"/>
-  <path d="M236 541h57.3a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-57.3z" fill="#0d9488"/>
-  <text x="688" y="553.2" font-size="11.5" font-weight="500" fill="#c9d1d9">19.2–29.5 (baseline)</text>
-  <rect x="844" y="539.5" width="76" height="19" rx="9.5" fill="#0f2922" stroke="#10b981" stroke-opacity="0.6"/>
-  <text x="882" y="552.7" text-anchor="middle" font-size="10.2" font-weight="700" fill="#34d399">NATIVE</text>
-
-  <text x="225" y="581.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Nosia v10.3 (INT4)</text>
-  <path d="M236 569h292.1a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-292.1z" fill="#a16207"/>
-  <text x="688" y="581.2" font-size="11.5" font-weight="500" fill="#c9d1d9">93.5–93.9 (219 C8)</text>
-  <rect x="844" y="567.5" width="76" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
-  <text x="882" y="580.7" text-anchor="middle" font-size="10.2" font-weight="700" fill="#fcd34d">QUANT</text>
-
-  <text x="225" y="609.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">Sparkles v3.23 (NVFP4)</text>
-  <path d="M236 597h353.7a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-353.7z" fill="#fbbf24" fill-opacity="0.24" stroke="#fbbf24" stroke-opacity="0.6"/>
-  <path d="M236 597h316.9a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-316.9z" fill="#a16207"/>
-  <text x="688" y="609.2" font-size="11.5" font-weight="500" fill="#c9d1d9">101.8–113.5 (319 C8)</text>
-  <rect x="844" y="595.5" width="76" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
-  <text x="882" y="608.7" text-anchor="middle" font-size="10.2" font-weight="700" fill="#fcd34d">QUANT</text>
-
-  <text x="225" y="637.2" text-anchor="end" font-size="12" font-weight="500" fill="#c9d1d9">spark.cu v11.0.3 (NVFP4)</text>
-  <path d="M236 625h379.8a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-379.8z" fill="#fbbf24" fill-opacity="0.24" stroke="#fbbf24" stroke-opacity="0.6"/>
-  <path d="M236 625h294a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-294z" fill="#a16207"/>
-  <text x="688" y="637.2" font-size="11.5" font-weight="500" fill="#c9d1d9">94.5–121.8 (351 C8)</text>
-  <rect x="844" y="623.5" width="76" height="19" rx="9.5" fill="#2b210e" stroke="#fbbf24" stroke-opacity="0.5"/>
-  <text x="882" y="636.7" text-anchor="middle" font-size="10.2" font-weight="700" fill="#fcd34d">QUANT</text>
-
-  <text x="216" y="666" text-anchor="end" font-size="11" fill="#8b949e">tok/s, higher is better</text>
-  <text x="236" y="666" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">0</text>
-  <text x="346" y="666" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">35</text>
-  <text x="456" y="666" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">70</text>
-  <text x="566" y="666" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">105</text>
-  <text x="676" y="666" text-anchor="middle" font-size="11" font-weight="600" fill="#8b949e">140</text>
-
-  <!-- Key takeaways -->
-  <rect x="28.75" y="690.75" width="902.5" height="86.5" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
-  <rect x="44" y="689" width="34" height="3.5" rx="1.75" fill="#10b981"/>
-  <text x="44" y="710" font-size="10.5" font-weight="700" letter-spacing="0.7" fill="#8b949e">KEY TAKEAWAYS (VERIFIED 2026-12-29)</text>
-
-  <text x="44" y="730" font-size="12.5" font-weight="700" fill="#34d399">#1 Native Prefill &amp; C8</text>
-  <text x="44" y="747" font-size="11.4" fill="#c9d1d9">7,009 PP (+22% vs PlusTen, +45% SmallTide)</text>
-  <text x="44" y="763" font-size="11.4" fill="#c9d1d9">236.7 C8 beats quantized Nosia INT4 (218.5)</text>
-
-  <line x1="336.5" y1="720" x2="336.5" y2="766" stroke="#30363d"/>
-  <text x="352" y="730" font-size="12.5" font-weight="700" fill="#fdba74">0.0% [THINK] Tax &amp; Exact</text>
-  <text x="352" y="747" font-size="11.4" fill="#c9d1d9">Deferred KV commit: 67.8 DF2 = 67.7 MTP</text>
-  <text x="352" y="763" font-size="11.4" fill="#c9d1d9">4/4 EXACT_512 · 4/4 0.00000 logprob oracle</text>
-
-  <line x1="636.5" y1="720" x2="636.5" y2="766" stroke="#30363d"/>
-  <text x="652" y="730" font-size="12.5" font-weight="700" fill="#fde047">Paired 6-Row &amp; 100K C1/C4</text>
-  <text x="652" y="747" font-size="11.4" fill="#c9d1d9">74.1 med / 74.9 pk C1 · 69.3 @ 100K (PASS)</text>
-  <text x="652" y="763" font-size="11.4" fill="#c9d1d9">162.8 C4 · 104.5 MTP code · Pixtral 0.54 s</text>
 </svg>
