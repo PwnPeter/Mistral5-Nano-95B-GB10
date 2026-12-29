@@ -1,0 +1,252 @@
+#pragma once
+
+// Width invariance at Nano shapes. The small synthetic VLM uses D=32 and
+// cannot enter the FP8 d256 attention or neuron-major sparse W2 paths.
+#include "m5_engine_internal.h"
+
+namespace causal_test {
+using namespace sparkles::m5;
+using bf = __nv_bfloat16;
+
+template<class T> struct Buffer {
+    T* p{};
+    std::vector<T> host;
+    explicit Buffer(size_t n) : host(n) {
+        if (cudaMalloc(&p, bytes()) != cudaSuccess) std::abort();
+    }
+    Buffer(const Buffer&) = delete;
+    ~Buffer() { cudaFree(p); }
+    size_t bytes() const { return host.size() * sizeof(T); }
+    bool upload() { return cudaMemcpy(p, host.data(), bytes(), cudaMemcpyHostToDevice) == cudaSuccess; }
+    bool read() { return cudaMemcpy(host.data(), p, bytes(), cudaMemcpyDeviceToHost) == cudaSuccess; }
+};
+
+static int compare(bool time_projection = false) {
+    M5CausalScope causal(true);
+    uint32_t seed = 135792468;
+    auto random = [&] {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        return seed;
+    };
+    auto fill = [&](Buffer<bf>& b) {
+        for (auto& x : b.host) x = bf((int(random() % 65536) - 32768) / 16384.f);
+        return b.upload();
+    };
+    cudaStream_t st{};
+    CHECK(cudaStreamCreate(&st) == cudaSuccess, "causal stream");
+    constexpr unsigned T = 8, N = 4096, H = 16, D = 256, Q = D*H, top = 2048, pages = N/16;
+    Buffer<bf> q(T*Q), kin(N*D), vin(N*D), out(T*Q), ref(T*Q), iq(T*512), ikin(N*128), iw(T*4);
+    Buffer<uint8_t> k(N*D), v(N*D), ik(N*128);
+    Buffer<float> ks(N*8), vs(N*8), iks(N*4), temp(T*N);
+    Buffer<int32_t> pt(pages), tk(T*top), counts(T), reftk(T*top), refcnt(T);
+    Buffer<uint32_t> slots(T), lengths(T);
+    for (unsigned i = 0; i < pages; ++i) pt.host[i] = pages - 1 - i;
+    CHECK(pt.upload() && slots.upload() && fill(q) && fill(kin) && fill(vin) && fill(iq) && fill(iw) && fill(ikin),
+          "attention inputs");
+    launch_kv_write_prefill_ex(kin.p, vin.p, ikin.p, k.p, v.p, ks.p, vs.p, ik.p, iks.p,
+                               pt.p, 0, N, 16, D, 128, true, true, st);
+    CHECK(cudaStreamSynchronize(st) == cudaSuccess, "FP8 reversed KV pages");
+    for (unsigned base : {15, 23, 29, 32, 33, 42, 47, 63, 82, 127, 254, 511, 705, 2046, 2050, 3004}) {
+        for (unsigned t = 0; t < T; ++t) lengths.host[t] = base + t;
+        CHECK(lengths.upload(), "causal lengths");
+        auto run = [&](unsigned width, unsigned start, bool single) {
+            const bool sparse = base + start + width - 1 > top;
+            auto* ids = (single ? reftk.p : tk.p) + start*top;
+            auto* vc = (single ? refcnt.p : counts.p) + start;
+            if (sparse) launch_sdsa_select_topk_verify_grouped_ex(
+                iq.p + start*512, ik.p, iks.p, iw.p + start*4, pt.p, slots.p + start, lengths.p + start,
+                1, width, pages, N, 16, 4, 128, top, temp.p, ids, vc, true, st);
+            launch_nope_mqa_decode_batch(q.p + start*Q, k.p, v.p, ks.p, vs.p, pt.p, slots.p + start,
+                lengths.p + start, sparse ? ids : nullptr, sparse ? vc : nullptr, (single ? ref.p : out.p) + start*Q,
+                width, pages, H, D, 16, top, 1.f/16, true, st);
+        };
+        for (unsigned t = 0; t < T; ++t) run(1, t, true);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess && ref.read() && reftk.read() && refcnt.read(),
+              "single-row attention reference");
+        for (unsigned width = 2; width <= T; ++width) {
+            run(width, 0, false);
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess && out.read() && tk.read() && counts.read(),
+                  "verify attention");
+            CHECK(!std::memcmp(ref.host.data(), out.host.data(), width*Q*sizeof(bf)), "causal BF16 attention");
+            for (unsigned t = 0; t < width; ++t) if (base + t > top) {
+                CHECK(counts.host[t] == int(top) && refcnt.host[t] == int(top), "sparse row count");
+                CHECK(!std::memcmp(reftk.host.data() + t*top, tk.host.data() + t*top, top*sizeof(int32_t)),
+                      "sparse positions and order");
+            }
+        }
+        if (base == 23) {
+            // Perturb only the first future V scale. A masked key must not
+            // influence the scale of even one visible probability.
+            const unsigned idx = (pt.host[base/16]*16 + base%16)*8;
+            CHECK(vs.read(), "value scales");
+            const float saved = vs.host[idx];
+            vs.host[idx] *= 10000.f;
+            CHECK(vs.upload(), "perturb masked V");
+            run(2, 0, false);
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess && out.read() &&
+                  !std::memcmp(ref.host.data(), out.host.data(), Q*sizeof(bf)) &&
+                  std::memcmp(ref.host.data()+Q, out.host.data()+Q, Q*sizeof(bf)), "future V leaked through mask");
+            vs.host[idx] = saved;
+            CHECK(vs.upload(), "restore scales");
+        }
+    }
+    std::puts("[PASS] FP8 D256 MQA and SDSA, widths 1..8, masked V, reversed pages, 16 context lengths");
+
+    {
+        // Keep a full real page table. All selected logical positions are
+        // in the first 4096 keys even though this is a late prompt chunk.
+        constexpr unsigned rows = 128, prefix = 8192;
+        Buffer<bf> x(rows*Q), a(rows*Q), b(rows*Q);
+        Buffer<int32_t> indices(rows*top), valid(rows), table((prefix+rows)/16);
+        std::fill(valid.host.begin(), valid.host.end(), top);
+        for (unsigned i = 0; i < table.host.size(); ++i) table.host[i] = pt.host[i%pages];
+        for (unsigned i = 0; i < rows*top; ++i) indices.host[i] = 2*(i%top) + (i/top)%2;
+        for (unsigned i = 0; i < rows; ++i)
+            std::copy_n(q.host.begin() + (i%T)*Q, Q, x.host.begin() + i*Q);
+        CHECK(x.upload() && indices.upload() && valid.upload() && table.upload(), "sparse prompt");
+        auto attention = [&](bf* dst, bool* packed) {
+            launch_nope_mqa_prefill(x.p, k.p, v.p, ks.p, vs.p, table.p, indices.p, valid.p,
+                dst, prefix, rows, H, D, 16, top, 1.f/16, true, st, packed);
+        };
+        bool packed = false;
+        attention(a.p, nullptr);
+        attention(b.p, &packed);
+        CHECK(packed && cudaStreamSynchronize(st) == cudaSuccess, "MQ2 packed epilogue");
+        CHECK(native_w3_test_helper::check_packed_rows(a.p, reinterpret_cast<uint8_t*>(b.p), rows, Q) == 0,
+              "MQ2 O-projection handoff");
+        constexpr unsigned hidden = 3072;
+        Buffer<uint8_t> weights(hidden*Q), scales(hidden*Q/32);
+        Buffer<bf> normal(rows*hidden), direct(rows*hidden);
+        for (auto& u : weights.host) u = random() % 254 + 1;
+        for (auto& u : weights.host) if ((u & 127) == 127) u = 0;
+        for (auto& u : scales.host) u = 115u + random()%7;
+        M5LinearWeight w{M5_WEIGHT_MXFP8, hidden, Q, weights.p, scales.p};
+        CHECK(weights.upload() && scales.upload() &&
+              m5_prefill_register_immutable_wsf(&w, w.scale, hidden, Q, false, st), "O weights");
+        auto project = [&](bool fused) {
+            return try_launch_linear_bf16_prefill_tc(fused ? b.p : a.p, w, fused ? direct.p : normal.p,
+                rows, false, st, 0.f, fused ? reinterpret_cast<uint8_t*>(b.p) : nullptr);
+        };
+        CHECK(project(false) && project(true) && cudaStreamSynchronize(st) == cudaSuccess &&
+              normal.read() && direct.read() && !std::memcmp(normal.host.data(), direct.host.data(), normal.bytes()),
+              "MXFP8 O projection differs");
+        if (time_projection) {
+            cudaEvent_t begin{}, end{};
+            CHECK(cudaEventCreate(&begin) == cudaSuccess && cudaEventCreate(&end) == cudaSuccess, "O events");
+            std::vector<float> times[2];
+            for (unsigned round = 0; round < 17; ++round) {
+                for (unsigned arm = 0; arm < 2; ++arm) {
+                    bool fused = (round ^ arm) & 1;
+                    CHECK(cudaEventRecord(begin, st) == cudaSuccess, "O start");
+                    for (int rep = 0; rep < 4; ++rep) {
+                        attention(fused ? b.p : a.p, fused ? &packed : nullptr);
+                        CHECK(project(fused), "O timing dispatch");
+                    }
+                    float ms = 0.f;
+                    CHECK(cudaEventRecord(end, st) == cudaSuccess && cudaEventSynchronize(end) == cudaSuccess &&
+                          cudaEventElapsedTime(&ms, begin, end) == cudaSuccess, "O stop");
+                    times[fused].push_back(ms * 250.f);
+                }
+            }
+            for (auto& row : times) std::sort(row.begin(), row.end());
+            std::printf("[BENCH] sparse MQA + O, 128 rows, median us separate=%.3f packed=%.3f\n",
+                        times[0][8], times[1][8]);
+            cudaEventDestroy(begin);
+            cudaEventDestroy(end);
+        }
+        m5_prefill_unregister_wsf_owner(&w);
+        std::puts("[PASS] FP8 sparse attention O-projection, all 524288 data bytes and 16384 scales");
+    }
+
+    {
+        constexpr unsigned h = 3072, latent = 768, e = 512, k = 10;
+        Buffer<bf> x(T*h), weight(h*latent), gate(e*h), z(T*latent), zref(T*latent);
+        Buffer<float> bias(e), rw(T*k), rwref(T*k);
+        Buffer<int32_t> ids(T*k), idref(T*k);
+        for (float& b : bias.host) b = (int(random()%2048) - 1024) * .001f;
+        CHECK(fill(x) && fill(weight) && fill(gate) && bias.upload(), "latent inputs");
+        M5LinearWeight fc1{M5_WEIGHT_BF16, latent, h, weight.p};
+        M5LinearWeight fc2{M5_WEIGHT_BF16, h, latent, weight.p};
+        auto latent_path = [&](unsigned first, unsigned n, bool single) {
+            native_w4_test_helper::TreeDispatch tiles(n == 8 ? 2 : 0);
+            bf* y = (single ? zref.p : z.p) + first*latent;
+            launch_linear_bf16(x.p + first*h, fc1, y, n, false, st);
+            launch_linear_bf16(y, fc2, (single ? ref.p : out.p) + first*h, n, false, st);
+            launch_m5_moe_router(x.p + first*h, gate.p, nullptr, bias.p,
+                (single ? idref.p : ids.p) + first*k, (single ? rwref.p : rw.p) + first*k,
+                n, h, e, k, 3.16f, M5_ROUTER_BIAS_SCORE, st);
+        };
+        for (unsigned t = 0; t < T; ++t) latent_path(t, 1, true);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess && zref.read() && ref.read() && idref.read() && rwref.read(),
+              "latent AR reference");
+        for (unsigned n = 2; n <= T; ++n) {
+            latent_path(0, n, false);
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess && z.read() && out.read() && ids.read() && rw.read(),
+                  "latent verify");
+            CHECK(!std::memcmp(zref.host.data(), z.host.data(), n*latent*sizeof(bf)), "causal FC1");
+            CHECK(!std::memcmp(ref.host.data(), out.host.data(), n*h*sizeof(bf)), "causal FC2");
+            CHECK(!std::memcmp(idref.host.data(), ids.host.data(), n*k*sizeof(int32_t)) &&
+                  !std::memcmp(rwref.host.data(), rw.host.data(), n*k*sizeof(float)), "causal router");
+        }
+        std::puts("[PASS] BF16 FC1, FC2 and 512-expert router IDs and FP32 weights, widths 1..8");
+    }
+
+    constexpr unsigned E = 24, I = 4096, L = 768, K = 10, W = E*I*L;
+    Buffer<uint8_t> up(W/2), down(W/2), su(W/32), sd(W/32);
+    for (auto& u : up.host) u = random();
+    for (auto& u : down.host) u = random();
+    for (auto& u : su.host) u = 116 + random()%7;
+    for (auto& u : sd.host) u = 116 + random()%7;
+    CHECK(up.upload() && down.upload() && su.upload() && sd.upload(), "MXFP4 expert weights");
+    M5ExpertWeights ex{};
+    ex.format = M5_WEIGHT_MXFP4;
+    ex.down_col_major = true;
+    ex.n_experts = E;
+    ex.latent_dim = L;
+    ex.inter_dim = I;
+    ex.up_data = up.p;
+    ex.down_data = down.p;
+    ex.up_scale = su.p;
+    ex.down_scale = sd.p;
+    Buffer<bf> in(T*L), mid(T*K*I), norm(L);
+    CHECK(fill(norm), "FC2 normalization weights");
+    Buffer<float> acc(T*L), rw(T*K);
+    Buffer<int32_t> ids(T*K);
+    for (unsigned round = 0; round < 6; ++round) {
+        CHECK(fill(in), "expert inputs");
+        for (unsigned i = 0; i < T*K; ++i) {
+            ids.host[i] = (i%K + (i/K)*round)%E;
+            rw.host[i] = (random()%32768)/65536.f;
+        }
+        CHECK(ids.upload() && rw.upload(), "top-10 routing");
+        auto run = [&](unsigned t, unsigned n, bf* dst) {
+            native_w4_test_helper::TreeDispatch tiles(n == 8 ? 2 : 0);
+            launch_m5_routed_experts(in.p + t*L, ex, ids.p + t*K, rw.p + t*K, dst + t*L,
+                                     mid.p, acc.p, n, K, 16.f, st);
+        };
+        for (unsigned t = 0; t < T; ++t) run(t, 1, ref.p);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess && ref.read(), "single-row experts");
+        for (unsigned n : {2, 3, 4, 5, 6, 7, 8, 8}) {
+            run(0, n, out.p);
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess && out.read() &&
+                  !std::memcmp(ref.host.data(), out.host.data(), n*L*sizeof(bf)), "causal expert outputs");
+        }
+        launch_rmsnorm_bf16(ref.p, norm.p, ref.p, T, L, M5_RMS_EPS, st);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess && ref.read(), "standalone FC2 normalization");
+        for (unsigned n = 1; n <= T; ++n) {
+            native_w4_test_helper::TreeDispatch tiles(n == 8 ? 2 : 0);
+            bool fused = launch_m5_routed_experts(in.p, ex, ids.p, rw.p, out.p, mid.p, acc.p, n,
+                                                   K, 16.f, st, norm.p, M5_RMS_EPS);
+            CHECK(fused == (n <= 4 || n == 8), "FC2 normalization dispatch");
+            if (!fused) launch_rmsnorm_bf16(out.p, norm.p, out.p, n, L, M5_RMS_EPS, st);
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess && out.read() &&
+                  !std::memcmp(ref.host.data(), out.host.data(), n*L*sizeof(bf)), "fused FC2 normalization");
+        }
+    }
+    CHECK(cudaStreamDestroy(st) == cudaSuccess, "causal stream cleanup");
+    std::puts("[PASS] MXFP4 768x4096 experts, widths 1..8, six top-10 overlap patterns");
+    return 0;
+}
+} // namespace causal_test

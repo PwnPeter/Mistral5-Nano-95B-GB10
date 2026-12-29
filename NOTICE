@@ -1,0 +1,32 @@
+Mistral 5 Nano 95B on NVIDIA DGX Spark GB10 (SM 12.1a) — 100% Native Weights
+Copyright (c) 2026 PwnPeter
+Copyright (c) 2026 Sparkles Contributors
+
+All custom SM 12.1a CUDA kernel optimizations for Mistral 5 Nano 95B —
+including zero-redundant-quant MXFP8 prefill, full-262K Tekken v15 DFlash-2
+proposer acceleration (4-way Split-K NVFP4 projections, cached-panel Q2 screen,
+WarpMergeSort shortlist), fused 8-row dense Linear8 MQA, immediate [THINK]
+hybrid MTP <-> DFlash-2 arbiter with deferred batched KV commits, single-read
+T=5..8 BF16/MoE decode kernels, benchmarks, visual assets, and documentation
+in this repository — are Copyright (c) 2026 PwnPeter.
+
+Any redistribution, fork, or derivative work MUST preserve the MIT LICENSE
+and this NOTICE file crediting both PwnPeter and the upstream Sparkles
+Contributors.
+
+Trademarks: The NVIDIA, DGX Spark, and Mistral AI names and logos shown in
+assets/ belong to their respective owners. They identify the supported
+hardware and model only and do not imply sponsorship or endorsement.
+
+================================================================================
+Upstream & Third-Party Credits
+================================================================================
+
+- Upstream Engine: devteapot/Sparkles (MIT License, Copyright (c) 2026
+  Sparkles Contributors — https://github.com/devteapot/Sparkles).
+- Model Weights (not included): mistralai/NemoChonk-Nano-95B-A7B-Preview is
+  distributed separately under Mistral AI's model license.
+- Optional DFlash-2 Drafter Weights (not included):
+  TensorFold/NemoChonk-Nano-95B-A7B-DFlash2 is distributed separately by
+  TensorFold on Hugging Face.
+- Additional third-party skill licenses are preserved under .agents/licenses/.
