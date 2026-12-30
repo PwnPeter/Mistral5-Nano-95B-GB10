@@ -270,6 +270,26 @@ __device__ __forceinline__ void m5_ld_evict_first_256b(
 #endif
 }
 
+/* Wave 9: L2-resident (normal retention, NO L2::evict_first) 128b/256b weight loads for
+ * L2-paired verification CTAs (WIDTH=6/8) where partner CTAs share identical weight tiles in L2. */
+__device__ __forceinline__ uint4 m5_ld_l2_normal_128b(const void* ptr)
+{
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ void m5_ld_l2_normal_256b(
+    const void* ptr, uint4& lo, uint4& hi)
+{
+    asm volatile("ld.global.nc.L1::no_allocate.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+                 : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
+                   "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+                 : "l"(ptr));
+}
+
 __device__ __forceinline__ uint32_t m5_bf16x2_absmax(uint32_t a, uint32_t b) {
     uint32_t out;
     asm("{\n\t"

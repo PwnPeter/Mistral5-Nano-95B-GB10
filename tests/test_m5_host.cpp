@@ -11,6 +11,8 @@
  */
 
 #include "m5_config.h"
+#include "m5_mqa_layout.h"
+#include "m5_route_layout.h"
 #include "m5_dflash2.h"
 #include "m5_safetensors.h"
 #include "m5_tokenizer.h"
@@ -28,6 +30,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <numeric>
 #include <set>
 #include <string>
 #include <thread>
@@ -208,6 +212,65 @@ int test_sharded_safetensors(const std::string& tmp_dir) {
     CHECK(r.read_as_f32(t1, v1) && v1.size() == 4u && std::fabs(v1[1] - (-2.5f)) < 1e-3f, "BF16->F32 decode failed");
     CHECK(r.read_as_f32(t2, v2) && v2.size() == 3u && std::fabs(v2[2] - 0.3f) < 1e-6f, "F32 decode failed");
     std::printf("[PASS] Sharded HF safetensors reader + VLM/CausalLM prefix normalization\n");
+    return 0;
+}
+
+int test_staged_weight_reads(const std::string& tmp_dir) {
+    using sparkles::m5::StReadWindow;
+    constexpr size_t page = StReadWindow::Page;
+    constexpr size_t count = (8u << 20) + 37u;
+    const std::string dir = tmp_dir + "/staged_weights";
+    CHECK(::mkdir(dir.c_str(), 0755) == 0, "create staged weight directory");
+    const std::string n = std::to_string(count);
+    const std::string hdr = R"({"w":{"dtype":"U8","shape":[)" + n + R"(],"data_offsets":[0,)" + n + "]}}";
+    const uint64_t len = hdr.size();
+    const size_t off = 8u + len;
+    std::vector<uint8_t> bytes(off + count);
+    std::memcpy(bytes.data(), &len, 8u);
+    std::memcpy(bytes.data() + 8u, hdr.data(), len);
+    for (size_t i = 0u; i < count; ++i) bytes[off + i] = uint8_t((i * 97u) ^ (i >> 11u));
+    CHECK(write_file_bytes(dir + "/model.safetensors", bytes.data(), bytes.size()), "write staged weights");
+
+    sparkles::m5::M5SafetensorsReader r;
+    std::string err;
+    CHECK(r.open(dir, err), err.c_str());
+    const auto* w = r.find_exact("w");
+    CHECK(w && w->data_off == off && w->nbytes == count, "staged descriptor");
+    const int fd = r.shard_fd(0);
+    (void)::fsync(fd);
+    r.evict_page_cache_range(0u, 0u, bytes.size());
+    r.prepare_bulk_reads();
+    const size_t capacity = count + StReadWindow::Padding;
+    std::vector<uint8_t> buf(capacity + page + 1u, 0xb7);
+    auto* const base = buf.data() + page - reinterpret_cast<uintptr_t>(buf.data()) % page;
+    uint8_t* src = nullptr;
+    CHECK(r.pread_staged(0u, off, count, base, capacity, src), "cold staged read");
+    const size_t direct = r.direct_bytes();
+    CHECK((direct == 0u || direct == count) && r.staged_bytes() == count, "stage byte accounting");
+    CHECK(src == base + (direct ? off % page : 0u) && !std::memcmp(src, bytes.data() + off, count),
+          "staged bytes match unaligned source at EOF");
+    CHECK(base[-1] == 0xb7 && base[capacity] == 0xb7, "staging guards");
+
+    // Exercise the same aligned-window read on every filesystem, even if the
+    // test directory only supports buffered I/O. Padding beyond EOF is fine.
+    const StReadWindow span = StReadWindow::covering(off, count);
+    CHECK(span.offset + span.skip == off && span.bytes <= capacity && span.bytes % page == 0u,
+          "aligned weight interval");
+    CHECK(span.read(fd, base, count) && !std::memcmp(base + span.skip, bytes.data() + off, count),
+          "short aligned read at EOF still contains all weight bytes");
+    CHECK(!span.read(fd, base, count + 1u), "reject a short weight payload");
+    CHECK(r.pread_staged(0u, off, count, base, capacity, src) && src == base &&
+          r.direct_bytes() == direct && !std::memcmp(src, bytes.data() + off, count),
+          "resident pages use buffered read");
+    CHECK(r.pread_staged(0u, off + 19u, count - 30u, base + 1u, count - 30u, src) &&
+          src == base + 1u && !std::memcmp(src, bytes.data() + off + 19u, count - 30u),
+          "unaligned slot uses exact fallback");
+    CHECK(!r.pread_staged(0u, off, count, base, count - 1u, src) &&
+          !r.pread_staged(0u, off + 1u, count, base, capacity, src) &&
+          !r.pread_staged(1u, off, count, base, capacity, src), "reject invalid staged ranges");
+    r.close();
+    CHECK(!r.direct_enabled() && !r.staged_bytes() && !r.direct_bytes(), "staged reader reset");
+    std::printf("[PASS] Cold and resident safetensors staging, guarded EOF, direct_bytes=%zu\n", direct);
     return 0;
 }
 
@@ -3216,6 +3279,193 @@ int test_m5_dflash2() {
     return 0;
 }
 
+int test_m5_ordered_routes() {
+    using sparkles::m5::M5RouteSpan;
+    // Cover a single hot expert, repeated top-10 lists, disjoint IDs,
+    // a masked route, and arbitrary overlap across both warp boundaries.
+    uint32_t rng = 43;
+    for (unsigned rows = 1; rows <= 8; ++rows) {
+        const unsigned n = 10 * rows;
+        for (unsigned pattern = 0; pattern < 256; ++pattern) {
+            unsigned id[80], base[512]{}, counts[512]{}, expected_rank[80]{};
+            uint32_t masks[512][3]{};
+            unsigned valid = 0;
+            for (unsigned p = 0; p < n; ++p) {
+                rng = rng * 1664525u + 1013904223u;
+                const unsigned e = pattern == 0 ? 511u : pattern == 1 ? p % 10 :
+                                   pattern == 2 ? p : pattern == 3 ? 512u : (rng >> 8) % (pattern * 2 + 5);
+                id[p] = e;
+                if (e >= 512) continue;
+                masks[e][p / 32] |= 1u << (p % 32);
+                expected_rank[p] = counts[e]++;
+                ++valid;
+            }
+            unsigned scan = 0, tiles = 0;
+            bool used[80]{}, tile_used[80]{};
+            for (unsigned e = 0; e < 512; ++e) tiles += (counts[e] + rows - 1) / rows;
+            for (unsigned p = 0; p < n; ++p) {
+                const unsigned e = id[p];
+                if (e >= 512) continue;
+                const auto span = M5RouteSpan::from_masks(masks[e], p / 32, p % 32);
+                CHECK(span.rank == expected_rank[p] && span.count == counts[e], "expert ballot rank or size");
+                if (!span.rank) base[e] = scan;
+                scan += span.contribution(rows);
+                const unsigned idx = (base[e] & 0xffffu) + span.rank;
+                CHECK(idx < valid && !used[idx], "duplicate or out-of-range sorted route");
+                used[idx] = true;
+                if (span.rank % rows == 0) {
+                    const unsigned tile = (base[e] >> 16) + span.rank / rows;
+                    CHECK(tile < tiles && !tile_used[tile], "overlapping expert descriptors");
+                    tile_used[tile] = true;
+                }
+            }
+            CHECK(scan == (tiles << 16) + valid, "expert descriptor or route count");
+        }
+    }
+    std::puts("[PASS] Ordered MXFP4 expert routes, packed scan and repeated IDs across three warps");
+    return 0;
+}
+
+int test_m5_split_layout() {
+    using Layout = sparkles::m5::M5MqaSplitLayout;
+    static_assert(Layout::Floats * sizeof(float) == 3 * 1024 * 1024);
+    // Each head writes an entire aligned 256-float vector. The dense
+    // producer and the cross-slot producer still use the paired ABI.
+    for (unsigned rows = 1; rows <= 32; ++rows) {
+        const unsigned pairs = (rows + 1) / 2;
+        const unsigned splits = rows <= Layout::Rows ? Layout::Splits : Layout::Slots / pairs;
+        std::vector<bool> used(Layout::Floats / Layout::Dim);
+        for (unsigned r = 0; r < rows; ++r)
+            for (unsigned h = 0; h < Layout::Heads; ++h)
+                for (unsigned split = 0; split < splits; ++split) {
+                    const unsigned off = Layout::offset(r, h, split, splits);
+                    const unsigned slot = (r / 2) * splits + split;
+                    const unsigned warp = (r % 2) * 2 + h / 8;
+                    CHECK(off == ((slot * 4 + warp) * 8 + h % 8) * 256, "pair producer ABI changed");
+                    CHECK(off % Layout::Dim == 0 && off + Layout::Dim <= Layout::Floats, "split pool overflow");
+                    CHECK(!used[off / Layout::Dim], "overlapping split outputs");
+                    used[off / Layout::Dim] = true;
+                }
+        if (rows == Layout::Rows || rows == 32)
+            CHECK(std::find(used.begin(), used.end(), false) == used.end(), "split pool gap");
+    }
+    std::puts("[PASS] Sparse MQA split ownership, paired layout and 3 MiB bound");
+    return 0;
+}
+
+// Exercise the pending-ballot policy with an independent FP32/ID
+// reference. The CPU model uses ordinary sorting in place of warp shuffles.
+int test_m5_q2_pending_lists() {
+    using Layout = m5_df::Q2ScreenLayout;
+    constexpr unsigned V = m5_df::V, K = m5_df::Top;
+    using List = std::array<uint64_t, K>;
+    auto merge = [](List& best, const List& next) {
+        std::array<uint64_t, 2 * K> keys;
+        std::copy(best.begin(), best.end(), keys.begin());
+        std::copy(next.begin(), next.end(), keys.begin() + K);
+        std::partial_sort(keys.begin(), keys.begin() + K, keys.end(), std::greater<uint64_t>{});
+        std::copy_n(keys.begin(), K, best.begin());
+    };
+    std::vector<float> logits(V);
+    std::vector<uint32_t> ref(V);
+    uint32_t rng = 91;
+    for (unsigned pattern = 0; pattern < 4; ++pattern) {
+        for (unsigned i = 0; i < V; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            if (pattern == 0) logits[i] = i % 2 ? -0.f : 0.f;
+            if (pattern == 1) logits[i] = float(int(i) - int(V / 2));
+            if (pattern == 2) logits[i] = -float(1 + (rng >> 24));
+            if (pattern == 3) logits[i] = float(int(rng >> 8) - (1 << 23)) * 0.0001f;
+        }
+        std::iota(ref.begin(), ref.end(), 0u);
+        std::partial_sort(ref.begin(), ref.begin() + K, ref.end(), [&](unsigned i, unsigned j) {
+            return logits[i] == logits[j] ? i < j : logits[i] > logits[j];
+        });
+        auto key = [&](unsigned id) {
+            const float score = logits[id] == 0.f ? 0.f : logits[id];
+            uint32_t bits;
+            std::memcpy(&bits, &score, sizeof(bits));
+            return Layout::key(bits, id);
+        };
+        for (unsigned blocks : {1u, 95u, 96u, 192u}) {
+            List winners{};
+            for (unsigned b = 0; b < blocks; ++b) {
+                List best{}, pending{};
+                unsigned count = 0;
+                auto flush = [&] {
+                    merge(best, pending);
+                    pending.fill(0);
+                    count = 0;
+                };
+                const unsigned end = Layout::boundary(b + 1, V / 128, blocks);
+                for (unsigned g = Layout::boundary(b, V / 128, blocks); g < end; ++g) {
+                    const uint64_t floor = best.back();
+                    for (unsigned q = 0; q < 128; q += K) {
+                        List ballot{};
+                        unsigned n = 0;
+                        for (unsigned lane = 0; lane < K; ++lane) {
+                            const uint64_t candidate = key(g * 128 + q + lane);
+                            if (candidate > floor) ballot[n++] = candidate;
+                        }
+                        if (count + n > K) flush();
+                        std::copy_n(ballot.begin(), n, pending.begin() + count);
+                        count += n;
+                    }
+                    if (Layout::drain(count, g + 1 == end)) flush();
+                }
+                CHECK(!count, "Q2 consumed an incomplete producer list");
+                merge(winners, best);
+            }
+            for (unsigned j = 0; j < K; ++j)
+                CHECK(winners[j] == key(ref[j]), "Q2 pending ballots changed winning score or ID");
+        }
+    }
+    std::puts("[PASS] Q2 deferred top-32 matches direct FP32 ranking across all 262144 IDs");
+    return 0;
+}
+
+int test_m5_q2_screen_layout() {
+    using Layout = m5_df::Q2ScreenLayout;
+    for (unsigned groups : {512u, 1024u, m5_df::V / 128u}) {
+        for (unsigned blocks : {1u, 47u, 48u, 95u, 96u, 191u, 192u}) {
+            unsigned next = 0;
+            for (unsigned b = 0; b < blocks; ++b) {
+                unsigned lo = Layout::boundary(b, groups, blocks);
+                unsigned hi = Layout::boundary(b + 1, groups, blocks);
+                CHECK(lo == next && lo < hi && hi <= groups, "Q2 overlap, hole or empty CTA");
+                next = hi;
+            }
+            CHECK(next == groups, "Q2 final group omitted");
+        }
+    }
+    // A word holds two independent halfwords. Check every possible
+    // halfword with a different value in the other half.
+    for (uint32_t bank = 0; bank < 65536; ++bank) {
+        const uint32_t word = bank | ((bank ^ 0xa59bu) << 16);
+        const uint32_t upper = Layout::upper_bytes(word);
+        for (unsigned shift : {0u, 16u})
+            for (unsigned i = 0; i < 4; ++i)
+                CHECK(((upper >> (shift + 2 * i)) & 3u) == ((word >> (shift + 8 + 2 * i)) & 3u),
+                      "Q2 high-byte pair order");
+    }
+    for (unsigned row = 0; row < 7; ++row) {
+        bool seen[128]{};
+        for (unsigned warp = 0; warp < 8; ++warp)
+            for (unsigned group = 0; group < 8; ++group) {
+                const unsigned col = 16 * warp + group;
+                const unsigned dest = Layout::column(row & ~1u, col);
+                for (unsigned delta : {0u, 8u}) {
+                    const unsigned index = dest ^ delta;
+                    CHECK(index < 128 && !seen[index], "Q2 score bank alias");
+                    CHECK(Layout::column(row, col + delta) == index, "Q2 producer and reader disagree");
+                    seen[index] = true;
+                }
+            }
+    }
+    std::puts("[PASS] Q2 full vocabulary, high-byte pairs and score banks for rows 1 through 7");
+    return 0;
+}
+
 } /* anonymous namespace */
 
 int main(int argc, char** argv) {
@@ -3225,9 +3475,14 @@ int main(int argc, char** argv) {
     const std::string tmp_dir(tmp_c);
 
     int rc = test_wave2_dflash2_host();
+    if (rc == 0 && test_m5_ordered_routes() != 0) rc = 1;
+    if (rc == 0 && test_m5_split_layout() != 0) rc = 1;
+    if (rc == 0 && test_m5_q2_screen_layout() != 0) rc = 1;
+    if (rc == 0 && test_m5_q2_pending_lists() != 0) rc = 1;
     if (rc == 0 && test_m5_dflash2() != 0) rc = 1;
     if (rc == 0 && test_nano_flash_patterns_and_config(tmp_dir) != 0) rc = 1;
     if (rc == 0 && test_sharded_safetensors(tmp_dir) != 0)            rc = 1;
+    if (rc == 0 && test_staged_weight_reads(tmp_dir) != 0)            rc = 1;
     if (rc == 0 && test_mistral_native_params_and_consolidated(tmp_dir) != 0) rc = 1;
     if (rc == 0 && test_packed_mxfp4_converted_format(tmp_dir) != 0)  rc = 1;
     if (rc == 0 && test_m5_default_min_p_sampling() != 0)             rc = 1;

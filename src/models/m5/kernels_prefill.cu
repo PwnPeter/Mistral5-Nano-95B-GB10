@@ -1357,6 +1357,9 @@ __global__ void __launch_bounds__(128, 2) k_m5_mxfp8_omma_tma_128t_128x128x64(
 
     const float    inv_clamp = (FUSE_RELU2 && relu2_clamp > 0.0f) ? fast_rcp_f32(relu2_clamp) : 0.0f;
     const uint64_t y_ef_pol  = ST_CS ? l2_evict_first_policy() : 0ull;
+    // The consumer can fetch its first immutable W tile during this
+    // epilogue. Its activation TMA and scale reads follow m5_pdl_wait.
+    if constexpr (PACK_RELU2) m5_pdl_signal(pdl_flags);
     const bool     vec256_ok = ((M & 15u) == 0u) && ((((uintptr_t)Y) & 31u) == 0u);
     if constexpr (PACK_RELU2) {
         // The 128-channel tile owns four complete scale groups per token.
@@ -10331,7 +10334,8 @@ bool try_launch_linear_bf16_prefill_tc(
                                        st.encode_tma_2d_u8_64x128(tmW, W.data, W.rows, W.cols, !use_h1) &&
                                        st.encode_tma_2d_u8_64x128(tmX, d_x_e4m3, T, W.cols, true);
             if (pack_relu2_out && (!tma_ok || !st.packed_relu2_tma_ready)) return false;
-            const bool     chain_pdl = !prepacked_x && use_pdl && tma_ok;
+            // The producer can also be the packed wide read or ReLU2 epilogue.
+            const bool     chain_pdl = use_pdl && tma_ok;
             const bool     do_disc   = !prepacked_x && tma_ok && (T >= 512u) && (x_q_bytes >= (1ull << 20));
             uint32_t*      const d_bn_done = do_disc ? d_bn_done_buf : nullptr;
             const uint8_t* const d_x_disc  = do_disc ? d_x_e4m3 : nullptr;
@@ -10349,7 +10353,7 @@ bool try_launch_linear_bf16_prefill_tc(
             if (tma_ok) {
                 const size_t   y_bytes  = (size_t)W.rows * (size_t)T * sizeof(__nv_bfloat16);
                 const bool     st_cs    = (y_bytes > (20ull << 20));
-                const uint32_t gemm_pdl = chain_pdl ? 1u : 0u;
+                const uint32_t gemm_pdl = chain_pdl ? (pack_relu2_out ? 3u : 1u) : 0u;
                 if (accumulate) {
                     if (st_cs) {
                         pdl_launch(k_m5_mxfp8_omma_tma_128t_128x128x64<true, true, false>, grid, 128u, M5_MXFP8_TMA_SMEM_BYTES, stream, chain_pdl,
@@ -10362,9 +10366,8 @@ bool try_launch_linear_bf16_prefill_tc(
                         launch_clamped_relu2_inplace(Y, T * W.rows, relu2_clamp, stream);
                     }
                 } else if (pack_relu2_out) {
-                    k_m5_mxfp8_omma_tma_128t_128x128x64<false, false, true, true>
-                        <<<grid, 128u, M5_MXFP8_TMA_SMEM_BYTES, stream>>>(
-                            tmW, tmX, d_w_sf_t, d_x_sf_t, Y, W.rows, T, W.cols, 0u, nullptr, nullptr, relu2_clamp, use_snkx);
+                    pdl_launch(k_m5_mxfp8_omma_tma_128t_128x128x64<false, false, true, true>, grid, 128u, M5_MXFP8_TMA_SMEM_BYTES, stream, chain_pdl,
+                        tmW, tmX, d_w_sf_t, d_x_sf_t, Y, W.rows, T, W.cols, gemm_pdl, nullptr, nullptr, relu2_clamp, use_snkx);
                 } else if (fuse_relu2) {
                     if (st_cs) {
                         pdl_launch(k_m5_mxfp8_omma_tma_128t_128x128x64<false, true, true>, grid, 128u, M5_MXFP8_TMA_SMEM_BYTES, stream, chain_pdl,

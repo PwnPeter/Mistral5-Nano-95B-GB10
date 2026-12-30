@@ -2,6 +2,11 @@
 #include "m5_engine_internal.h"
 #include "m5_dflash2.h"
 
+static_assert(m5_verify_graph_layout(M5VerifyLayout::Linear6, M5NanoSpec::H) == M5VerifyLayout::Standard);
+static_assert(m5_verify_graph_layout(M5VerifyLayout::Linear8, M5NanoSpec::H) == M5VerifyLayout::Standard);
+static_assert(m5_verify_graph_layout(M5VerifyLayout::Tree8, M5NanoSpec::H) == M5VerifyLayout::Tree8);
+static_assert(m5_verify_graph_layout(M5VerifyLayout::Linear6, 128u) == M5VerifyLayout::Linear6);
+
 // The same synthetic checkpoint as the Q2 verifier tests, including Pixtral.
 // No proposal model is needed to force every match length on both branches.
 static int test_m5_tree_verifier(const std::string& dir, bool graph, bool fp8) {
@@ -54,13 +59,15 @@ static int test_m5_tree_verifier(const std::string& dir, bool graph, bool fp8) {
         };
         int32_t rows[] = {101, 991, 375, 418, 282, 293, 247, 985};
         const int32_t main[] = {rows[0], rows[4], rows[5], rows[6], rows[7], 132};
-        Result alt, primary, linear, tiled, tree;
+        Result alt, primary, linear, six, tiled, tree;
         CHECK(reset() && run(rows, 4, alt), "alternate linear reference");
         CHECK(reset() && run(main, 4, primary) && run(main+4, 2, primary, 4), "primary linear reference");
         CHECK(reset() && run(rows, 4, linear) && run(rows+4, 4, linear, 4), "linear width-four reference");
+        CHECK(reset() && run(rows, 6, six, 0, M5VerifyLayout::Linear6), "paired six-row graph");
         CHECK(reset() && run(rows, 8, tiled, 0, M5VerifyLayout::Linear8), "padded eight-row graph");
         CHECK(reset() && run(rows, 8, tree, 0, M5VerifyLayout::Tree8), "forked eight-row graph");
         for (unsigned r = 0; r < 8; ++r) {
+            CHECK(r >= 6 || six.same(r, linear, r), "linear six-row hidden state or token differs from reference");
             CHECK(tiled.same(r, linear, r), "linear eight-row hidden state or token differs from two four-row calls");
             CHECK(tree.same(r, r < 4 ? alt : primary, r < 4 ? r : r-3),
                   "forked hidden state or token differs from independent ancestry");
@@ -93,9 +100,10 @@ static int test_m5_tree_verifier(const std::string& dir, bool graph, bool fp8) {
             }
         }
         if (graph) {
-            CHECK(e->decode_graphs.verify_df[pos + 8 > e->cfg.index_topk][0].exec &&
+            CHECK(e->decode_graphs.verify_df[pos + 6 > e->cfg.index_topk][2].exec &&
+                  e->decode_graphs.verify_df[pos + 8 > e->cfg.index_topk][0].exec &&
                   e->decode_graphs.verify_df[pos + 5 > e->cfg.index_topk][1].exec,
-                  "both eight-row CUDA graphs must be captured");
+                  "all three custom-shape CUDA graphs must be captured");
         }
     }
     if (graph && fp8) {
@@ -130,11 +138,13 @@ static int test_m5_tree_verifier(const std::string& dir, bool graph, bool fp8) {
             token = next;
         }
         std::puts("[PASS] 512 synthetic AR and MTP token IDs agree");
-        for (unsigned depth : {1u, 3u, 5u, 7u, 0u}) {
+        // Retain the eight-row padded depth-five control alongside the six-row path.
+        for (auto [depth, width] : {std::pair{1u, 2u}, {3u, 4u}, {4u, 6u}, {5u, 6u},
+                                   {5u, 8u}, {7u, 8u}, {0u, 8u}}) {
             const bool tree = depth == 0;
-            const unsigned width = tree || depth > 3 ? 8 : depth + 1;
             const auto layout = tree ? M5VerifyLayout::Tree8 :
-                width == 8 ? M5VerifyLayout::Linear8 : M5VerifyLayout::Standard;
+                width == 8 ? M5VerifyLayout::Linear8 :
+                width == 6 ? M5VerifyLayout::Linear6 : M5VerifyLayout::Standard;
             unsigned n = 0, rounds = 0, lengths = 0;
             CHECK(start(token) && token == reference.front(), "synthetic candidate prefill");
             const uint32_t slot = 0;

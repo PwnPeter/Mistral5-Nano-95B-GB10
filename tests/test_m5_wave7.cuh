@@ -35,7 +35,105 @@ static inline float w7_randf(uint64_t& s, float scale) {
     return (static_cast<float>(w7_rng(s) & 0xFFFFu) / 32768.0f - 1.0f) * scale;
 }
 
-static int check_single_read_dense_t58(bool bench) {
+// Compare the previous paired T=8 schedule against the full-tile schedule.
+// At T=6 compare 4+2 with 3+3. Each graph must match independent T=1 calls
+// before it can enter the timing loop. Capture fixes the dispatch choice.
+static int check_wave9_mxfp8_tiles(cudaStream_t st, const M5LinearWeight& w, const bf* x,
+                                   bf* y, const std::vector<uint16_t>& ref,
+                                   unsigned copies, bool bench) {
+    struct Dispatch {
+        bool tree = m5_tree_verify;
+        bool pair, full;
+        Dispatch(unsigned t, bool candidate)
+            : pair(m5_set_tree_pair_tiles(t != 6u || candidate)),
+              full(m5_set_full_tm_tiles(candidate)) { m5_tree_verify = true; }
+        ~Dispatch() {
+            m5_tree_verify = tree;
+            m5_set_tree_pair_tiles(pair);
+            m5_set_full_tm_tiles(full);
+        }
+    };
+    const size_t bytes = size_t(w.rows) * w.cols;
+    const size_t span = size_t(8) * w.rows;
+    std::vector<uint16_t> out(span * copies);
+    for (unsigned t : {4u, 6u, 8u}) {
+        cudaGraphExec_t exec[2]{};
+        for (int mode = 0; mode < 2; ++mode) {
+            Dispatch dispatch(t, mode != 0);
+            cudaGraph_t graph{};
+            CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess,
+                  "begin MXFP8 tile capture");
+            for (unsigned i = 0; i < copies; ++i) {
+                M5LinearWeight item = w;
+                item.data = static_cast<const uint8_t*>(w.data) + i * bytes;
+                item.scale = w.scale + i * (bytes / 32u);
+                launch_linear_bf16(x, item, y + i * span, t, false, st);
+            }
+            CHECK(cudaStreamEndCapture(st, &graph) == cudaSuccess &&
+                  cudaGraphInstantiate(&exec[mode], graph, 0) == cudaSuccess &&
+                  cudaGraphDestroy(graph) == cudaSuccess, "capture MXFP8 tile graph");
+            CHECK(cudaMemsetAsync(y, 0xff, out.size() * 2, st) == cudaSuccess &&
+                  cudaGraphLaunch(exec[mode], st) == cudaSuccess &&
+                  cudaMemcpyAsync(out.data(), y, out.size() * 2, cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+                  cudaStreamSynchronize(st) == cudaSuccess, "replay MXFP8 tile graph");
+            for (unsigned i = 0; i < copies; ++i) {
+                const auto dst = out.begin() + i * span;
+                const size_t count = size_t(t) * w.rows;
+                CHECK(std::equal(ref.begin(), ref.begin() + count, dst), "MXFP8 graph differs from T=1");
+                CHECK(std::all_of(dst + count, dst + span, [](uint16_t v) { return v == 0xffffu; }),
+                      "MXFP8 graph wrote beyond live output");
+            }
+        }
+
+        // Exercise all three output paths separately. Accumulation starts
+        // from the same nonzero BF16 values in the two runs.
+        for (int kind = 0; kind < 3; ++kind) {
+            const size_t words = size_t(t) * w.rows * (kind == 2 ? 2 : 1);
+            std::vector<uint16_t> result[2];
+            for (int mode = 0; mode < 2; ++mode) {
+                Dispatch dispatch(t, mode != 0);
+                result[mode].resize(words);
+                if (kind == 0) {
+                    CHECK(cudaMemcpyAsync(y, ref.data(), span * 2, cudaMemcpyHostToDevice, st) == cudaSuccess,
+                          "MXFP8 accumulation seed");
+                    launch_linear_bf16(x, w, y, t, true, st);
+                } else {
+                    CHECK(cudaMemsetAsync(y, mode ? 0x7f : 0xff, words * 2, st) == cudaSuccess,
+                          "MXFP8 overwrite canary");
+                }
+                if (kind == 1) launch_linear_bf16_relu2(x, w, y, t, 10.f, st);
+                if (kind == 2) {
+                    CHECK(try_launch_linear_fp32_out(x, w, reinterpret_cast<float*>(y), t, st),
+                          "MXFP8 FP32 output dispatch");
+                }
+                CHECK(cudaMemcpyAsync(result[mode].data(), y, words * 2, cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+                      cudaStreamSynchronize(st) == cudaSuccess, "MXFP8 epilogue output");
+            }
+            CHECK(result[0] == result[1], "MXFP8 epilogue differs from control");
+        }
+        if (bench) {
+            cudaEvent_t a{}, b{};
+            CHECK(cudaEventCreate(&a) == cudaSuccess && cudaEventCreate(&b) == cudaSuccess, "tile events");
+            std::vector<float> times[2];
+            for (int i = 0; i < 16; ++i) for (int j = 0; j < 2; ++j) {
+                const int mode = j ^ (i & 1);
+                float ms = 0.f;
+                CHECK(cudaEventRecord(a, st) == cudaSuccess && cudaGraphLaunch(exec[mode], st) == cudaSuccess &&
+                      cudaEventRecord(b, st) == cudaSuccess && cudaEventSynchronize(b) == cudaSuccess &&
+                      cudaEventElapsedTime(&ms, a, b) == cudaSuccess, "time MXFP8 tile graph");
+                if (i >= 5) times[mode].push_back(ms * 1000.f / copies);
+            }
+            for (auto& arm : times) std::sort(arm.begin(), arm.end());
+            std::printf("[BENCH-W9] MXFP8 %ux%u T=%u copies=%u control=%.3f test=%.3f us\n",
+                        w.rows, w.cols, t, copies, times[0][5], times[1][5]);
+            cudaEventDestroy(a); cudaEventDestroy(b);
+        }
+        for (auto graph : exec) cudaGraphExecDestroy(graph);
+    }
+    return 0;
+}
+
+static int check_single_read_dense_t58(bool bench, bool legacy_timings = true) {
     M5CausalScope causal(true);
     struct TileGuard {
         bool prev = m5_tree_verify;
@@ -100,7 +198,24 @@ static int check_single_read_dense_t58(bool bench) {
                   "Wave 7 BF16 single-read T=5..8 diverged from T=1 reference!");
         }
 
-        if (bench && !sh.relu2) {
+        if (sh.rows == 768u && sh.cols == 3072u) {
+            M5LinearWeight wk = lw, ww = lw;
+            wk.rows = 128u;
+            ww.rows = 4u;
+            ww.data = d_w + wk.rows * sh.cols;
+            std::vector<uint16_t> pair[2];
+            for (int mode = 0; mode < 2; ++mode) {
+                TileGuard tg(mode != 0);
+                pair[mode].resize(6 * (wk.rows + ww.rows));
+                launch_idx_wk_w_bf16(d_x, wk, ww, d_out, d_out + 6 * wk.rows, 6u, st);
+                CHECK(cudaMemcpyAsync(pair[mode].data(), d_out, pair[mode].size() * 2,
+                                      cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+                      cudaStreamSynchronize(st) == cudaSuccess, "six-row indexer output");
+            }
+            CHECK(pair[0] == pair[1], "paired indexer triples differ from 4+2");
+        }
+
+        if (bench && legacy_timings && !sh.relu2) {
             cudaEvent_t e0, e1;
             cudaEventCreate(&e0); cudaEventCreate(&e1);
             const int reps = 300;
@@ -124,10 +239,13 @@ static int check_single_read_dense_t58(bool bench) {
         cudaFree(d_x); cudaFree(d_w); cudaFree(d_ref); cudaFree(d_out);
     }
 
-    // 1B. MXFP8 projections: [3072, 3072] and [12288, 3072]
+    // 1B. Native MXFP8 output, MLP up, GDP input and MLP down projections.
     const Shape fp8_shapes[] = {
         {3072u, 3072u, false, "mxfp8_3072x3072"},
         {12288u, 3072u, false, "mxfp8_12288x3072"},
+        {18528u, 3072u, false, "mxfp8_18528x3072"},
+        {3072u, 12288u, false, "mxfp8_3072x12288"},
+        {770u, 1056u, false, "mxfp8_row_and_k_tail"},
     };
     for (const auto& sh : fp8_shapes) {
         const uint32_t maxT = 8u;
@@ -135,18 +253,27 @@ static int check_single_read_dense_t58(bool bench) {
         std::vector<uint16_t> h_x(maxT * sh.cols);
         std::vector<uint8_t> h_w(size_t(sh.rows) * sh.cols), h_sc(n_blk);
         for (auto& v : h_x) v = w7_f2bf(w7_randf(seed, 1.5f));
-        for (auto& b : h_w) b = static_cast<uint8_t>(w7_rng(seed) & 0x77u);
+        for (auto& b : h_w) b = static_cast<uint8_t>(w7_rng(seed) & 0xf7u);
         for (auto& sc : h_sc) sc = static_cast<uint8_t>(122u + (w7_rng(seed) % 8u));
+        // Avoid measuring the L2-resident case. Every graph traverses at
+        // least 56 MiB of physically distinct weights in benchmark mode.
+        const bool time_tiles = bench && sh.rows >= 3072u;
+        const unsigned copies = time_tiles ? unsigned((56u * 1024u * 1024u + h_w.size() - 1) / h_w.size()) : 1u;
         bf *d_x = nullptr, *d_ref = nullptr, *d_out = nullptr;
         uint8_t *d_w = nullptr, *d_sc = nullptr;
         CHECK(cudaMalloc(&d_x, h_x.size() * 2) == cudaSuccess &&
-              cudaMalloc(&d_w, h_w.size()) == cudaSuccess &&
-              cudaMalloc(&d_sc, h_sc.size()) == cudaSuccess &&
+              cudaMalloc(&d_w, copies * h_w.size()) == cudaSuccess &&
+              cudaMalloc(&d_sc, copies * h_sc.size()) == cudaSuccess &&
               cudaMalloc(&d_ref, maxT * sh.rows * 2) == cudaSuccess &&
-              cudaMalloc(&d_out, maxT * sh.rows * 2) == cudaSuccess, "w7 mxfp8 alloc");
+              cudaMalloc(&d_out, std::max(copies, 2u) * maxT * sh.rows * 2) == cudaSuccess, "w7 mxfp8 alloc");
         CHECK(cudaMemcpyAsync(d_x, h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice, st) == cudaSuccess &&
               cudaMemcpyAsync(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice, st) == cudaSuccess &&
               cudaMemcpyAsync(d_sc, h_sc.data(), h_sc.size(), cudaMemcpyHostToDevice, st) == cudaSuccess, "w7 mxfp8 h2d");
+        for (unsigned i = 1u; i < copies; ++i) {
+            CHECK(cudaMemcpyAsync(d_w + i * h_w.size(), d_w, h_w.size(), cudaMemcpyDeviceToDevice, st) == cudaSuccess &&
+                  cudaMemcpyAsync(d_sc + i * h_sc.size(), d_sc, h_sc.size(), cudaMemcpyDeviceToDevice, st) == cudaSuccess,
+                  "MXFP8 streaming weight set");
+        }
         M5LinearWeight lw{};
         lw.data = d_w; lw.scale = d_sc; lw.rows = sh.rows; lw.cols = sh.cols; lw.format = M5_WEIGHT_MXFP8;
 
@@ -170,7 +297,10 @@ static int check_single_read_dense_t58(bool bench) {
                   "Wave 7 MXFP8 single-read T=5..8 diverged from T=1 reference!");
         }
 
-        if (bench) {
+        CHECK(check_wave9_mxfp8_tiles(st, lw, d_x, d_out, ref_host, copies, time_tiles) == 0,
+              "native MXFP8 verification tiles");
+
+        if (bench && legacy_timings && sh.cols == 3072u && sh.rows <= 12288u) {
             cudaEvent_t e0, e1;
             cudaEventCreate(&e0); cudaEventCreate(&e1);
             const int reps = 200;
@@ -194,6 +324,7 @@ static int check_single_read_dense_t58(bool bench) {
     }
 
     cudaStreamDestroy(st);
+    std::puts("[PASS] Wave 9 MXFP8 T=4/6/8 graphs, output tails, epilogues and paired indexer");
     std::puts("[PASS] Wave 7 single-read T=5..8 BF16 (fc1/fc2/relu2) & MXFP8 (3072/12288) 0-ULP bit-exact");
     return 0;
 }
@@ -208,7 +339,7 @@ static int check_single_read_moe_t58(bool bench) {
     cudaStream_t st{};
     CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess, "w7 moe stream");
 
-    constexpr uint32_t E = 32u, TOPK = 4u, H = 768u, D = 128u, maxT = 8u;
+    constexpr uint32_t E = 20u, TOPK = 4u, H = M5NanoSpec::LATENT_DIM, D = M5NanoSpec::MOE_I, maxT = 8u;
     constexpr uint32_t w1_row_bytes = H / 2u;
     constexpr uint32_t w1_sc_cols   = H / 32u;
     constexpr uint32_t w2_row_bytes = D / 2u;
@@ -238,8 +369,11 @@ static int check_single_read_moe_t58(bool bench) {
 
     bf *d_x = nullptr, *d_mid = nullptr, *d_ref = nullptr, *d_out = nullptr;
     uint8_t *d_w1 = nullptr, *d_w1s = nullptr, *d_w2 = nullptr, *d_w2s = nullptr, *d_w2c = nullptr, *d_w2cs = nullptr;
-    int32_t *d_ids = nullptr; float *d_wts = nullptr;
+    int32_t *d_ids = nullptr; float *d_wts = nullptr, *d_acc = nullptr;
     CHECK(cudaMalloc(&d_x, h_x.size() * 2) == cudaSuccess &&
+          // The production route dispatcher requires valid accumulation storage,
+          // including when it later selects the ordered rank buffer.
+          cudaMalloc(&d_acc, maxT * H * sizeof(float)) == cudaSuccess &&
           cudaMalloc(&d_mid, maxT * TOPK * D * 2) == cudaSuccess &&
           cudaMalloc(&d_ref, maxT * H * 2) == cudaSuccess &&
           cudaMalloc(&d_out, maxT * H * 2) == cudaSuccess &&
@@ -276,7 +410,7 @@ static int check_single_read_moe_t58(bool bench) {
     for (uint32_t t = 0u; t < maxT; ++t) {
         TileGuard tg(false);
         launch_m5_routed_experts(d_x + t * H, ew, d_ids + t * TOPK, d_wts + t * TOPK,
-                                 d_ref + t * H, d_mid, nullptr, 1u, TOPK, 0.f, st);
+                                 d_ref + t * H, d_mid, d_acc, 1u, TOPK, 0.f, st);
     }
     std::vector<uint16_t> ref_host(maxT * H), out_host(maxT * H);
     CHECK(cudaStreamSynchronize(st) == cudaSuccess &&
@@ -286,7 +420,7 @@ static int check_single_read_moe_t58(bool bench) {
         CHECK(cudaMemsetAsync(d_out, 0, T * H * 2, st) == cudaSuccess, "w7 moe zero");
         {
             TileGuard tg(true);
-            launch_m5_routed_experts(d_x, ew, d_ids, d_wts, d_out, d_mid, nullptr, T, TOPK, 0.f, st);
+            launch_m5_routed_experts(d_x, ew, d_ids, d_wts, d_out, d_mid, d_acc, T, TOPK, 0.f, st);
         }
         CHECK(cudaStreamSynchronize(st) == cudaSuccess &&
               cudaMemcpy(out_host.data(), d_out, T * H * 2, cudaMemcpyDeviceToHost) == cudaSuccess, "w7 moe out");
@@ -300,17 +434,17 @@ static int check_single_read_moe_t58(bool bench) {
         const int reps = 300;
         for (int mode : {0, 1, 1, 0}) {
             for (int w = 0; w < 20; ++w) {
-                if (mode == 1) { TileGuard tg(true); launch_m5_routed_experts(d_x, ew, d_ids, d_wts, d_out, d_mid, nullptr, 8u, TOPK, 0.f, st); }
+                if (mode == 1) { TileGuard tg(true); launch_m5_routed_experts(d_x, ew, d_ids, d_wts, d_out, d_mid, d_acc, 8u, TOPK, 0.f, st); }
                 else { TileGuard tg(false);
-                       launch_m5_routed_experts(d_x, ew, d_ids, d_wts, d_out, d_mid, nullptr, 4u, TOPK, 0.f, st);
-                       launch_m5_routed_experts(d_x + 4u * H, ew, d_ids + 4u * TOPK, d_wts + 4u * TOPK, d_out + 4u * H, d_mid, nullptr, 4u, TOPK, 0.f, st); }
+                       launch_m5_routed_experts(d_x, ew, d_ids, d_wts, d_out, d_mid, d_acc, 4u, TOPK, 0.f, st);
+                       launch_m5_routed_experts(d_x + 4u * H, ew, d_ids + 4u * TOPK, d_wts + 4u * TOPK, d_out + 4u * H, d_mid, d_acc, 4u, TOPK, 0.f, st); }
             }
             cudaEventRecord(e0, st);
             for (int r = 0; r < reps; ++r) {
-                if (mode == 1) { TileGuard tg(true); launch_m5_routed_experts(d_x, ew, d_ids, d_wts, d_out, d_mid, nullptr, 8u, TOPK, 0.f, st); }
+                if (mode == 1) { TileGuard tg(true); launch_m5_routed_experts(d_x, ew, d_ids, d_wts, d_out, d_mid, d_acc, 8u, TOPK, 0.f, st); }
                 else { TileGuard tg(false);
-                       launch_m5_routed_experts(d_x, ew, d_ids, d_wts, d_out, d_mid, nullptr, 4u, TOPK, 0.f, st);
-                       launch_m5_routed_experts(d_x + 4u * H, ew, d_ids + 4u * TOPK, d_wts + 4u * TOPK, d_out + 4u * H, d_mid, nullptr, 4u, TOPK, 0.f, st); }
+                       launch_m5_routed_experts(d_x, ew, d_ids, d_wts, d_out, d_mid, d_acc, 4u, TOPK, 0.f, st);
+                       launch_m5_routed_experts(d_x + 4u * H, ew, d_ids + 4u * TOPK, d_wts + 4u * TOPK, d_out + 4u * H, d_mid, d_acc, 4u, TOPK, 0.f, st); }
             }
             cudaEventRecord(e1, st); cudaEventSynchronize(e1);
             float ms = 0.f; cudaEventElapsedTime(&ms, e0, e1);
@@ -319,7 +453,7 @@ static int check_single_read_moe_t58(bool bench) {
         cudaEventDestroy(e0); cudaEventDestroy(e1);
     }
 
-    cudaFree(d_x); cudaFree(d_mid); cudaFree(d_ref); cudaFree(d_out);
+    cudaFree(d_x); cudaFree(d_mid); cudaFree(d_acc); cudaFree(d_ref); cudaFree(d_out);
     cudaFree(d_w1); cudaFree(d_w1s); cudaFree(d_w2); cudaFree(d_w2s);
     cudaFree(d_w2c); cudaFree(d_w2cs); cudaFree(d_ids); cudaFree(d_wts);
     cudaStreamDestroy(st);
@@ -327,12 +461,11 @@ static int check_single_read_moe_t58(bool bench) {
     return 0;
 }
 
-static int check_fused_q2_top32(bool bench) {
+static int check_fused_q2_top32(bool bench, uint32_t V) {
     namespace q2 = sparkles::sm121::lm_head_q2::detail;
     cudaStream_t st{};
     CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess, "w7 q2 stream");
 
-    const uint32_t V = bench ? m5_df::V : 65536u;
     const uint32_t H = m5_df::H; // 3072
     const uint32_t n_tiles = V / 16u;
     const uint32_t n_k = H / 32u;
@@ -356,7 +489,7 @@ static int check_fused_q2_top32(bool bench) {
     uint32_t* d_codes = nullptr;
     __half2* d_meta = nullptr;
     __half* d_xfp16 = nullptr;
-    float *d_xscale = nullptr, *d_xsum = nullptr, *d_logits = nullptr, *d_scratch = nullptr;
+    float *d_xscale = nullptr, *d_xsum = nullptr, *d_logits = nullptr;
     uint32_t *d_dummy = nullptr;
     float *d_ref_stage_v = nullptr, *d_ref_v = nullptr, *d_fus_v = nullptr;
     int32_t *d_ref_stage_i = nullptr, *d_ref_i = nullptr, *d_fus_i = nullptr;
@@ -368,7 +501,6 @@ static int check_fused_q2_top32(bool bench) {
           cudaMalloc(&d_xscale, 8u * sizeof(float)) == cudaSuccess &&
           cudaMalloc(&d_xsum, 8u * n_k * sizeof(float)) == cudaSuccess &&
           cudaMalloc(&d_logits, size_t(7u) * V * sizeof(float)) == cudaSuccess &&
-          cudaMalloc(&d_scratch, size_t(m5_df::AttnScratchFloats) * sizeof(float)) == cudaSuccess &&
           cudaMalloc(&d_dummy, 64u * sizeof(uint32_t)) == cudaSuccess &&
           cudaMalloc(&d_ref_stage_v, size_t(7u) * leg_grid * m5_df::Top * sizeof(float)) == cudaSuccess &&
           cudaMalloc(&d_ref_stage_i, size_t(7u) * leg_grid * m5_df::Top * sizeof(int32_t)) == cudaSuccess &&
@@ -387,12 +519,12 @@ static int check_fused_q2_top32(bool bench) {
         m5_df::detail::top32(d_logits, rows, d_ref_v, d_ref_i, d_ref_stage_v, d_ref_stage_i, st, true, V);
     };
 
-    for (uint32_t rows : {3u, 4u, 7u}) {
+    for (uint32_t rows : {3u, 4u, 7u, 1u, 2u, 5u, 6u}) {
         q2::k_q2_prep_x<<<rows, 256, 0, st>>>(d_x, d_xfp16, d_xscale, d_xsum,
             d_dummy, d_dummy + 16, d_dummy + 24, d_dummy + 32, d_dummy + 40, d_dummy + 48, rows, H);
         run_legacy(rows);
         CHECK(m5_df::detail::launch_fused_q2_top32(d_codes, d_meta, d_xfp16, d_xscale,
-                                                   rows, V, d_fus_v, d_fus_i, d_scratch, st),
+                                                   rows, V, d_fus_v, d_fus_i, st),
               "launch_fused_q2_top32 failed");
         CHECK(cudaStreamSynchronize(st) == cudaSuccess, "w7 q2 sync");
 
@@ -406,11 +538,25 @@ static int check_fused_q2_top32(bool bench) {
         for (uint32_t r = 0u; r < rows; ++r) {
             for (uint32_t k = 0u; k < m5_df::Top; ++k) {
                 const uint32_t idx = r * m5_df::Top + k;
-                if (ref_i[idx] != fus_i[idx]) {
+                if (ref_i[idx] != fus_i[idx] || std::memcmp(&ref_v[idx], &fus_v[idx], sizeof(float))) {
                     std::fprintf(stderr, "W7 fused Q2 mismatch rows=%u r=%u k=%u: ref=(id=%d v=%.6f) fus=(id=%d v=%.6f)\n",
                                  rows, r, k, ref_i[idx], ref_v[idx], fus_i[idx], fus_v[idx]);
                     return 1;
                 }
+            }
+        }
+
+        // Re-run the three-row regression with an uneven number of
+        // lists and with both ends of the supported producer range.
+        if (rows == 3) {
+            for (unsigned blocks : {1u, 95u, 96u, m5_df::detail::MaxQ2Blocks}) {
+                CHECK(m5_df::detail::launch_fused_q2_top32(d_codes, d_meta, d_xfp16, d_xscale,
+                      rows, V, d_fus_v, d_fus_i, st, blocks), "Q2 three-row regression launch");
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess &&
+                      cudaMemcpy(fus_i.data(), d_fus_i, fus_i.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                      cudaMemcpy(fus_v.data(), d_fus_v, fus_v.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                      ref_i == fus_i && !std::memcmp(ref_v.data(), fus_v.data(), ref_v.size() * sizeof(float)),
+                      "three-row Q2 group or merge boundary changed a winning score or ID");
             }
         }
 
@@ -421,12 +567,12 @@ static int check_fused_q2_top32(bool bench) {
             for (int mode : {0, 1, 1, 0}) {
                 for (int w = 0; w < 10; ++w) {
                     if (mode == 0) run_legacy(rows);
-                    else m5_df::detail::launch_fused_q2_top32(d_codes, d_meta, d_xfp16, d_xscale, rows, V, d_fus_v, d_fus_i, d_scratch, st);
+                    else m5_df::detail::launch_fused_q2_top32(d_codes, d_meta, d_xfp16, d_xscale, rows, V, d_fus_v, d_fus_i, st);
                 }
                 cudaEventRecord(e0, st);
                 for (int rep = 0; rep < reps; ++rep) {
                     if (mode == 0) run_legacy(rows);
-                    else m5_df::detail::launch_fused_q2_top32(d_codes, d_meta, d_xfp16, d_xscale, rows, V, d_fus_v, d_fus_i, d_scratch, st);
+                    else m5_df::detail::launch_fused_q2_top32(d_codes, d_meta, d_xfp16, d_xscale, rows, V, d_fus_v, d_fus_i, st);
                 }
                 cudaEventRecord(e1, st); cudaEventSynchronize(e1);
                 float ms = 0.f; cudaEventElapsedTime(&ms, e0, e1);
@@ -438,11 +584,11 @@ static int check_fused_q2_top32(bool bench) {
     }
 
     cudaFree(d_x); cudaFree(d_codes); cudaFree(d_meta); cudaFree(d_xfp16); cudaFree(d_xscale);
-    cudaFree(d_xsum); cudaFree(d_logits); cudaFree(d_scratch); cudaFree(d_dummy);
+    cudaFree(d_xsum); cudaFree(d_logits); cudaFree(d_dummy);
     cudaFree(d_ref_stage_v); cudaFree(d_ref_stage_i);
     cudaFree(d_ref_v); cudaFree(d_ref_i); cudaFree(d_fus_v); cudaFree(d_fus_i);
     cudaStreamDestroy(st);
-    std::printf("[PASS] Wave 7 fused zero-DRAM Q2 screen + top-32 (V=%u, rows=4/7) bit-exact rank/ID parity\n", V);
+    std::printf("[PASS] Fused Q2 screen + top-32 (V=%u, rows=1..7) bit-exact scores and IDs\n", V);
     return 0;
 }
 
@@ -592,7 +738,8 @@ static int run_wave7_tests(bool bench = false) {
     CHECK(check_hybrid_arbiter_and_fork() == 0, "Wave 7 hybrid arbiter & adaptive fork");
     CHECK(check_single_read_dense_t58(bench) == 0, "Wave 7 single-read T=5..8 BF16 & MXFP8");
     CHECK(check_single_read_moe_t58(bench) == 0, "Wave 7 single-read T=5..8 routed MoE MXFP4");
-    CHECK(check_fused_q2_top32(bench) == 0, "Wave 7 fused zero-DRAM Q2 screen + top32");
+    CHECK(check_fused_q2_top32(false, 65536u) == 0, "Q2 prefix control");
+    CHECK(check_fused_q2_top32(bench, m5_df::V) == 0, "full-vocabulary fused Q2 screen + top32");
     CHECK(check_wave8_dense_linear8_mqa(bench) == 0, "Wave 8 fused dense Linear8 MQA");
     return 0;
 }

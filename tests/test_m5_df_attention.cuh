@@ -252,6 +252,22 @@ inline int run_layer(bool sliding) {
             CHECK(std::memcmp(raw.data() + off, qkv.data() + off, W * sizeof(bf)) == 0, "DFlash noise V unchanged");
         }
         CHECK(reference(ctx, sliding, cache, qkv, output) == 0, "DFlash split-K attention against dense CPU reference");
+        if (!sliding) {
+            // The final eight-query path must still consume K and V from
+            // every noise row. Restore raw QKV before normalizing again.
+            std::vector<bf> shallow(Block * H);
+            CHECK(cudaMemcpyAsync(b.qkv, raw.data(), raw.size() * sizeof(bf), cudaMemcpyHostToDevice, b.stream)
+                      == cudaSuccess && cudaMemsetAsync(b.out, 0x5a, output.size() * sizeof(bf), b.stream)
+                      == cudaSuccess, "reset short final attention");
+            attention(b.cache, b.qkv, b.norms, b.norms + D, b.out, b.ctx, layer, splits, b.scratch, b.stream, true);
+            CHECK(cudaMemcpyAsync(shallow.data(), b.out, shallow.size() * sizeof(bf), cudaMemcpyDeviceToHost, b.stream)
+                      == cudaSuccess && cudaStreamSynchronize(b.stream) == cudaSuccess, "short final attention output");
+            CHECK(std::memcmp(shallow.data(), output.data(), 8 * H * sizeof(bf)) == 0,
+                  "short final attention matches first eight full results bytewise");
+            const auto* tail = reinterpret_cast<const unsigned char*>(shallow.data() + 8 * H);
+            CHECK(std::all_of(tail, tail + 8 * H * sizeof(bf), [](unsigned char b) { return b == 0x5a; }),
+                  "short final attention preserved unused rows");
+        }
     }
     return 0;
 }

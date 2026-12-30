@@ -9,15 +9,50 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <cstdlib>
 #include <fstream>
 #include <iterator>
 
 namespace m5_df {
 constexpr unsigned H = 3072, I = 12288, D = 128, Q = 24, KV = 8, V = 262144;
-constexpr unsigned L = 5, Block = 16, Window = 4096, Rank = 256, Top = 32;
+constexpr unsigned L = M5NanoSpec::DF2_TAPS, Block = 16, Window = 4096, Rank = 256, Top = 32;
 constexpr unsigned Mask = 999, Groups = H / 16, Delta = 2 * 4 * Groups;
 constexpr unsigned Taps[L] = {0, 10, 19, 29, 39};
+
+// Screening works on contiguous blocks of 128 complete vocabulary rows.
+// The lane unpacker reads bits [0,7] and [16,23] of each packed word.
+struct Q2ScreenLayout {
+#ifdef __CUDACC__
+    __host__ __device__
+#endif
+    static constexpr unsigned boundary(unsigned part, unsigned groups, unsigned producers) {
+        return part * groups / producers;
+    }
+#ifdef __CUDACC__
+    __host__ __device__
+#endif
+    static constexpr uint32_t upper_bytes(uint32_t word) { return word >> 8; }
+#ifdef __CUDACC__
+    __host__ __device__
+#endif
+    static constexpr unsigned column(unsigned row, unsigned token) {
+        return token ^ ((row / 2) * 8);
+    }
+    // Input is the bit representation of a finite, zero-canonicalized
+    // score. Larger keys win, with smaller vocabulary IDs winning ties.
+#ifdef __CUDACC__
+    __host__ __device__
+#endif
+    static constexpr uint64_t key(uint32_t bits, uint32_t id) {
+        const uint32_t order = bits ^ ((bits >> 31) ? 0xffffffffu : 0x80000000u);
+        return (uint64_t(order) << 32) | uint32_t(~id);
+    }
+#ifdef __CUDACC__
+    __host__ __device__
+#endif
+    static constexpr bool drain(unsigned pending, bool last_group) {
+        return pending == Top || (last_group && pending != 0);
+    }
+};
 
 // Retain the BF16 split-K reference plan for the standalone attention parity suite.
 constexpr unsigned AttnChunk = 256, AttnMaxSplit = 32;
@@ -275,9 +310,8 @@ struct History {
         for (unsigned j = 0; j < (accepted < proposed ? 7u : proposed); ++j)
             survival[j] += .125f * (float(j < accepted) - survival[j]);
 
-        // Wave 8: strictly choose between k=3 (M=4) and k=7 (M=8).
-        // Linear6 (k=5, M=6) splits MXFP8 projections into 2 sequential launches (2x DRAM reads)
-        // and regressed cli_code_df2_lin to 42.85 ms/cyc in Wave 7.
+        // Preserve the measured k=3 and k=7 adaptive operating points.
+        // Fixed depths and budget tails may still select the paired 3+3 path.
         const float y3 = 1.f + survival[0] + survival[1] + survival[2];
         const float y7 = y3 + survival[3] + survival[4] + survival[5] + survival[6];
         const float r3 = y3 / 29.5f;

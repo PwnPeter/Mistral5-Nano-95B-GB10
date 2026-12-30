@@ -26,7 +26,7 @@ using bf = __nv_bfloat16;
 // Reorder each 16x256 tile of the private gate/up matrix in place at load.
 // A lane consumes four E2M1 pairs per m16n8k16 instruction. Keep the two
 // halves of the original k256 accumulation order (0,1,4,5,... then 2,3,6,7,...)
-// and leave the scale bytes in their original row-major layout.
+// and permute the corresponding scale vectors separately below.
 static __global__ void retile(uint8_t* data, unsigned cols) {
     __shared__ __align__(16) uint8_t bytes[16][128];
     const unsigned tid = threadIdx.x, row = tid / 4, offset = (tid % 4) * 32;
@@ -46,6 +46,37 @@ static __global__ void retile(uint8_t* data, unsigned cols) {
     p[1] = make_uint4(word(4), word(5), word(6), word(7));
 }
 
+// Transpose the scale vectors of 16 rows in place at load. Each warp
+// then reads two contiguous 128-byte spans per K tile. In row-major
+// storage its 16 vectors touched 16 different sectors instead of eight.
+// One CTA owns an entire stripe, so this needs only cols bytes of SMEM.
+static __global__ void stripe_scales(uint8_t* scales, unsigned cols) {
+    extern __shared__ uint4 tile[];
+    const unsigned tiles = cols / 256;
+    auto* stripe = reinterpret_cast<uint4*>(scales + size_t(blockIdx.x) * cols);
+    for (unsigned j = threadIdx.x; j < 16 * tiles; j += blockDim.x)
+        tile[j] = stripe[j];
+    __syncthreads();
+    for (unsigned j = threadIdx.x; j < 16 * tiles; j += blockDim.x)
+        stripe[j] = tile[(j % 16) * tiles + j / 16];
+}
+
+template<bool Streaming>
+__device__ __forceinline__ void load_scales(const uint8_t* scales, unsigned row, unsigned cols,
+                                             unsigned i, uint64_t policy, uint4& lo, uint4& hi) {
+    const auto* stripe = reinterpret_cast<const uint4*>(scales + size_t(row / 16) * cols);
+    const unsigned offset = i * 16 + row % 16;
+    if constexpr (Streaming) {
+        lo = sparkles::sm121::ld_evict_first_u4(stripe + offset, policy);
+        hi = sparkles::sm121::ld_evict_first_u4(stripe + offset + 8, policy);
+    } else {
+        // The eight-warp fused gate runs up against the register limit
+        // with two additional inline cache-hinted loads on CUDA 13.0.
+        lo = stripe[offset];
+        hi = stripe[offset + 8];
+    }
+}
+
 __device__ __forceinline__ uint32_t expand(unsigned code, unsigned scale) {
     float x, y;
     sparkles::sm121::e2m1x2_to_f32x2_sm121(code, x, y);
@@ -54,10 +85,8 @@ __device__ __forceinline__ uint32_t expand(unsigned code, unsigned scale) {
     return *reinterpret_cast<const unsigned*>(&v);
 }
 
-// One CTA of 4 warps executes retiled SM121 NVFP4 MMA:
-//   - FusedGate=true:  2 warps gate + 2 warps up on 32 output channels -> fused SwiGLU.
-//   - FusedGate=false: 4 warps compute 64 independent output channels -> coalesced uint4 BF16 store.
-// Keeps the exact k256 accumulation order and BF16 conversion boundaries of k_linear_nvfp4_hmma.
+// Each warp produces 16 channels. The fused gate assigns half of the
+// warps to each matrix and rounds both inputs before applying SwiGLU.
 template<unsigned Rows, bool FusedGate = true, unsigned Warps = 4>
 static __global__ void __launch_bounds__(Warps * 32) project(
         const bf* x, const uint8_t* data, const uint8_t* scales,
@@ -92,8 +121,7 @@ static __global__ void __launch_bounds__(Warps * 32) project(
         const unsigned offset = i * 128 + t * 32;
         ld_evict_first_256b_u8(data + row * (cols / 2) + offset, policy, w0, w1);
         ld_evict_first_256b_u8(data + (row + 8) * (cols / 2) + offset, policy, w2, w3);
-        s0 = reinterpret_cast<const uint4*>(scales + row * (cols / 16))[i];
-        s1 = reinterpret_cast<const uint4*>(scales + (row + 8) * (cols / 16))[i];
+        load_scales<false>(scales, row, cols, i, policy, s0, s1);
     };
     float4 a{}, b{};
     load(0);
@@ -173,28 +201,33 @@ static __global__ void __launch_bounds__(Warps * 32) project(
     }
 }
 
-// Wave 8: 4-way Split-K retiled SM121 NVFP4 linear for tall-K w.down (3072x12288, 48 K-tiles -> 192 CTAs = 4 CTAs/SM GB10).
-// Reduces cold-DRAM latency by -16.4% (73.34 -> 61.34 us) with 0 spills and 0 extra VRAM (reuses df.scratch).
-template<unsigned Rows, unsigned SplitK = 4>
-static __global__ void __launch_bounds__(128) project_splitk(
+// Each CTA owns 32 or 64 output channels and complete 256-element
+// K tiles. A split can start on an odd tile, so both the stage and
+// the read use the absolute tile parity. Scales stay striped by 16 rows.
+template<unsigned Rows, unsigned SplitK = 4, unsigned Warps = 4>
+static __global__ void __launch_bounds__(Warps * 32) project_splitk(
         const bf* x, const uint8_t* data, const uint8_t* scales,
         float scale2, unsigned n, unsigned cols, float* partial) {
     using namespace sparkles::sm121;
     static_assert(Rows == 8 || Rows == 16);
+    static_assert(Warps == 2 || Warps == 4);
+    constexpr unsigned Threads = Warps * 32;
+    constexpr unsigned ColsPerCta = Warps * 16;
+    constexpr unsigned C4 = Warps * 4;
     const unsigned tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     const unsigned g = lane / 4, t = lane % 4;
-    const unsigned row = blockIdx.x * 64 + warp * 16 + g;
+    const unsigned row = blockIdx.x * ColsPerCta + warp * 16 + g;
     const unsigned ks = blockIdx.y;
     const unsigned kt_per = (cols / 256) / SplitK;
     const unsigned i_beg = ks * kt_per, i_end = i_beg + kt_per;
     __shared__ union {
         uint4 x[2][Rows][32];
-        float y[Rows][68];
+        float y[Rows][ColsPerCta + 4];
     } sm;
     auto swizzle = [](unsigned r, unsigned col) { return col ^ ((r & 7) * 2); };
     auto stage = [&](unsigned i) {
         #pragma unroll
-        for (unsigned j = tid; j < Rows * 32; j += 128) {
+        for (unsigned j = tid; j < Rows * 32; j += Threads) {
             unsigned r = j / 32, col = j % 32;
             cp_async_ca_16(&sm.x[i % 2][r][swizzle(r, col)], x + r * cols + i * 256 + col * 8, 16);
         }
@@ -206,8 +239,7 @@ static __global__ void __launch_bounds__(128) project_splitk(
         const unsigned offset = i * 128 + t * 32;
         ld_evict_first_256b_u8(data + size_t(row) * (cols / 2) + offset, policy, w0, w1);
         ld_evict_first_256b_u8(data + size_t(row + 8) * (cols / 2) + offset, policy, w2, w3);
-        s0 = reinterpret_cast<const uint4*>(scales + size_t(row) * (cols / 16))[i];
-        s1 = reinterpret_cast<const uint4*>(scales + size_t(row + 8) * (cols / 16))[i];
+        load_scales<true>(scales, row, cols, i, policy, s0, s1);
     };
     float4 a{}, b{};
     load(i_beg);
@@ -258,9 +290,9 @@ static __global__ void __launch_bounds__(128) project_splitk(
     __syncthreads();
     float* dst = partial + size_t(ks) * Rows * n;
     #pragma unroll
-    for (unsigned j = tid; j < Rows * 16; j += 128) {
-        const unsigned r = j / 16, c4 = j % 16;
-        *reinterpret_cast<float4*>(dst + r * n + blockIdx.x * 64 + c4 * 4) =
+    for (unsigned j = tid; j < Rows * C4; j += Threads) {
+        const unsigned r = j / C4, c4 = j % C4;
+        *reinterpret_cast<float4*>(dst + r * n + blockIdx.x * ColsPerCta + c4 * 4) =
             *reinterpret_cast<const float4*>(&sm.y[r][c4 * 4]);
     }
 }
@@ -269,13 +301,7 @@ template<unsigned SplitK = 4>
 static __global__ void reduce_splitk(const float* __restrict__ partial, bf* __restrict__ out, unsigned total) {
     const unsigned idx = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
     if (idx >= total) return;
-    float4 acc = *reinterpret_cast<const float4*>(partial + idx);
-    #pragma unroll
-    for (unsigned s = 1; s < SplitK; ++s) {
-        const float4 v = *reinterpret_cast<const float4*>(partial + size_t(s) * total + idx);
-        acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
-    }
-    *reinterpret_cast<uint2*>(out + idx) = sparkles::sm121::pack_bf16x4(acc);
+    *reinterpret_cast<uint2*>(out + idx) = reduced_bf16x4<SplitK>(partial, idx, total);
 }
 } // namespace gate_detail
 
@@ -296,6 +322,8 @@ public:
         if (!eng || !src || !n || !k || (k % 128) || valid()) return false;
         if (fused_gate && (n != 2 * I || k % 256)) return false;
         if (retile_linear && (fused_gate || (n % 32) || (k % 256))) return false;
+        // The largest retiled Nano matrix has K=12,288.
+        if ((fused_gate || retile_linear) && k > 48u * 1024u) return false;
         const size_t count = size_t(n) * k;
         // E2M1 pairs, then one E4M3 scale per 16 weights. Keeping the last
         // four bytes for the global scale avoids a separate temporary allocation.
@@ -306,6 +334,7 @@ public:
         sparkles::m5::launch_quantize_bf16_to_nvfp4(src, packed, scales, global, n, k, eng->stream);
         if (fused_gate || retile_linear) {
             gate_detail::retile<<<dim3(n / 16, k / 256),64,0,eng->stream>>>(packed, k);
+            gate_detail::stripe_scales<<<n / 16,256,k,eng->stream>>>(scales, k);
         }
         float scale2;
         if (cudaPeekAtLastError() != cudaSuccess ||
@@ -370,22 +399,40 @@ public:
         return part;
     }
 
-    // M5 dispatches aligned T=5..63 directly to register-unpacking HMMA,
-    // including the fixed 16-row noise block. Retiled draft projections use the
-    // 64-col/CTA SM121 evict-first kernel at rows=8/16. Large context commits use
-    // the existing block-scaled OMMA prefill path. No new scratch in draft graphs.
+    // The caller must consume these partials before reusing attention
+    // scratch on this stream. No allocation or address change during capture.
+    template<unsigned SplitK, unsigned Warps>
+    bool project_partials(const __nv_bfloat16* x, unsigned t, cudaStream_t st, float* scratch) const {
+        constexpr unsigned channels = 16 * Warps;
+        if (!linear_retiled_ || !scratch || (t != 8 && t != 16) ||
+            w_.cols % (256 * SplitK) || w_.rows % channels ||
+            size_t(t) * w_.rows * SplitK > AttnScratchFloats) return false;
+        const auto* data = static_cast<const uint8_t*>(w_.data);
+        const dim3 grid(w_.rows / channels, SplitK);
+        if (t == 8)
+            gate_detail::project_splitk<8, SplitK, Warps><<<grid, Warps * 32, 0, st>>>(
+                x, data, w_.scale, w_.scale2, w_.rows, w_.cols, scratch);
+        else
+            gate_detail::project_splitk<16, SplitK, Warps><<<grid, Warps * 32, 0, st>>>(
+                x, data, w_.scale, w_.scale2, w_.rows, w_.cols, scratch);
+        return true;
+    }
+
+    // Shape-specific schedules for the fixed, retiled proposer. Context
+    // installation and unretiled descriptors retain the native dispatcher.
     void run(const __nv_bfloat16* x, __nv_bfloat16* y, unsigned t, cudaStream_t st, float* splitk_scratch = nullptr) const {
         assert(!gate_layout_);
         if (linear_retiled_) {
             assert(t == 8 || t == 16);
             const auto* data = static_cast<const uint8_t*>(w_.data);
-            if (splitk_scratch && w_.cols >= 8192u && (w_.cols % 1024u) == 0u && (w_.rows % 64u) == 0u) {
-                if (t == 8)
-                    gate_detail::project_splitk<8, 4><<<dim3(w_.rows / 64, 4), 128, 0, st>>>(x, data, w_.scale, w_.scale2, w_.rows, w_.cols, splitk_scratch);
-                else
-                    gate_detail::project_splitk<16, 4><<<dim3(w_.rows / 64, 4), 128, 0, st>>>(x, data, w_.scale, w_.scale2, w_.rows, w_.cols, splitk_scratch);
-                const unsigned total = t * w_.rows;
-                gate_detail::reduce_splitk<4><<<(total / 4 + 255u) / 256u, 256u, 0, st>>>(splitk_scratch, y, total);
+            const unsigned total = t * w_.rows;
+            const unsigned blocks = (total / 4 + 255u) / 256u;
+            if ((w_.cols == I && w_.rows == H && project_partials<4, 4>(x, t, st, splitk_scratch)) ||
+                (w_.cols == H && w_.rows == Delta && project_partials<4, 2>(x, t, st, splitk_scratch))) {
+                gate_detail::reduce_splitk<4><<<blocks, 256, 0, st>>>(splitk_scratch, y, total);
+            } else if (w_.cols == H && (w_.rows == H || w_.rows == attn_detail::Stride) &&
+                       project_partials<3, 4>(x, t, st, splitk_scratch)) {
+                gate_detail::reduce_splitk<3><<<blocks, 256, 0, st>>>(splitk_scratch, y, total);
             } else if (w_.rows <= 2048u) {
                 if (t == 8)
                     gate_detail::project<8, false, 2><<<w_.rows / 32, 64, 0, st>>>(x, data, w_.scale, w_.scale2, w_.rows, w_.cols, y);

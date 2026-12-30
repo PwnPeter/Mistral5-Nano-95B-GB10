@@ -106,7 +106,7 @@ __device__ __forceinline__ void conv_accum(float4& a, float4 x, float4 b, float 
     a.w = fmaf(b.w + d, x.w, a.w);
 }
 
-template<bool Post>
+template<bool Post, unsigned Pitch = Groups>
 __device__ __forceinline__ uint4 conv8(const bf* x, const bf* delta, const bf* base,
                                        const bf* residual, unsigned row, unsigned c) {
     using sparkles::sm121::pack_bf16x4;
@@ -115,7 +115,9 @@ __device__ __forceinline__ uint4 conv8(const bf* x, const bf* delta, const bf* b
     for (unsigned t = 0; t < 4; ++t) {
         if (row >= t) {
             const unsigned k = (Post ? 4 : 0) + t;
-            const float d = float(delta[row * Delta + k * Groups + c / 16]);
+            const unsigned di = Pitch == Groups ? row * Delta + k * Groups + c / 16
+                                                : k * Pitch + (c / 16) % Pitch;
+            const float d = float(delta[di]);
             const auto v = *reinterpret_cast<const uint4*>(x + (row - t) * H + c);
             const auto w = *reinterpret_cast<const uint4*>(base + k * H + c);
             conv_accum(a, unpack4(v.x, v.y), unpack4(w.x, w.y), d);
@@ -135,6 +137,23 @@ __device__ __forceinline__ uint4 conv8(const bf* x, const bf* delta, const bf* b
 static __global__ void conv_pre8(const bf* x, const bf* delta, const bf* base, bf* out) {
     const unsigned row = blockIdx.y, c = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
     *reinterpret_cast<uint4*>(out + row * H + c) = conv8<false>(x, delta, base, nullptr, row, c);
+}
+
+// One CTA owns 64 groups of 16 channels. The first four taps never
+// leave this CTA. Only the post-convolution needs the last four later.
+static __global__ void conv_pre8_split4(const bf* x, const float* partial, bf* delta,
+                                       const bf* base, bf* out) {
+    constexpr unsigned pitch = 64;
+    static_assert(Groups == 3 * pitch && Delta == 8 * Groups);
+    __shared__ __align__(8) bf pre[4 * pitch];
+    const unsigned row = blockIdx.y, tap = threadIdx.x / 16, g = (threadIdx.x % 16) * 4;
+    const unsigned j = row * Delta + tap * Groups + blockIdx.x * pitch + g;
+    const uint2 d = reduced_bf16x4<4>(partial, j, gridDim.y * Delta);
+    if (tap < 4) *reinterpret_cast<uint2*>(pre + tap * pitch + g) = d;
+    else *reinterpret_cast<uint2*>(delta + j) = d;
+    __syncthreads();
+    const unsigned c = (blockIdx.x * 128 + threadIdx.x) * 8;
+    *reinterpret_cast<uint4*>(out + row * H + c) = conv8<false, pitch>(x, pre, base, nullptr, row, c);
 }
 
 // A producer leaves its rounded residual row in shared memory for RMSNorm.
@@ -573,21 +592,23 @@ inline void top32(const float* logits, unsigned rows, float* scores, int32_t* id
     shortlist<<<dim3(1, rows),256,0,st>>>(temp, temp_ids, second, scores, ids);
 }
 
-// Wave 7: Fused Zero-Intermediate-Traffic Q2 Screening + Per-CTA Top-32 for DFlash-2 (rows <= 7).
-// Reads the exact resident eng->q2_lm_head->weights.{codes,meta} read-only (0 changes to lm_head_q2.cuh).
-// Eliminates ALL 168 repeated x_fp16 reloads + __syncthreads() inside the K-loop, ALL 7.34 MB approx_logits
-// DRAM writes/reads, and shortlist_filtered_4k while producing 100% bit-exact top-32.
+// Fused Q2 screening and per-CTA top 32 for shallow DFlash-2 proposals.
+// Keep the full panel in shared memory and emit only ranked candidates.
+// The exact target screen and the native verifier weights stay read-only.
 inline bool use_fused_q2_top32() {
     static const bool enabled = [] {
         const char* v = std::getenv("SPARKLES_M5_DF2_FUSED_Q2_TOP32");
-        return v && *v && (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
-                           std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0);
+        return !v || !*v || (std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 &&
+                             std::strcmp(v, "FALSE") != 0 && std::strcmp(v, "off") != 0);
     }();
     return enabled;
 }
 
 template <int PAIR_IDX>
 __device__ __forceinline__ uint32_t df2_q2_extract_w_h2(uint32_t w_u32, uint32_t sc_h2, uint32_t mn_h2) {
+    // The half2 magic constant only accepts the low byte of each half.
+    // The caller shifts both upper bytes down before decoding pairs 4..7.
+    static_assert(PAIR_IDX >= 0 && PAIR_IDX < 4);
     return sparkles::sm121::lm_head_q2::detail::q2_extract_w_h2<PAIR_IDX>(w_u32, sc_h2, mn_h2);
 }
 
@@ -597,8 +618,7 @@ __device__ __forceinline__ void df2_q2_unpack_meta_h2(uint32_t m_u32, uint32_t& 
 
 __device__ __forceinline__ uint64_t df2_q2_make_key(float x, uint32_t row_id) {
     const uint32_t u = __float_as_uint(isfinite(x) ? (x == 0.f ? 0.f : x) : -FLT_MAX);
-    const uint32_t ord = u ^ ((u >> 31) ? 0xffffffffu : 0x80000000u);
-    return (uint64_t(ord) << 32) | uint32_t(~row_id);
+    return Q2ScreenLayout::key(u, row_id);
 }
 
 __device__ __forceinline__ float df2_q2_decode_key(uint64_t key) {
@@ -606,10 +626,17 @@ __device__ __forceinline__ float df2_q2_decode_key(uint64_t key) {
     return __uint_as_float(ord ^ ((ord >> 31) ? 0x80000000u : 0xffffffffu));
 }
 
-constexpr unsigned FusedQ2Grid4 = 192u;
-constexpr unsigned FusedQ2Grid7 = 96u;
-constexpr unsigned FusedQ2MaxCand4 = 1280u; // 192 * 4 * 1280 * 8B = 7.86 MB <= AttnScratchFloats*4
-constexpr unsigned FusedQ2MaxCand7 = 2560u; //  96 * 7 * 2560 * 8B = 13.76 MB <= AttnScratchFloats*4
+// Two resident 256-thread blocks per SM, bounded by the score arena.
+// The GB10 launch uses 96 lists. Resolve once before graph capture.
+constexpr unsigned MaxQ2Blocks = 192u;
+static_assert((MaxQ2Blocks + 1u) * Top <= FirstPass);
+inline unsigned fused_q2_blocks() {
+    int dev = 0, sms = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+        sms <= 0) return 0;
+    return std::min(MaxQ2Blocks, 2u * unsigned(sms));
+}
 
 __device__ __forceinline__ uint64_t df2_warp_bitonic_sort32_desc(uint64_t v, uint32_t lane) {
     #pragma unroll
@@ -637,284 +664,285 @@ __device__ __forceinline__ uint64_t df2_warp_bitonic_merge_top32_desc(uint64_t a
     return m;
 }
 
-// Wave 8: Zero-Barrier Full-K-Cached Q2 Screen + Lock-Free Per-CTA Top-32 (rows <= 7).
-// Caches all 12 K-slices (K=3072) once in SMEM (24.6 KiB for Capacity=4 -> 4 CTAs/SM;
-// 43.1 KiB for Capacity=7 -> 2 CTAs/SM, strictly <= 48 KiB static SMEM, 0 spills!).
-// Seeds a 32nd-largest floor on the first 256 vocab rows per CTA, then scans the entire
-// remaining 262K vocabulary with ZERO __syncthreads(), emitting only strict >floor hits
-// into the reused attention scratch arena (provably overflow-free even on adversarial inputs).
-template <unsigned Capacity>
-static __global__ void __launch_bounds__(256) k_df2_q2_screen_top32_zb(
+template <unsigned MAX_ROWS>
+static __global__ void __launch_bounds__(256, 2) k_df2_q2_screen_top32(
     const uint32_t* __restrict__ codes,
     const __half2* __restrict__ meta,
     const __half* __restrict__ x_fp16,
     const float* __restrict__ x_scale,
     uint32_t rows,
     uint32_t vocab,
-    uint64_t* __restrict__ cand_buf,
-    uint32_t max_cand_per_cta_tok,
     float* __restrict__ out_scores,
     int32_t* __restrict__ out_ids)
 {
-    static_assert(Capacity == 4u || Capacity == 7u);
-    constexpr unsigned Width = H, Stride = Width >> 2;
-    __shared__ uint2    panel[Capacity][Stride];
-    __shared__ uint64_t s_floor[Capacity];
-    __shared__ uint32_t s_cnt[Capacity];
-
+    static_assert(MAX_ROWS <= 7u && H == 3072u);
+    constexpr unsigned H_Q4 = H >> 2;
+    constexpr unsigned K_TILES = H >> 8;
+    // A warp owns the running top 32 for one row. Other warps feed it
+    // raw logits for one group of 128 IDs. The 7-row panel, scores and
+    // private insertion buffers total 48,384 bytes.
+    __shared__ uint2 panel[MAX_ROWS][H_Q4];
+    // Two score banks let the spare warps start the next group without
+    // waiting for selection. Seven rows only fit one bank under 48 KiB.
+    constexpr unsigned Banks = MAX_ROWS <= 4 ? 2 : 1;
+    __shared__ float scores[Banks][MAX_ROWS][128];
+    __shared__ uint64_t pending[MAX_ROWS][32];
+    uint64_t best = 0;
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
     const uint32_t g    = lane >> 2;
     const uint32_t t    = lane & 3u;
 
-    const uint2* x_q4 = reinterpret_cast<const uint2*>(x_fp16);
-    for (uint32_t j = tid; j < Capacity * Stride; j += 256u) {
-        const uint32_t tok = j / Stride;
-        const uint32_t c   = j - tok * Stride;
-        panel[tok][c ^ ((tok & 3u) << 2) ^ ((c >> 4) & 3u)] =
-            (tok < rows) ? x_q4[j] : make_uint2(0u, 0u);
+    const uint2* x_q4_g = reinterpret_cast<const uint2*>(x_fp16);
+    for (uint32_t idx = tid; idx < rows * H_Q4; idx += 256u) {
+        const uint32_t tok  = idx / H_Q4;
+        const uint32_t col  = idx - tok * H_Q4;
+        const uint32_t kt   = col >> 6;
+        const uint32_t c_in = col & 63u;
+        const uint32_t cs   = c_in ^ ((tok & 3u) << 2) ^ (c_in >> 4);
+        panel[tok][(kt << 6) | cs] = x_q4_g[size_t(tok) * H_Q4 + col];
     }
-    if (tid < Capacity) {
-        s_floor[tid] = 0ull;
-        s_cnt[tid]   = 0u;
-    }
+    __syncthreads();
+
+    const uint32_t total_groups = vocab / 128u;
+    const uint32_t grp_beg = Q2ScreenLayout::boundary(blockIdx.x, total_groups, gridDim.x);
+    const uint32_t grp_end = Q2ScreenLayout::boundary(blockIdx.x + 1, total_groups, gridDim.x);
+    const uint32_t* meta_u32 = reinterpret_cast<const uint32_t*>(meta);
+    const uint64_t l2_pol = sparkles::sm121::l2_evict_first_policy();
     const uint32_t tok0 = t << 1;
     const uint32_t tok1 = tok0 + 1u;
-    const float s0 = (tok0 < rows) ? x_scale[tok0] : 0.f;
-    const float s1 = (tok1 < rows) ? x_scale[tok1] : 0.f;
-    const uint32_t x_tok = (g < Capacity) ? g : 0u;
-    const uint32_t swizzle = ((x_tok & 3u) << 2) ^ t;
-    const uint64_t policy = sparkles::sm121::l2_evict_first_policy();
-    __syncthreads();
+    const float scale = warp < rows ? x_scale[warp] : 0.f;
+    const unsigned dest = Q2ScreenLayout::column(tok0, warp * 16u + g);
 
-    const uint32_t total_rt   = vocab >> 4;
-    const uint32_t cta_rt_beg = (blockIdx.x * total_rt) / gridDim.x;
-    const uint32_t cta_rt_end = ((blockIdx.x + 1u) * total_rt) / gridDim.x;
-    const uint32_t seed_end   = (cta_rt_beg + 16u < cta_rt_end) ? (cta_rt_beg + 16u) : cta_rt_end;
-    const uint32_t* meta_u32  = reinterpret_cast<const uint32_t*>(meta);
-    uint64_t* my_buf = cand_buf + (size_t)blockIdx.x * Capacity * max_cand_per_cta_tok;
-
-    auto eval_tile = [&](uint32_t rt, float& a, float& b, float& c, float& d) {
-        a = 0.f; b = 0.f; c = 0.f; d = 0.f;
-        const size_t c_base = (size_t)rt * Width;
-        const size_t m_base = c_base >> 1;
-        #pragma unroll 1
-        for (uint32_t k = 0u; k < Width; k += 256u) {
-            uint4 lo, hi;
-            sparkles::sm121::ld_evict_first_256b_u8(codes + c_base + k + lane * 8u, policy, lo, hi);
-            const uint4 m = sparkles::sm121::ld_evict_first_u4(meta_u32 + m_base + (k >> 1) + lane * 4u, policy);
-            auto group = [&](uint32_t w0, uint32_t w1, uint32_t m0, uint32_t m1, uint32_t base) {
-                uint32_t sc0, mn0, sc1, mn1;
-                df2_q2_unpack_meta_h2(m0, sc0, mn0);
-                df2_q2_unpack_meta_h2(m1, sc1, mn1);
-                #pragma unroll
-                for (uint32_t half = 0u; half < 2u; ++half) {
-                    const uint32_t x0 = w0 >> (half * 8u), x1 = w1 >> (half * 8u);
-                    const uint32_t col = t * 16u + base + half * 2u;
-                    const uint2 p = panel[x_tok][(k >> 2) + (col ^ swizzle)];
-                    const uint2 q = panel[x_tok][(k >> 2) + ((col + 1u) ^ swizzle)];
-                    sparkles::sm121::mma_m16n8k16_f16_f32(
-                        a, b, c, d,
-                        df2_q2_extract_w_h2<0>(x0, sc0, mn0), df2_q2_extract_w_h2<0>(x1, sc1, mn1),
-                        df2_q2_extract_w_h2<1>(x0, sc0, mn0), df2_q2_extract_w_h2<1>(x1, sc1, mn1),
-                        p.x, p.y);
-                    sparkles::sm121::mma_m16n8k16_f16_f32(
-                        a, b, c, d,
-                        df2_q2_extract_w_h2<2>(x0, sc0, mn0), df2_q2_extract_w_h2<2>(x1, sc1, mn1),
-                        df2_q2_extract_w_h2<3>(x0, sc0, mn0), df2_q2_extract_w_h2<3>(x1, sc1, mn1),
-                        q.x, q.y);
-                }
-            };
-            group(lo.x, hi.x, m.x, m.z, 0u);
-            group(lo.y, hi.y, m.x, m.z, 4u);
-            group(lo.z, hi.z, m.y, m.w, 8u);
-            group(lo.w, hi.w, m.y, m.w, 12u);
-        }
+    // Carry a partial ballot across groups. Once 32 winners exist, most
+    // late groups add just a few keys. A pending key can only raise the
+    // next cutoff, so deferring its merge never excludes a true winner.
+    unsigned count = 0;
+    auto flush = [&]() {
+        __syncwarp();
+        uint64_t v = lane < count ? pending[warp][lane] : 0;
+        __syncwarp();
+        best = df2_warp_bitonic_merge_top32_desc(best, df2_warp_bitonic_sort32_desc(v, lane), lane);
+        count = 0;
     };
 
-    // Phase 1 (seed): first <=16 tiles (<=256 vocab rows/CTA) -> build exact 32nd-largest floor.
-    for (uint32_t rt = cta_rt_beg + warp; rt < seed_end; rt += 8u) {
-        float a, b, c, d;
-        eval_tile(rt, a, b, c, d);
-        const uint32_t r0 = (rt << 4) + g, r1 = r0 + 8u;
+    for (uint32_t grp = grp_beg; grp < grp_end; ++grp) {
+        const uint32_t rt = (grp << 3) + warp;
+        const uint32_t* tile_codes = codes    + uint64_t(rt) * H;
+        const uint32_t* tile_meta  = meta_u32 + uint64_t(rt) * (H >> 1);
+
+        float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+
+        // Prefetch strictly within this group. No code or scale vector
+        // is carried across a score publication or selection barrier.
+        uint4 nx, ny, nm;
+        auto prefetch = [&](uint32_t kt) {
+            const uint32_t k0 = kt << 8;
+            sparkles::sm121::ld_evict_first_256b_u8(tile_codes + k0 + (lane << 3), l2_pol, nx, ny);
+            nm = sparkles::sm121::ld_evict_first_u4(tile_meta + (k0 >> 1) + (lane << 2), l2_pol);
+        };
+        prefetch(0);
+        #pragma unroll 1
+        for (uint32_t kt = 0u; kt < K_TILES; ++kt) {
+            const uint4 c0 = nx, c1 = ny, m01 = nm;
+            if (kt + 1u < K_TILES) prefetch(kt + 1u);
+            const uint32_t kt_off = kt << 6;
+
+            auto run_u32_4steps = [&](uint32_t w0_u32, uint32_t w1_u32,
+                                      uint32_t sc0, uint32_t mn0, uint32_t sc1, uint32_t mn1,
+                                      uint32_t s_base) {
+                const uint32_t tok = g;
+                const uint32_t row_safe = (tok < rows) ? tok : 0u;
+                const uint32_t sw_mask = ((row_safe & 3u) << 2) ^ t;
+                auto mma_step = [&](uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t step) {
+                    const uint32_t c_idx = (t << 4) + s_base + step;
+                    // Unused MMA columns can alias row zero. Their logits
+                    // never enter the candidate set, even for partial panels.
+                    const uint2 xv = panel[row_safe][kt_off | (c_idx ^ sw_mask)];
+                    sparkles::sm121::mma_m16n8k16_f16_f32(d0, d1, d2, d3, a0, a1, a2, a3, xv.x, xv.y);
+                };
+                mma_step(df2_q2_extract_w_h2<0>(w0_u32, sc0, mn0), df2_q2_extract_w_h2<0>(w1_u32, sc1, mn1),
+                         df2_q2_extract_w_h2<1>(w0_u32, sc0, mn0), df2_q2_extract_w_h2<1>(w1_u32, sc1, mn1), 0u);
+                mma_step(df2_q2_extract_w_h2<2>(w0_u32, sc0, mn0), df2_q2_extract_w_h2<2>(w1_u32, sc1, mn1),
+                         df2_q2_extract_w_h2<3>(w0_u32, sc0, mn0), df2_q2_extract_w_h2<3>(w1_u32, sc1, mn1), 1u);
+                const uint32_t w0_hi = Q2ScreenLayout::upper_bytes(w0_u32);
+                const uint32_t w1_hi = Q2ScreenLayout::upper_bytes(w1_u32);
+                mma_step(df2_q2_extract_w_h2<0>(w0_hi, sc0, mn0), df2_q2_extract_w_h2<0>(w1_hi, sc1, mn1),
+                         df2_q2_extract_w_h2<1>(w0_hi, sc0, mn0), df2_q2_extract_w_h2<1>(w1_hi, sc1, mn1), 2u);
+                mma_step(df2_q2_extract_w_h2<2>(w0_hi, sc0, mn0), df2_q2_extract_w_h2<2>(w1_hi, sc1, mn1),
+                         df2_q2_extract_w_h2<3>(w0_hi, sc0, mn0), df2_q2_extract_w_h2<3>(w1_hi, sc1, mn1), 3u);
+            };
+
+            uint32_t sc0a, mn0a, sc1a, mn1a;
+            df2_q2_unpack_meta_h2(m01.x, sc0a, mn0a);
+            df2_q2_unpack_meta_h2(m01.z, sc1a, mn1a);
+            run_u32_4steps(c0.x, c1.x, sc0a, mn0a, sc1a, mn1a, 0u);
+            run_u32_4steps(c0.y, c1.y, sc0a, mn0a, sc1a, mn1a, 4u);
+
+            uint32_t sc0b, mn0b, sc1b, mn1b;
+            df2_q2_unpack_meta_h2(m01.y, sc0b, mn0b);
+            df2_q2_unpack_meta_h2(m01.w, sc1b, mn1b);
+            run_u32_4steps(c0.z, c1.z, sc0b, mn0b, sc1b, mn1b, 8u);
+            run_u32_4steps(c0.w, c1.w, sc0b, mn0b, sc1b, mn1b, 12u);
+        }
+
+        auto& raw = scores[grp % Banks];
+        // XOR the output column within the 32-bank group to let the four
+        // token pairs write distinct banks. Each reader inverts its own XOR.
         if (tok0 < rows) {
-            const uint32_t idx = atomicAdd(&s_cnt[tok0], 2u);
-            my_buf[size_t(tok0) * max_cand_per_cta_tok + idx]      = df2_q2_make_key(a * s0, r0);
-            my_buf[size_t(tok0) * max_cand_per_cta_tok + idx + 1u] = df2_q2_make_key(c * s0, r1);
+            raw[tok0][dest] = d0;
+            raw[tok0][dest ^ 8u] = d2;
         }
         if (tok1 < rows) {
-            const uint32_t idx = atomicAdd(&s_cnt[tok1], 2u);
-            my_buf[size_t(tok1) * max_cand_per_cta_tok + idx]      = df2_q2_make_key(b * s1, r0);
-            my_buf[size_t(tok1) * max_cand_per_cta_tok + idx + 1u] = df2_q2_make_key(d * s1, r1);
+            raw[tok1][dest] = d1;
+            raw[tok1][dest ^ 8u] = d3;
+        }
+        __syncthreads();
+        if (warp < rows) {
+            const uint64_t floor = __shfl_sync(0xffffffffu, best, 31);
+            #pragma unroll 1
+            for (unsigned q = 0; q < 128; q += 32) {
+                const unsigned col = q + lane;
+                const uint64_t key = df2_q2_make_key(raw[warp][Q2ScreenLayout::column(warp, col)] * scale, grp * 128 + col);
+                const unsigned mask = __ballot_sync(0xffffffffu, key > floor);
+                const unsigned added = __popc(mask);
+                // The threshold is conservative after a flush. Keeping extra
+                // candidates cannot evict a winner. Never truncate a ballot.
+                if (count + added > Top) flush();
+                if (key > floor) {
+                    const unsigned rank = __popc(mask & ((1u << lane) - 1));
+                    pending[warp][count + rank] = key;
+                }
+                count += added;
+            }
+            // Seed the cutoff after the first group. Thereafter merge
+            // only full buffers or the last incomplete ballot.
+            if (Q2ScreenLayout::drain(count, grp + 1 == grp_end)) flush();
+        }
+        // With two banks, the next publication barrier also retires
+        // every reader of this bank before any writer can reuse it.
+        if constexpr (Banks == 1) {
+            if (grp + 1u < grp_end) __syncthreads();
         }
     }
-    __syncthreads();
-
     if (warp < rows) {
-        const uint32_t cnt = s_cnt[warp];
-        uint64_t top = 0ull;
-        for (uint32_t off = 0u; off < cnt; off += 32u) {
-            uint64_t v = (off + lane < cnt) ? my_buf[size_t(warp) * max_cand_per_cta_tok + off + lane] : 0ull;
-            v = df2_warp_bitonic_sort32_desc(v, lane);
-            top = (off == 0u) ? v : df2_warp_bitonic_merge_top32_desc(top, v, lane);
-        }
-        my_buf[size_t(warp) * max_cand_per_cta_tok + lane] = top;
-        if (lane == 31u) {
-            s_floor[warp] = top;
-            s_cnt[warp]   = 32u;
-        }
-    }
-    __syncthreads();
-
-    // Phase 2 (main): ZERO __syncthreads() across the entire remaining vocabulary!
-    const uint64_t f0 = (tok0 < rows) ? s_floor[tok0] : ~0ull;
-    const uint64_t f1 = (tok1 < rows) ? s_floor[tok1] : ~0ull;
-    for (uint32_t rt = seed_end + warp; rt < cta_rt_end; rt += 8u) {
-        float a, b, c, d;
-        eval_tile(rt, a, b, c, d);
-        const uint32_t r0 = (rt << 4) + g, r1 = r0 + 8u;
-        if (tok0 < rows) {
-            const uint64_t k0 = df2_q2_make_key(a * s0, r0);
-            const uint64_t k1 = df2_q2_make_key(c * s0, r1);
-            if (k0 > f0) my_buf[size_t(tok0) * max_cand_per_cta_tok + atomicAdd(&s_cnt[tok0], 1u)] = k0;
-            if (k1 > f0) my_buf[size_t(tok0) * max_cand_per_cta_tok + atomicAdd(&s_cnt[tok0], 1u)] = k1;
-        }
-        if (tok1 < rows) {
-            const uint64_t k0 = df2_q2_make_key(b * s1, r0);
-            const uint64_t k1 = df2_q2_make_key(d * s1, r1);
-            if (k0 > f1) my_buf[size_t(tok1) * max_cand_per_cta_tok + atomicAdd(&s_cnt[tok1], 1u)] = k0;
-            if (k1 > f1) my_buf[size_t(tok1) * max_cand_per_cta_tok + atomicAdd(&s_cnt[tok1], 1u)] = k1;
-        }
-    }
-    __syncthreads();
-
-    if (warp < rows) {
-        const uint32_t cnt = s_cnt[warp];
-        uint64_t top = my_buf[size_t(warp) * max_cand_per_cta_tok + lane];
-        for (uint32_t off = 32u; off < cnt; off += 32u) {
-            uint64_t v = (off + lane < cnt) ? my_buf[size_t(warp) * max_cand_per_cta_tok + off + lane] : 0ull;
-            v = df2_warp_bitonic_sort32_desc(v, lane);
-            top = df2_warp_bitonic_merge_top32_desc(top, v, lane);
-        }
         const size_t dst = (size_t(warp) * gridDim.x + blockIdx.x) * Top + lane;
-        if (top != 0ull) {
-            out_scores[dst] = df2_q2_decode_key(top);
-            out_ids[dst]    = int32_t(~uint32_t(top));
-        } else {
-            out_scores[dst] = -CUDART_INF_F;
-            out_ids[dst]    = -1;
-        }
+        out_scores[dst] = df2_q2_decode_key(best);
+        out_ids[dst] = int32_t(~uint32_t(best));
     }
 }
 
-static __global__ void __launch_bounds__(256) shortlist_3k(
+static __global__ void __launch_bounds__(256) merge_q2_lists(
     const float* __restrict__ in, const int32_t* __restrict__ ids,
     unsigned n, float* __restrict__ scores, int32_t* __restrict__ out)
 {
-    using Sort = cub::BlockRadixSort<uint64_t, 256, 4>;
-    using Merge = cub::WarpMergeSort<uint64_t, 2>;
-    __shared__ union {
-        typename Sort::TempStorage sort;
-        typename Merge::TempStorage merge;
-    } tmp;
-    __shared__ uint64_t s_top[32];
-    __shared__ uint64_t s_chunk[32];
-
-    const unsigned row = blockIdx.y, tid = threadIdx.x;
-    const unsigned n_chunks = (n + 1023u) / 1024u;
-    if (tid < 32u) s_top[tid] = 0ull;
-    __syncthreads();
-
-    for (unsigned c = 0u; c < n_chunks; ++c) {
-        const unsigned base = c * 1024u;
-        uint64_t key[4];
-        #pragma unroll
-        for (unsigned i = 0u; i < 4u; ++i) {
-            const unsigned j = base + tid * 4u + i;
-            if (j < n) {
-                const int32_t tid_v = ids[size_t(row) * n + j];
-                const float v = in[size_t(row) * n + j];
-                key[i] = (tid_v >= 0 && tid_v != INT32_MAX) ? df2_q2_make_key(v, uint32_t(tid_v)) : 0ull;
-            } else {
-                key[i] = 0ull;
-            }
-        }
-        Sort(tmp.sort).SortDescendingBlockedToStriped(key);
-        if (tid < 32u) s_chunk[tid] = key[0];
-        __syncthreads();
-        if (tid < 32u) {
-            if (c == 0u) {
-                s_top[tid] = s_chunk[tid];
-            } else {
-                uint64_t pair[2] = {s_top[tid], s_chunk[tid]};
-                Merge(tmp.merge).Sort(pair, cuda::std::greater<uint64_t>{});
-                if (tid < 16u) {
-                    s_top[tid * 2u]      = pair[0];
-                    s_top[tid * 2u + 1u] = pair[1];
-                }
-            }
-        }
-        __syncthreads();
+    // Each producer already sorted a disjoint vocabulary interval. Merging
+    // top-32 lists is associative, including ties (token ID is part of the key).
+    // Eight independent warp reductions and three shared-memory merge rounds
+    // replace three 1,024-key block sorts. Empty intervals contribute zero.
+    static_assert(Top == 32u);
+    __shared__ uint64_t partial[8][Top];
+    const unsigned row = blockIdx.y, warp = threadIdx.x / 32u, lane = threadIdx.x % 32u;
+    uint64_t best = 0;
+    #pragma unroll 2
+    for (unsigned list = warp; list < n / Top; list += 8u) {
+        const unsigned j = row * n + list * Top + lane;
+        const int id = ids[j];
+        const uint64_t next = id >= 0 && id != INT32_MAX ? df2_q2_make_key(in[j], unsigned(id)) : 0ull;
+        best = list < 8u ? next : df2_warp_bitonic_merge_top32_desc(best, next, lane);
     }
-
-    if (tid < Top) {
-        const uint64_t k = s_top[tid];
-        scores[size_t(row) * Top + tid] = df2_q2_decode_key(k);
-        out[size_t(row) * Top + tid]    = int32_t(~uint32_t(k));
+    #pragma unroll
+    for (unsigned stride = 4; stride; stride >>= 1) {
+        if (warp >= stride && warp < 2 * stride) partial[warp][lane] = best;
+        __syncthreads();
+        if (warp < stride) best = df2_warp_bitonic_merge_top32_desc(best, partial[warp + stride][lane], lane);
+    }
+    if (warp == 0) {
+        scores[row * Top + lane] = df2_q2_decode_key(best);
+        out[row * Top + lane] = int32_t(~uint32_t(best));
     }
 }
 
 inline bool launch_fused_q2_top32(
-    const uint32_t* codes, const void* meta_raw, const void* x_fp16_raw, const float* x_scale,
-    unsigned rows, unsigned vocab, float* scores, int32_t* ids, float* scratch, cudaStream_t st)
+    const uint32_t* codes, const void* meta, const void* x_fp16, const float* x_scale,
+    unsigned rows, unsigned vocab, float* scores, int32_t* ids, cudaStream_t st,
+    unsigned blocks = fused_q2_blocks())
 {
-    if (rows == 0u || rows > 7u || vocab == 0u || (vocab & 127u) != 0u || vocab > V || !scratch) return false;
-    const auto* meta = static_cast<const __half2*>(meta_raw);
-    const auto* x_fp16 = static_cast<const __half*>(x_fp16_raw);
-    auto* cand_buf = reinterpret_cast<uint64_t*>(scratch);
-    const unsigned grid = (rows <= 4u) ? FusedQ2Grid4 : FusedQ2Grid7;
-    const unsigned max_cand = (rows <= 4u) ? FusedQ2MaxCand4 : FusedQ2MaxCand7;
-    const unsigned stage_n = grid * Top;
-    const unsigned stage_off = MaxDepth * Top;
-    static_assert(MaxDepth * Top + 4u * FusedQ2Grid4 * Top <= MaxDepth * FirstPass);
-    static_assert(MaxDepth * Top + 7u * FusedQ2Grid7 * Top <= MaxDepth * FirstPass);
-    static_assert(FusedQ2Grid4 * Top <= FirstPass && FusedQ2Grid7 * Top <= FirstPass);
-    static_assert(size_t(FusedQ2Grid4) * 4u * FusedQ2MaxCand4 * sizeof(uint64_t) <= size_t(AttnScratchFloats) * sizeof(float));
-    static_assert(size_t(FusedQ2Grid7) * 7u * FusedQ2MaxCand7 * sizeof(uint64_t) <= size_t(AttnScratchFloats) * sizeof(float));
+    if (!blocks || blocks > MaxQ2Blocks || vocab > V || vocab < blocks * 128u || !scores || !ids) return false;
+    if (!codes || !meta || !x_fp16 || !x_scale || rows == 0u || rows > 7u || (vocab % 128u) != 0u) return false;
+    const unsigned first = blocks * Top;
+    const size_t stage_off = size_t(rows) * Top;
     if (rows <= 4u) {
-        k_df2_q2_screen_top32_zb<4u><<<grid, 256u, 0, st>>>(
-            codes, meta, x_fp16, x_scale, rows, vocab, cand_buf, max_cand, scores + stage_off, ids + stage_off);
+        k_df2_q2_screen_top32<4u><<<blocks, 256, 0, st>>>(
+            codes, reinterpret_cast<const __half2*>(meta),
+            reinterpret_cast<const __half*>(x_fp16), x_scale,
+            rows, vocab, scores + stage_off, ids + stage_off);
     } else {
-        k_df2_q2_screen_top32_zb<7u><<<grid, 256u, 0, st>>>(
-            codes, meta, x_fp16, x_scale, rows, vocab, cand_buf, max_cand, scores + stage_off, ids + stage_off);
+        k_df2_q2_screen_top32<7u><<<blocks, 256, 0, st>>>(
+            codes, reinterpret_cast<const __half2*>(meta),
+            reinterpret_cast<const __half*>(x_fp16), x_scale,
+            rows, vocab, scores + stage_off, ids + stage_off);
     }
-    shortlist_3k<<<dim3(1u, rows), 256u, 0, st>>>(scores + stage_off, ids + stage_off, stage_n, scores, ids);
+    merge_q2_lists<<<dim3(1, rows), 256, 0, st>>>(scores + stage_off, ids + stage_off, first, scores, ids);
     return true;
 }
-
 
 // Refine only 32 shortlisted rows with the existing, read-only native head.
 // Each warp reads one row. This avoids passing draft logit error to the
 // bilinear selector or installing any draft weights in the target.
 template<bool FP8>
-__global__ void refine(const bf* x, const void* head, const uint8_t* scale,
-                       const int32_t* ids, float* scores) {
-    const unsigned row = blockIdx.y, lane = threadIdx.x % 32;
-    const unsigned j = row * Top + blockIdx.x * 8 + threadIdx.x / 32;
-    const unsigned id = ids[j];
-    float sum = 0;
-    #pragma unroll 4
-    for (unsigned i = lane; i < H; i += 32) {
-        const size_t k = size_t(id) * H + i;
-        float w;
-        if constexpr (FP8) {
-            w = sparkles::m5::m5_e4m3_to_f32(static_cast<const uint8_t*>(head)[k])
-              * sparkles::m5::ue8m0_to_f32(scale[k / 32]);
-        } else {
-            w = float(static_cast<const bf*>(head)[k]);
+__global__ void __launch_bounds__(256) refine(const bf* __restrict__ x, const void* __restrict__ head,
+                       const uint8_t* __restrict__ scale,
+                       const int32_t* __restrict__ ids, float* __restrict__ scores) {
+    // Share one activation row across eight candidate IDs. The FP8 path
+    // assigns one complete 32-element scale block to each lane per round.
+    static_assert((H % 32u) == 0u);
+    constexpr unsigned VEC8 = H >> 3;
+    __shared__ __align__(16) uint4 s_x[VEC8];
+    const unsigned row  = blockIdx.y;
+    const unsigned tid  = threadIdx.x;
+    const unsigned lane = tid & 31u;
+    const uint4* x_u4 = reinterpret_cast<const uint4*>(x + size_t(row) * H);
+    for (unsigned v = tid; v < VEC8; v += 256u) {
+        s_x[v] = x_u4[v];
+    }
+    __syncthreads();
+
+    const unsigned j  = row * Top + blockIdx.x * 8u + (tid >> 5);
+    const unsigned id = unsigned(ids[j]);
+    float sum = 0.0f;
+    const uint64_t l2_pol = sparkles::m5::l2_evict_first_policy();
+    if constexpr (FP8) {
+        constexpr unsigned N_BLKS = H >> 5;
+        const uint8_t* w_row = static_cast<const uint8_t*>(head) + size_t(id) * H;
+        const uint8_t* s_row = scale + size_t(id) * N_BLKS;
+        #pragma unroll
+        for (unsigned blk = lane; blk < N_BLKS; blk += 32u) {
+            uint4 wa, wb;
+            sparkles::m5::m5_ld_evict_first_256b(w_row + (blk << 5), l2_pol, wa, wb);
+            const float sc = sparkles::m5::ue8m0_to_f32(s_row[blk]);
+            const unsigned xv = blk << 2;
+            float d = 0.0f;
+            d = sparkles::m5::m5_e4m3x16_bf16x16_fma(d, wa, s_x[xv + 0u], s_x[xv + 1u]);
+            d = sparkles::m5::m5_e4m3x16_bf16x16_fma(d, wb, s_x[xv + 2u], s_x[xv + 3u]);
+            sum = fmaf(d, sc, sum);
         }
-        sum = fmaf(w, float(x[row * H + i]), sum);
+    } else {
+        const uint4* w_row = reinterpret_cast<const uint4*>(static_cast<const bf*>(head) + size_t(id) * H);
+        #pragma unroll 4
+        for (unsigned v = lane; v < VEC8; v += 32u) {
+            const uint4 w4 = sparkles::m5::m5_ld_evict_first_128b(w_row + v, l2_pol);
+            const uint4 x4 = s_x[v];
+            sum = fmaf(sparkles::m5::bf16x2_lo_f32(w4.x), sparkles::m5::bf16x2_lo_f32(x4.x), sum);
+            sum = fmaf(sparkles::m5::bf16x2_hi_f32(w4.x), sparkles::m5::bf16x2_hi_f32(x4.x), sum);
+            sum = fmaf(sparkles::m5::bf16x2_lo_f32(w4.y), sparkles::m5::bf16x2_lo_f32(x4.y), sum);
+            sum = fmaf(sparkles::m5::bf16x2_hi_f32(w4.y), sparkles::m5::bf16x2_hi_f32(x4.y), sum);
+            sum = fmaf(sparkles::m5::bf16x2_lo_f32(w4.z), sparkles::m5::bf16x2_lo_f32(x4.z), sum);
+            sum = fmaf(sparkles::m5::bf16x2_hi_f32(w4.z), sparkles::m5::bf16x2_hi_f32(x4.z), sum);
+            sum = fmaf(sparkles::m5::bf16x2_lo_f32(w4.w), sparkles::m5::bf16x2_lo_f32(x4.w), sum);
+            sum = fmaf(sparkles::m5::bf16x2_hi_f32(w4.w), sparkles::m5::bf16x2_hi_f32(x4.w), sum);
+        }
     }
     const float s = reduce_warp(sum);
     if (!lane) scores[j] = s;

@@ -36,6 +36,7 @@ struct M5CausalScope {
 // Per-thread layout override for paired-width verifier graph benchmarks.
 // Returns the prior setting so a caller can restore it after graph capture.
 bool m5_set_tree_pair_tiles(bool enabled);
+bool m5_set_full_tm_tiles(bool enabled);
 
 
 /* Default deterministic seed for Wave 23A block-16 Randomized Hadamard Transform (WHT-16 / DENSEW4R1). */
@@ -137,14 +138,15 @@ void launch_wide_write(
  * Store the rounded mixer read as T*3072 E4M3 bytes followed by [24,T]
  * uint32_t scales. Its packed storage must be disjoint from all other inputs
  * and outputs. A non-null keep_bf16 preserves that read for the indexer.
- * Pass all three routed pointers together for a second, BF16-only read. */
+ * Pass all three routed pointers together for a second read. With df_tap,
+ * keep_bf16 addresses a column of the [T,5,H] BF16 readout buffer. */
 void launch_nano_wide_write_pack(
     void* streams, const __nv_bfloat16* update,
     const float* write_logit, const float* retention_logit, float max_forget,
     const float* read_logit, const __nv_bfloat16* norm_w, uint8_t* packed,
     uint32_t T, float eps, cudaStream_t stream, __nv_bfloat16* keep_bf16 = nullptr,
     const float* routed_logit = nullptr, const __nv_bfloat16* routed_norm = nullptr,
-    __nv_bfloat16* routed = nullptr, uint8_t* packed_routed = nullptr);
+    __nv_bfloat16* routed = nullptr, uint8_t* packed_routed = nullptr, bool df_tap = false);
 
 inline void launch_nano_shared_mxfp8(
     void* streams, const __nv_bfloat16* update,
@@ -266,6 +268,13 @@ void launch_clamped_relu2_inplace(
     uint32_t N,
     float clamp_val,
     cudaStream_t stream);
+
+// Group the native Nano Q/K/V grids. Return false without launching for
+// unsupported shapes, formats or batched tensor-core arithmetic.
+bool try_launch_nano_qkv_mxfp8(const __nv_bfloat16* x,
+                                const M5LinearWeight& q, const M5LinearWeight& k, const M5LinearWeight& v,
+                                __nv_bfloat16* yq, __nv_bfloat16* yk, __nv_bfloat16* yv,
+                                uint32_t T, cudaStream_t stream);
 
 /* Linear projection supporting BF16 / MXFP8 / MXFP4 / NVFP4 weights:
  *   Y[T, rows] = X[T, cols] @ W[rows, cols]^T (optional add_to_out). */

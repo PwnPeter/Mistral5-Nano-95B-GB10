@@ -26,6 +26,19 @@ inline unsigned fp8_attn_splits(unsigned valid_prefix_rows) {
     return valid_prefix_rows <= 1024 ? 8 : valid_prefix_rows <= 8192 ? 32 : MaxAttnSplits;
 }
 
+// Both the standalone epilogue and convolution must round *after*
+// adding the FP32 partials in increasing split order.
+template<unsigned SplitK>
+__device__ __forceinline__ uint2 reduced_bf16x4(const float* partial, unsigned idx, unsigned total) {
+    float4 acc = *reinterpret_cast<const float4*>(partial + idx);
+    #pragma unroll
+    for (unsigned s = 1; s < SplitK; ++s) {
+        const float4 v = *reinterpret_cast<const float4*>(partial + size_t(s) * total + idx);
+        acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+    }
+    return sparkles::sm121::pack_bf16x4(acc);
+}
+
 namespace attn_detail {
 using bf = __nv_bfloat16;
 using sparkles::sm121::mma_m16n8k16_f16_f32;
@@ -36,13 +49,12 @@ static_assert(D == 128 && Block == 16 && Gqa == 3 && Q * D == H);
 static_assert(MaxAttnSplits <= D);
 
 // A warp owns a head and both coordinates of two half-split NeoX pairs per lane.
-__device__ __forceinline__ void normalize(const bf* x, const bf* w, unsigned pos, bool rope,
-                                          float (&y)[4]) {
+__device__ __forceinline__ void normalize_values(const bf* w, unsigned pos, bool rope,
+                                                 float (&y)[4]) {
     const unsigned lane = threadIdx.x % 32;
     float ss = 0;
     #pragma unroll
     for (unsigned i = 0; i < 4; ++i) {
-        y[i] = float(x[lane + i * 32]);
         ss = fmaf(y[i], y[i], ss);
     }
     const float inv = rsqrtf(sparkles::sm121::warp_sum(ss) * (1.f / D) + 1.e-6f);
@@ -68,7 +80,9 @@ static __global__ void install(const bf* src, const bf* kn, uint8_t* cache, size
     const bf* x = src + size_t(blockIdx.x) * (2 * Width) + head * D;
     uint8_t* y = cache + (layer_base + (sliding ? pos % Window : pos)) * KvRowBytes + head * D;
     float k[4];
-    normalize(x, kn, pos, sliding, k);
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i) k[i] = float(x[threadIdx.x % 32 + 32 * i]);
+    normalize_values(kn, pos, sliding, k);
     #pragma unroll
     for (unsigned i = 0; i < 4; ++i) {
         const unsigned j = (threadIdx.x % 32) + 32 * i;
@@ -77,13 +91,31 @@ static __global__ void install(const bf* src, const bf* kn, uint8_t* cache, size
     }
 }
 
-static __global__ void norm_qk(bf* noise, const bf* qn, const bf* kn, const Context* ctx, bool rope) {
+// A split projection has not written noise yet. Materialize V directly
+// and keep rounded Q/K in registers through RMSNorm and optional RoPE.
+template<bool Split>
+static __global__ void norm_qk(bf* noise, const bf* qn, const bf* kn, const Context* ctx,
+                               bool rope, unsigned query_rows, const float* partial) {
     const unsigned h = blockIdx.y * 8 + threadIdx.x / 32;
-    bf* x = noise + blockIdx.x * Stride + h * D;
+    if (blockIdx.x >= query_rows && h < Q) return;
+    constexpr unsigned plane = Block * Stride;
+    const unsigned first = blockIdx.x * Stride + h * D + threadIdx.x % 32;
     float y[4];
-    normalize(x, h < Q ? qn : kn, ctx->pos + blockIdx.x, rope, y);
     #pragma unroll
-    for (unsigned i = 0; i < 4; ++i) x[threadIdx.x % 32 + 32 * i] = bf(y[i]);
+    for (unsigned i = 0; i < 4; ++i) {
+        const unsigned j = first + 32 * i;
+        if constexpr (Split) {
+            float sum = partial[j] + partial[plane + j];
+            sum += partial[2 * plane + j];
+            y[i] = float(bf(sum));
+        } else {
+            y[i] = float(noise[j]);
+        }
+    }
+    if (h < Q + KV)
+        normalize_values(h < Q ? qn : kn, ctx->pos + blockIdx.x, rope, y);
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i) noise[first + 32 * i] = bf(y[i]);
 }
 
 // A single partition calculation keeps the producer, merge, and host checks in
@@ -137,9 +169,11 @@ __device__ __forceinline__ uint4 load_tile(const uint4* src) {
 // Split the sequence along 16-key tile boundaries. Tile zero is the independent
 // noise block. Three warps reuse each cache tile across 3 heads x 16 queries.
 // The packed half fragments feed both tensor-core products with FP32 accumulators.
-template<bool Sliding>
+template<bool Sliding, unsigned QueryRows = Block>
 static __global__ void __launch_bounds__(Gqa * 32) partial(
     const uint8_t* cache, const bf* noise, const Context* d_ctx, unsigned layer, float* scratch) {
+    static_assert(QueryRows == Block || (!Sliding && QueryRows == 8));
+    constexpr unsigned Halves = QueryRows / 8;
     const Context ctx = *d_ctx;
     const Partition part = partition(ctx, Sliding, gridDim.x);
     const unsigned split = blockIdx.x;
@@ -154,8 +188,11 @@ static __global__ void __launch_bounds__(Gqa * 32) partial(
     #pragma unroll
     for (unsigned k = 0; k < D / 16; ++k) {
         const bf* a = q + 16 * k;
-        query[k] = make_uint4(load_pair(a), load_pair(a + 8 * Stride),
-                              load_pair(a + 8), load_pair(a + 8 * Stride + 8));
+        // The two eight-query halves are independent MMA rows. Masking the
+        // upper half changes neither the order of the dot product nor the
+        // keys seen by the lower half.
+        query[k] = make_uint4(load_pair(a), Halves == 2 ? load_pair(a + 8 * Stride) : 0u,
+                              load_pair(a + 8), Halves == 2 ? load_pair(a + 8 * Stride + 8) : 0u);
     }
     __shared__ uint4 kv[2][Block][D / 8 + 1];  // 16-byte pad rotates banks between rows
     float out[D / 8][4] = {};
@@ -209,9 +246,9 @@ static __global__ void __launch_bounds__(Gqa * 32) partial(
 
         // Two query rows per four-lane group. Keep the denominator distributed
         // until the final tile. A masked key has weight zero even on an empty row.
-        uint32_t p[4];
+        uint32_t p[4] = {};
         #pragma unroll
-        for (unsigned u = 0; u < 2; ++u) {
+        for (unsigned u = 0; u < Halves; ++u) {
             float m = maximum[u];
             #pragma unroll
             for (unsigned j = 0; j < 4; ++j) {
@@ -242,6 +279,8 @@ static __global__ void __launch_bounds__(Gqa * 32) partial(
         for (unsigned k = 0; k < D / 16; ++k) {
             const uint4 v = load_tile<true>(&kv[1][lane % 16][2 * k + lane / 16]);
             float* a = out[2 * k], *b = out[2 * k + 1];
+            // Let the compiler discard unused accumulators between tiles.
+            if constexpr (Halves == 1) a[2] = a[3] = b[2] = b[3] = 0.f;
             mma_m16n8k16_f16_f32(a[0], a[1], a[2], a[3], p[0], p[1], p[2], p[3], v.x, v.y);
             mma_m16n8k16_f16_f32(b[0], b[1], b[2], b[3], p[0], p[1], p[2], p[3], v.z, v.w);
         }
@@ -250,7 +289,7 @@ static __global__ void __launch_bounds__(Gqa * 32) partial(
 
     auto* stats = reinterpret_cast<float2*>(scratch + Block * H * gridDim.x);
     #pragma unroll
-    for (unsigned u = 0; u < 2; ++u) {
+    for (unsigned u = 0; u < Halves; ++u) {
         const unsigned idx = ((qr + u * 8) * Q + h) * gridDim.x + split;
         sum[u] += __shfl_xor_sync(0xffffffffu, sum[u], 1);
         sum[u] += __shfl_xor_sync(0xffffffffu, sum[u], 2);
@@ -301,15 +340,24 @@ inline void install_kv(const __nv_bfloat16* src, const __nv_bfloat16* kn, uint8_
 
 inline void attention(const uint8_t* cache, __nv_bfloat16* qkv, const __nv_bfloat16* qn,
                       const __nv_bfloat16* kn, __nv_bfloat16* out, const Context* ctx, unsigned layer,
-                      unsigned splits, float* scratch, cudaStream_t st) {
+                      unsigned splits, float* scratch, cudaStream_t st, bool short_final = false,
+                      bool split_qkv = false) {
     const bool sliding = layer + 1 < L;
-    attn_detail::norm_qk<<<dim3(Block, (Q + KV) / 8), 256, 0, st>>>(qkv, qn, kn, ctx, sliding);
+    const unsigned rows = !sliding && short_final ? 8u : Block;
+    if (split_qkv)
+        attn_detail::norm_qk<true><<<dim3(Block, (Q + 2 * KV) / 8), 256, 0, st>>>(
+            qkv, qn, kn, ctx, sliding, rows, scratch);
+    else
+        attn_detail::norm_qk<false><<<dim3(Block, (Q + KV) / 8), 256, 0, st>>>(
+            qkv, qn, kn, ctx, sliding, rows, nullptr);
     if (sliding) {
         splits = std::min(splits, fp8_attn_splits(Window));
         attn_detail::partial<true><<<dim3(splits, KV), 32 * attn_detail::Gqa, 0, st>>>(cache, qkv, ctx, layer, scratch);
+    } else if (short_final) {
+        attn_detail::partial<false, 8><<<dim3(splits, KV), 32 * attn_detail::Gqa, 0, st>>>(cache, qkv, ctx, layer, scratch);
     } else {
         attn_detail::partial<false><<<dim3(splits, KV), 32 * attn_detail::Gqa, 0, st>>>(cache, qkv, ctx, layer, scratch);
     }
-    attn_detail::merge<<<Block * Q, D, 0, st>>>(scratch, out, ctx, splits, sliding);
+    attn_detail::merge<<<rows * Q, D, 0, st>>>(scratch, out, ctx, splits, sliding);
 }
 } // namespace m5_df

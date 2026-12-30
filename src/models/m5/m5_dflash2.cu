@@ -34,7 +34,7 @@ struct M5DFlash2 {
     bool adaptive_fork = true;
     bool hybrid_mtp = true;
     bool defer_commit = true;
-    unsigned screen_rows = V;
+    unsigned screen_rows = V, q2_blocks = 0;
     std::atomic<uint64_t> hybrid_mtp_cycles{0}, hybrid_mtp_emitted{0}, hybrid_switches{0};
     std::atomic<uint64_t> df_cycle_ns{0}, hybrid_mtp_ns{0};
     std::atomic<uint64_t> deferred_commits{0}, deferred_flushes{0};
@@ -86,7 +86,12 @@ bool enqueue(const M5Engine* eng, M5DFlash2& df, unsigned head_rows, unsigned sp
         embeddings<<<Block,256,0,st>>>(eng->embed_tokens, &df.params->anchor, df.x);
     auto prepare = [&](const bf* norm, const Conv& conv, unsigned rows) {
         if (!fused) launch_rmsnorm_bf16(df.x, norm, df.normed, rows, H, 1.e-6f, st);
-        conv.projection.run(df.normed, df.delta, rows, st);
+        if (fused && conv.projection.project_partials<4, 2>(df.normed, rows, st, df.scratch)) {
+            conv_pre8_split4<<<dim3(H / (8 * 128), rows),128,0,st>>>(
+                df.normed, df.scratch, df.delta, conv.base, df.prepared);
+            return;
+        }
+        conv.projection.run(df.normed, df.delta, rows, st, df.scratch);
         if (fused)
             conv_pre8<<<dim3(H / (8 * 128), rows),128,0,st>>>(df.normed, df.delta, conv.base, df.prepared);
         else
@@ -105,13 +110,14 @@ bool enqueue(const M5Engine* eng, M5DFlash2& df, unsigned head_rows, unsigned sp
     for (unsigned l = 0; l < L; ++l) {
         const auto& w = df.layer[l];
         prepare(w.in_norm, w.attention, Block);
-        w.qkv.run(df.prepared, df.qkv, Block, st);
-        attention(static_cast<const uint8_t*>(df.cache.data()), df.qkv, w.q_norm, w.k_norm,
-                  df.attended, &df.params->ctx, l, splits, df.scratch, st);
-        // All 16 noise keys remain visible through the last bidirectional attention.
-        // Its output projection and MLP have only causal or row-local dependencies.
+        const bool split_qkv = fused && w.qkv.project_partials<3, 4>(df.prepared, Block, st, df.scratch);
+        if (!split_qkv) w.qkv.run(df.prepared, df.qkv, Block, st, df.scratch);
+        // Keep all 16 noise keys. Only rows [0, predicts] can reach the
+        // final output projection and the causal post-convolution.
         const unsigned rows = fused && l + 1 == L ? predicts + 1 : Block;
-        w.out.run(df.attended, df.output, rows, st);
+        attention(static_cast<const uint8_t*>(df.cache.data()), df.qkv, w.q_norm, w.k_norm,
+                  df.attended, &df.params->ctx, l, splits, df.scratch, st, rows == 8, split_qkv);
+        w.out.run(df.attended, df.output, rows, st, df.scratch);
         finish(w.attention, w.post_norm, rows);
         prepare(w.post_norm, w.mlp, rows);
         if (w.gate_up.has_fused_gate()) {
@@ -151,7 +157,7 @@ bool enqueue(const M5Engine* eng, M5DFlash2& df, unsigned head_rows, unsigned sp
                                       &q2_codes, &q2_meta, &q2_x_fp16, &q2_x_scale, &q2_V) &&
             df.screen_rows <= q2_V) {
             fused_q2_done = launch_fused_q2_top32(
-                q2_codes, q2_meta, q2_x_fp16, q2_x_scale, head_rows, df.screen_rows, scores, ids, df.scratch, st);
+                q2_codes, q2_meta, q2_x_fp16, q2_x_scale, head_rows, df.screen_rows, scores, ids, st, df.q2_blocks);
         }
     }
     if (!fused_q2_done) {
@@ -278,6 +284,7 @@ bool m5_df::load_proposer(M5Engine* eng, std::string& err, BodyConfig body) {
     }
     const bool use_q2 = resident && choice != "nvfp4";
     if (use_q2) {
+        df->q2_blocks = detail::fused_q2_blocks();
         const char* value = std::getenv("SPARKLES_M5_DF2_Q2_VOCAB");
         const std::string width = value ? value : "";
         if (width.empty() || width == "262144") df->screen_rows = 262144;
@@ -297,6 +304,7 @@ bool m5_df::load_proposer(M5Engine* eng, std::string& err, BodyConfig body) {
     const std::string json{std::istreambuf_iterator<char>(config), {}};
     M5SafetensorsReader reader;
     if (!validate_config(json, err) || !reader.open(dir, err) || !validate_weights(reader, err)) return false;
+    reader.advise_willneed();
 
     // Validate all descriptors before allocating. Concatenation is byte-for-byte,
     // with contiguous K,V rows also used by the context-only projection.
@@ -576,10 +584,13 @@ M5DFlash2Stats m5_engine_dflash2_stats(const M5Engine* eng) {
     return stats;
 }
 
-bool m5_df_needs_x_norm(const M5Engine* eng, uint32_t layer) {
-    if (!eng->df || eng->df->tap != Tap::NextPost) return false;
-    const auto& taps = eng->df->readouts;
-    return std::find(taps.begin(), taps.end() - 1, layer) != taps.end() - 1;
+// Every intermediate NextPost column has a unique producer. The last
+// column is the final hidden state and follows the normal commit path.
+__nv_bfloat16* m5_df_next_post_tap(const M5Engine* eng, uint32_t layer) {
+    if (!eng->df || eng->df->tap != Tap::NextPost) return nullptr;
+    for (unsigned i = 0; i + 1 < L; ++i)
+        if (layer == eng->df->readouts[i]) return eng->df->taps + size_t(i) * H;
+    return nullptr;
 }
 
 void m5_df_capture(M5Engine* eng, unsigned layer, unsigned rows, cudaStream_t stream) {

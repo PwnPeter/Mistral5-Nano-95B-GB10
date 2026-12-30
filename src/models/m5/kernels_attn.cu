@@ -11,6 +11,7 @@
 
 #include "m5_common.cuh"
 #include "m5_kernels.h"
+#include "m5_mqa_layout.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -10813,8 +10814,8 @@ __global__ void __launch_bounds__(256) k_nope_mqa_decode_reduce_d256(
  *     + zero-SMEM warp-shuffle P + ldmatrix.x4.trans (FP16 P@V, exact Group-32 V scales!).
  *   - Split-layout coalesced STG.128 -> 64-thread merge_split_u4 (1 barrier for splits<=32).
  * ============================================================================ */
-static constexpr uint32_t M5_V2_MAX_SLOTS = 96u;
-static __device__ __align__(16) float  g_mqa_v2_o[M5_V2_MAX_SLOTS * 4u * 8u * 256u]; /* 3.0 MiB */
+static constexpr uint32_t M5_V2_MAX_SLOTS = M5MqaSplitLayout::Slots;
+static __device__ __align__(16) float  g_mqa_v2_o[M5MqaSplitLayout::Floats]; /* 3.0 MiB */
 static __device__ __align__(16) float2 g_mqa_v2_ml[32u * 32u * 32u];                 /* 256 KiB */
 
 __device__ __forceinline__ uint32_t m5_lower_bound_i32(
@@ -11786,7 +11787,8 @@ __global__ void __launch_bounds__(128) k_m5_mqa_cross_three(
 // sparse query its own sorted key list. Partition by absolute 32-key blocks
 // so a partner can never move the first query's softmax reduction boundaries.
 template<bool CAUSAL, bool DENSE = false>
-__global__ void __launch_bounds__(128, 3) k_nope_mqa_verify_pair_ldm_d256(
+__global__ void __launch_bounds__((CAUSAL && !DENSE ? 64 : 128), (CAUSAL && !DENSE ? 5 : 3))
+k_nope_mqa_verify_pair_ldm_d256(
     const __nv_bfloat16* __restrict__ q_in,
     const void* __restrict__ k_cache_pool,
     const void* __restrict__ v_cache_pool,
@@ -11809,8 +11811,12 @@ __global__ void __launch_bounds__(128, 3) k_nope_mqa_verify_pair_ldm_d256(
     constexpr float LN2   = 0.6931471805599453094f;
 
     const uint32_t split_id = blockIdx.x;
-    const uint32_t pair     = blockIdx.y; /* 0..B/2-1 */
-    const bool single = CAUSAL && d_topk_indices != nullptr;
+    const uint32_t pair     = blockIdx.y; // one row per CTA for sparse causal attention
+    // Sparse causal lists have no second row to share the tile. Use
+    // both warps for eight heads each and spend the saved 8 KiB of Q
+    // storage on separate K and V panels.
+    constexpr bool single = CAUSAL && !DENSE;
+    constexpr unsigned warps = single ? 2 : 4;
     const uint32_t row0 = single ? pair : pair << 1;
     const uint32_t row1 = CAUSAL ? (single ? row0 : min(row0 + 1u, B - 1u)) : row0 + 1u;
     if (row0 >= B) {
@@ -11824,7 +11830,7 @@ __global__ void __launch_bounds__(128, 3) k_nope_mqa_verify_pair_ldm_d256(
     const uint32_t lane      = tid & 31u;          /* 0..31 */
     const uint32_t gid       = lane >> 2;          /* 0..7 */
     const uint32_t tid4      = lane & 3u;          /* 0..3 */
-    const uint32_t row_local = warp >> 1;          /* 0 or 1 */
+    const uint32_t row_local = single ? 0u : warp >> 1;          /* 0 or 1 */
     const uint32_t hg8       = warp & 1u;          /* 0 or 1 */
     const uint32_t row_me    = row_local ? row1 : row0;
     const bool emit = !CAUSAL || !row_local || row0 != row1;
@@ -11833,10 +11839,12 @@ __global__ void __launch_bounds__(128, 3) k_nope_mqa_verify_pair_ldm_d256(
     const float    sc_l2e    = scale * LOG2E;
 
     __shared__ union {
-        alignas(16) uint32_t s_q[4][8][128];   /* 16 KiB: K-permuted exact BF16 Q (XOR-swizzled) */
-        alignas(16) float    s_out[4][4][256]; /* 16 KiB: warp-private epilogue staging */
+        alignas(16) uint32_t s_q[warps][8][128];
+        alignas(16) float    s_out[warps][4][256];
     } qsm;
-    __shared__ alignas(16) uint4 s_kv[16][16];    /* 4,096 B: 16 keys x 256 E4M3 (reused K -> V) */
+    __shared__ alignas(16) uint4 panels[single ? 2 : 1][16][16];
+    auto& s_kv = panels[0];
+    auto& s_v = panels[single ? 1 : 0];
     __shared__ alignas(16) float s_ksc[2][16][8]; /* 1,024 B */
     __shared__ alignas(16) float s_vsc[2][16][8]; /* 1,024 B */
     __shared__ uint32_t          s_p_idx[2][16];  /*   128 B */
@@ -12057,8 +12065,29 @@ __global__ void __launch_bounds__(128, 3) k_nope_mqa_verify_pair_ldm_d256(
         const uint64_t l2_ev_kv = l2_evict_first_policy();
         uint4 v0_r = make_uint4(0u, 0u, 0u, 0u);
         uint4 v1_r = make_uint4(0u, 0u, 0u, 0u);
-        if (s_tile_cnt[0] > 0u) {
-            const int32_t pp_l = s_pp[0][lr];
+        // A sparse CTA alternates two disjoint panels. Sixteen adjacent
+        // lanes copy one page row, including a zero fill for masked tails.
+        // No cache, scale or index read may precede the PDL wait above.
+        auto stage_async = [&](uint32_t bank, bool value) {
+            const uint4* src = value ? v_pool_u4 : k_pool_u4;
+            const unsigned col = tid & 15u;
+            #pragma unroll
+            for (unsigned r = tid / 16; r < 16; r += 4) {
+                const int32_t slot = s_pp[bank][r];
+                const uint4* ptr = slot < 0 ? src : src + uint64_t(slot) * 16 + col;
+                cp_async_cg_16(&panels[value][r][col ^ (r & 7u)], ptr, slot < 0 ? 0 : 16);
+            }
+            if (tid < 32u) {
+                const int32_t slot = s_pp[bank][scr];
+                const float4* scale = value ? v_sc_f4 : k_sc_f4;
+                const float4* ptr = slot < 0 ? scale : scale + uint64_t(slot) * 2 + (tid & 1u);
+                float* dst = value ? &s_vsc[bank][scr][scc] : &s_ksc[bank][scr][scc];
+                cp_async_cg_16(dst, ptr, slot < 0 ? 0 : 16);
+            }
+            cp_async_commit();
+        };
+        auto stage_pair = [&](uint32_t bank) {
+            const int32_t pp_l = s_pp[bank][lr];
             if (pp_l >= 0) {
                 const uint64_t us = (uint64_t)(uint32_t)pp_l;
                 if (both_sparse) {
@@ -12075,23 +12104,34 @@ __global__ void __launch_bounds__(128, 3) k_nope_mqa_verify_pair_ldm_d256(
             } else {
                 s_kv[lr][sw0] = make_uint4(0u, 0u, 0u, 0u);
                 s_kv[lr][sw1] = make_uint4(0u, 0u, 0u, 0u);
+                v0_r = make_uint4(0u, 0u, 0u, 0u);
+                v1_r = make_uint4(0u, 0u, 0u, 0u);
             }
             if (tid < 32u) {
-                const int32_t pps = s_pp[0][scr];
+                const int32_t pps = s_pp[bank][scr];
                 if (pps >= 0) {
                     const uint64_t us = (uint64_t)(uint32_t)pps;
-                    *reinterpret_cast<float4*>(&s_ksc[0][scr][scc]) = m5_pdl_ld_f4_pipe(&k_sc_f4[us * 2ull + (tid & 1u)]);
-                    *reinterpret_cast<float4*>(&s_vsc[0][scr][scc]) = m5_pdl_ld_f4_pipe(&v_sc_f4[us * 2ull + (tid & 1u)]);
+                    *reinterpret_cast<float4*>(&s_ksc[bank][scr][scc]) = m5_pdl_ld_f4_pipe(&k_sc_f4[us * 2ull + (tid & 1u)]);
+                    *reinterpret_cast<float4*>(&s_vsc[bank][scr][scc]) = m5_pdl_ld_f4_pipe(&v_sc_f4[us * 2ull + (tid & 1u)]);
                 } else {
-                    *reinterpret_cast<float4*>(&s_ksc[0][scr][scc]) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    *reinterpret_cast<float4*>(&s_vsc[0][scr][scc]) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    *reinterpret_cast<float4*>(&s_ksc[bank][scr][scc]) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    *reinterpret_cast<float4*>(&s_vsc[bank][scr][scc]) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 }
+            }
+        };
+        if (s_tile_cnt[0] > 0u) {
+            if constexpr (single) {
+                stage_async(0, false);
+                cp_async_wait_all();
+            } else {
+                stage_pair(0);
             }
             __syncthreads();
         }
 
         while (s_tile_cnt[stg] > 0u) {
             const uint32_t nstg = stg ^ 1u;
+            if constexpr (single) stage_async(stg, true);
 
             const bool ok0 = (((s_kmask[stg][gid     ] >> row_local) & 1u) != 0u) && (s_p_idx[stg][gid     ] < my_ctx);
             const bool ok1 = (((s_kmask[stg][gid + 8u] >> row_local) & 1u) != 0u) && (s_p_idx[stg][gid + 8u] < my_ctx);
@@ -12165,12 +12205,19 @@ __global__ void __launch_bounds__(128, 3) k_nope_mqa_verify_pair_ldm_d256(
                     }
                 }
             }
-            __syncthreads();
-
-            s_kv[lr][sw0] = v0_r;
-            s_kv[lr][sw1] = v1_r;
+            if constexpr (!single) {
+                __syncthreads();
+                s_kv[lr][sw0] = v0_r;
+                s_kv[lr][sw1] = v1_r;
+            }
             fill_tile_meta(nstg);
+            // Publish V and the next page IDs, and retire all K readers
+            // before starting the next K copy during the current PV MMA.
+            if constexpr (single) cp_async_wait_all();
             __syncthreads();
+            if constexpr (single) {
+                if (s_tile_cnt[nstg]) stage_async(nstg, false);
+            }
 
             if (w_act) {
                 const uint32_t ldm_k_row = lane & 15u;
@@ -12203,7 +12250,7 @@ __global__ void __launch_bounds__(128, 3) k_nope_mqa_verify_pair_ldm_d256(
 
                     uint32_t r0, r1, r2, r3;
                     mqa_ldmatrix_x4_trans(r0, r1, r2, r3,
-                                          &s_kv[ldm_k_row][((g << 1) + ldm_k_c16) ^ (ldm_k_row & 7u)]);
+                                          &s_v[ldm_k_row][((g << 1) + ldm_k_c16) ^ (ldm_k_row & 7u)]);
                     const uint32_t dt0 = g << 1;
                     const uint32_t dt1 = dt0 + 1u;
                     uint32_t va0, va1, va2, va3;
@@ -12226,38 +12273,13 @@ __global__ void __launch_bounds__(128, 3) k_nope_mqa_verify_pair_ldm_d256(
             }
 
             if (s_tile_cnt[nstg] > 0u) {
-                __syncthreads();
-                const int32_t pp_l = s_pp[nstg][lr];
-                if (pp_l >= 0) {
-                    const uint64_t us = (uint64_t)(uint32_t)pp_l;
-                    if (both_sparse) {
-                        s_kv[lr][sw0] = m5_pdl_ld_u4_evict_pipe(&k_pool_u4[us * 16ull + (lc8 << 1) + 0u], l2_ev_kv);
-                        s_kv[lr][sw1] = m5_pdl_ld_u4_evict_pipe(&k_pool_u4[us * 16ull + (lc8 << 1) + 1u], l2_ev_kv);
-                        v0_r = m5_pdl_ld_u4_evict_pipe(&v_pool_u4[us * 16ull + (lc8 << 1) + 0u], l2_ev_kv);
-                        v1_r = m5_pdl_ld_u4_evict_pipe(&v_pool_u4[us * 16ull + (lc8 << 1) + 1u], l2_ev_kv);
-                    } else {
-                        s_kv[lr][sw0] = m5_pdl_ld_u4_pipe(&k_pool_u4[us * 16ull + (lc8 << 1) + 0u]);
-                        s_kv[lr][sw1] = m5_pdl_ld_u4_pipe(&k_pool_u4[us * 16ull + (lc8 << 1) + 1u]);
-                        v0_r = m5_pdl_ld_u4_pipe(&v_pool_u4[us * 16ull + (lc8 << 1) + 0u]);
-                        v1_r = m5_pdl_ld_u4_pipe(&v_pool_u4[us * 16ull + (lc8 << 1) + 1u]);
-                    }
+                if constexpr (single) {
+                    cp_async_wait_all();
                 } else {
-                    s_kv[lr][sw0] = make_uint4(0u, 0u, 0u, 0u);
-                    s_kv[lr][sw1] = make_uint4(0u, 0u, 0u, 0u);
-                    v0_r = make_uint4(0u, 0u, 0u, 0u);
-                    v1_r = make_uint4(0u, 0u, 0u, 0u);
+                    __syncthreads();
+                    stage_pair(nstg);
                 }
-                if (tid < 32u) {
-                    const int32_t pps = s_pp[nstg][scr];
-                    if (pps >= 0) {
-                        const uint64_t us = (uint64_t)(uint32_t)pps;
-                        *reinterpret_cast<float4*>(&s_ksc[nstg][scr][scc]) = m5_pdl_ld_f4_pipe(&k_sc_f4[us * 2ull + (tid & 1u)]);
-                        *reinterpret_cast<float4*>(&s_vsc[nstg][scr][scc]) = m5_pdl_ld_f4_pipe(&v_sc_f4[us * 2ull + (tid & 1u)]);
-                    } else {
-                        *reinterpret_cast<float4*>(&s_ksc[nstg][scr][scc]) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                        *reinterpret_cast<float4*>(&s_vsc[nstg][scr][scc]) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    }
-                }
+                // V cannot be overwritten until all warps have consumed it.
                 __syncthreads();
             }
             stg = nstg;
@@ -12300,7 +12322,6 @@ __global__ void __launch_bounds__(128, 3) k_nope_mqa_verify_pair_ldm_d256(
             __syncwarp();
         }
     } else {
-        const uint32_t cta_slot = pair * num_splits + split_id;
         if (emit && gid == 0u) {
             if (h_even < n_heads) {
                 g_mqa_v2_ml[(row_me * 32u + h_even) * 32u + split_id] =
@@ -12333,7 +12354,7 @@ __global__ void __launch_bounds__(128, 3) k_nope_mqa_verify_pair_ldm_d256(
                     const uint32_t qh = half_hp * 4u + lh;
                     if (h_base + qh < n_heads) {
                         uint4* dst4 = reinterpret_cast<uint4*>(
-                            g_mqa_v2_o + (((uint64_t)cta_slot * 4ull + warp) * 8ull + qh) * 256ull);
+                            g_mqa_v2_o + M5MqaSplitLayout::offset(row_me, h_base + qh, split_id, num_splits));
                         const uint4* src4 = reinterpret_cast<const uint4*>(qsm.s_out[warp][lh]);
                         mqa_st_cs_u4(dst4 + lane,       src4[lane]);
                         mqa_st_cs_u4(dst4 + lane + 32u, src4[lane + 32u]);
@@ -12362,14 +12383,7 @@ __global__ void __launch_bounds__(64, 4) k_nope_mqa_decode_merge_pair_u4_d256(
     if (h >= n_heads || row >= B) return;
 
     const uint32_t tid       = threadIdx.x; /* 0..63 -> 64 * 4 = 256 dims */
-    const bool single = CAUSAL && d_valid_counts != nullptr;
-    const uint32_t pair      = single ? row : row >> 1;
-    const uint32_t row0      = CAUSAL ? row : pair << 1;
-    const uint32_t row_local = single ? 0u : row & 1u;
-    const uint32_t hg8       = h >> 3;
-    const uint32_t qh        = h & 7u;
-    const uint32_t warp      = (row_local << 1) | hg8;
-
+    const uint32_t row0 = CAUSAL ? row : row & ~1u;
     m5_pdl_wait(pdl_flags);
 
     const uint32_t ctx0          = d_seq_lens ? d_seq_lens[row0 + 0u] : 1u;
@@ -12389,8 +12403,9 @@ __global__ void __launch_bounds__(64, 4) k_nope_mqa_decode_merge_pair_u4_d256(
     if (tid < 32u) {
         float my_m = -3e38f, my_l = 0.0f;
         if (tid < active_splits) {
-            const float2 ml = g_mqa_v2_ml[(row * 32u + h) * 32u + tid];
-            my_m = ml.x; my_l = ml.y;
+            const uint2 ml = m5_pdl_ld_u2(&g_mqa_v2_ml[(row * 32u + h) * 32u + tid]);
+            my_m = __uint_as_float(ml.x);
+            my_l = __uint_as_float(ml.y);
         }
         const float mv    = (tid < active_splits && my_l > 0.0f) ? my_m : -3e38f;
         const float m_max = warp_max(mv);
@@ -12403,11 +12418,10 @@ __global__ void __launch_bounds__(64, 4) k_nope_mqa_decode_merge_pair_u4_d256(
 
     const uint32_t d0 = tid << 2;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    const uint32_t base_cta = pair * num_splits;
     for (uint32_t s = 0u; s < active_splits; ++s) {
         const float w = s_w[s];
         if (w > 0.0f) {
-            const uint64_t o_off = (((uint64_t)(base_cta + s) * 4ull + warp) * 8ull + qh) * 256ull + d0;
+            const uint32_t o_off = M5MqaSplitLayout::offset(row, h, s, num_splits) + d0;
             const float4 fv = m5_pdl_ld_f4(g_mqa_v2_o + o_off);
             a0 = fmaf(fv.x, w, a0);
             a1 = fmaf(fv.y, w, a1);
@@ -13394,12 +13408,11 @@ void launch_nope_mqa_decode_batch(
     if (B == 0u) return;
     if (head_dim == 256u && n_heads <= M5_ATTN_MAX_HEADS &&
         ((((uintptr_t)q_in | (uintptr_t)out | (uintptr_t)k_cache_pool | (uintptr_t)v_cache_pool) & 15u) == 0u)) {
-        // Wave 8 (ported from Astra W7): A dense causal pair consumes 24 split records, so all
-        // four pairs (B=8 Linear8) fit the 96-record scratch in one pass. Sparse causal rows
-        // keep the four-row cut.
-        const bool dense_pairs = !d_topk_indices && B <= 8u && kv_fp8 && n_heads <= 16u &&
+        // Both dense pairs and independent sparse rows share the same
+        // 96 slots. Retain all 24 splits and the one-row reduction order.
+        const bool fits_pairs = B <= M5MqaSplitLayout::Rows && kv_fp8 && n_heads <= 16u &&
             k_scale_pool && v_scale_pool && !(((uintptr_t)k_scale_pool | (uintptr_t)v_scale_pool) & 15u);
-        if (m5_causal_decode && B > 4u && !dense_pairs) {
+        if (m5_causal_decode && B > 4u && !fits_pairs) {
             for (uint32_t t = 0; t < B; t += 4u) {
                 size_t off = (size_t)t * n_heads * head_dim;
                 launch_nope_mqa_decode_batch(q_in + off, k_cache_pool, v_cache_pool, k_scale_pool, v_scale_pool,
@@ -13423,13 +13436,14 @@ void launch_nope_mqa_decode_batch(
             auto launch_pair = [&](auto causal_tag, auto dense_tag) {
                 constexpr bool causal = decltype(causal_tag)::value;
                 constexpr bool dense = decltype(dense_tag)::value;
-                const uint32_t num_pairs   = causal && d_topk_indices ? B : (B + 1u) >> 1;
+                constexpr bool single = causal && !dense;
+                const uint32_t num_pairs = single ? B : (B + 1u) >> 1;
                 const uint32_t target_ctas = 96u;
                 uint32_t       num_splits  = (num_pairs < target_ctas) ? (target_ctas / num_pairs) : 1u;
                 if (num_splits > 32u) num_splits = 32u;
                 if (num_splits * num_pairs > M5_V2_MAX_SLOTS) num_splits = M5_V2_MAX_SLOTS / num_pairs;
                 if (num_splits == 0u) num_splits = 1u;
-                if (causal) num_splits = M5_V2_MAX_SLOTS / 4u;
+                if constexpr (causal) num_splits = M5MqaSplitLayout::Splits;
                 const bool     use_pdl            = m5_attn_pdl_enabled();
                 const uint32_t split_pdl          = use_pdl ? (num_splits > 1u ? 3u : 1u) : 0u;
                 const uint32_t red_pdl            = use_pdl ? 1u : 0u;
@@ -13437,7 +13451,7 @@ void launch_nope_mqa_decode_batch(
                 const bool split_cross = grouped && verify_width == 3 && n_heads == 16 &&
                                          d_slot_ids && d_seq_lens;
                 const dim3 grid(num_splits, num_pairs);
-                pdl_launch(k_nope_mqa_verify_pair_ldm_d256<causal, dense>, grid, 128u, 0, stream, use_pdl,
+                pdl_launch(k_nope_mqa_verify_pair_ldm_d256<causal, dense>, grid, single ? 64u : 128u, 0, stream, use_pdl,
                     q_in, k_cache_pool, v_cache_pool, k_scale_pool, v_scale_pool,
                     page_tables, d_slot_ids, d_seq_lens, d_topk_indices, d_valid_counts,
                     out, B, max_pages_per_seq, n_heads, page_tokens, top_k, num_splits, scale,
@@ -13456,7 +13470,8 @@ void launch_nope_mqa_decode_batch(
                         out, B, n_heads, top_k, num_splits, red_pdl);
                 }
             };
-            if (m5_causal_decode) launch_pair(std::true_type{}, std::false_type{});
+            if (m5_causal_decode && d_topk_indices) launch_pair(std::true_type{}, std::false_type{});
+            else if (m5_causal_decode) launch_pair(std::true_type{}, std::true_type{});
             else if (grouped && !d_topk_indices) launch_pair(std::false_type{}, std::true_type{});
             else launch_pair(std::false_type{}, std::false_type{});
             return;

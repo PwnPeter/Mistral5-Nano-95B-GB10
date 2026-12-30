@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -62,6 +63,29 @@ struct StShard {
     int         fd   = -1;
     void*       base = nullptr;
     size_t      size = 0u;
+    int         direct_fd = -1;
+};
+
+// One extra page at either end covers arbitrary tensor offsets and lengths.
+// DMA consumes just the requested slice, including when a short read at EOF
+// omits part of the alignment padding.
+struct StReadWindow {
+    static constexpr size_t Page = 4096u;
+    static constexpr size_t Padding = 2u * Page;
+    size_t offset, skip, bytes;
+
+    static StReadWindow covering(size_t off, size_t count) {
+        const size_t head = off % Page;
+        return {off - head, head, (head + count + Page - 1u) & ~(Page - 1u)};
+    }
+
+    bool read(int fd, uint8_t* dst, size_t count) const {
+        ssize_t got;
+        do {
+            got = ::pread(fd, dst, bytes, static_cast<off_t>(offset));
+        } while (got < 0 && errno == EINTR);
+        return got >= 0 && static_cast<size_t>(got) >= skip + count;
+    }
 };
 
 class M5SafetensorsReader {
@@ -75,6 +99,7 @@ public:
     void close() {
         const bool keep_cache = keep_page_cache_enabled();
         for (auto& s : shards_) {
+            if (s.direct_fd >= 0) ::close(s.direct_fd);
             if (s.base && s.base != MAP_FAILED) {
 #if defined(MADV_DONTNEED)
                 if (!keep_cache && s.size > 0u) {
@@ -96,6 +121,9 @@ public:
         }
         shards_.clear();
         tensors_.clear();
+        direct_bytes_.store(0u, std::memory_order_relaxed);
+        staged_bytes_.store(0u, std::memory_order_relaxed);
+        direct_enabled_ = false;
     }
 
     bool open(const std::string& model_dir, std::string& err) {
@@ -301,6 +329,80 @@ public:
 #endif
     }
 
+    /* Hint kernel to prefetch mapped shards asynchronously (accelerates cold DFlash-2 mmap load). */
+    void advise_willneed() const {
+        for (const auto& s : shards_) {
+#if defined(POSIX_FADV_WILLNEED)
+            if (s.fd >= 0 && s.size > 0u) {
+                (void)::posix_fadvise(s.fd, 0, static_cast<off_t>(s.size), POSIX_FADV_WILLNEED);
+            }
+#endif
+#if defined(MADV_WILLNEED)
+            if (s.base && s.base != MAP_FAILED && s.size > 0u) {
+                (void)::madvise(s.base, s.size, MADV_WILLNEED);
+            }
+#endif
+        }
+    }
+
+    // Set up on the owning thread before starting any read workers. Keep the
+    // buffered descriptor for metadata, warm ranges and all fallback reads.
+    void prepare_bulk_reads() {
+#if defined(__linux__) && defined(O_DIRECT)
+        const char* mode = std::getenv("SPARKLES_M5_DIRECT_IO");
+        if ((mode && std::strcmp(mode, "0") == 0) || keep_page_cache_enabled() ||
+            ::sysconf(_SC_PAGESIZE) != static_cast<long>(StReadWindow::Page)) return;
+        for (StShard& s : shards_) {
+            if (s.size < kMinDirectBytes || s.direct_fd >= 0) continue;
+            const int fd = ::open(s.path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_DIRECT);
+            if (fd < 0) continue;
+            struct stat orig{}, other{};
+            if (::fstat(s.fd, &orig) != 0 || ::fstat(fd, &other) != 0 ||
+                !S_ISREG(other.st_mode) || orig.st_dev != other.st_dev ||
+                orig.st_ino != other.st_ino || other.st_size != static_cast<off_t>(s.size)) {
+                ::close(fd);
+                continue;
+            }
+            s.direct_fd = fd;
+            direct_enabled_ = true;
+        }
+#endif
+    }
+
+    bool direct_enabled() const { return direct_enabled_; }
+    size_t direct_bytes() const { return direct_bytes_.load(std::memory_order_relaxed); }
+    size_t staged_bytes() const { return staged_bytes_.load(std::memory_order_relaxed); }
+
+    // Large, cold, sorted reads can DMA straight into a registered host slot
+    // without filling, copying and evicting an equivalent file-cache region.
+    // The aligned base stays owned by the slot, only 'data' may shift.
+    bool pread_staged(uint32_t idx, size_t off, size_t count,
+                      uint8_t* base, size_t capacity, uint8_t*& data, bool allow_direct = true) const {
+        data = base;
+        if (!base || idx >= shards_.size() || count > capacity) return false;
+        const StShard& s = shards_[idx];
+        if (off > s.size || count > s.size - off) return false;
+#if defined(__linux__) && defined(O_DIRECT)
+        if (allow_direct && s.direct_fd >= 0 && count >= kMinDirectBytes &&
+            reinterpret_cast<uintptr_t>(base) % StReadWindow::Page == 0) {
+            const StReadWindow w = StReadWindow::covering(off, count);
+            if (w.bytes <= capacity && cold_range(s, w) && w.read(s.direct_fd, base, count)) {
+                data += w.skip;
+                direct_bytes_.fetch_add(count, std::memory_order_relaxed);
+                staged_bytes_.fetch_add(count, std::memory_order_relaxed);
+                return true;
+            }
+        }
+#else
+        (void)allow_direct;
+#endif
+        // Retry the whole requested range on unsupported alignment, I/O
+        // errors and short reads. Never publish a partial direct transfer.
+        if (!pread_exact(idx, off, base, count)) return false;
+        staged_bytes_.fetch_add(count, std::memory_order_relaxed);
+        return true;
+    }
+
     /* Thread-safe exact POSIX pread() loop (handles EINTR & short reads without mmap faults). */
     bool pread_exact(uint32_t shard_idx, size_t file_offset, void* dst, size_t nbytes) const {
         if (shard_idx >= shards_.size()) return false;
@@ -417,6 +519,25 @@ public:
     size_t num_shards()  const { return shards_.size(); }
 
 private:
+    static constexpr size_t kMinDirectBytes = 1u << 20;
+    mutable std::atomic<size_t> direct_bytes_{0u};
+    mutable std::atomic<size_t> staged_bytes_{0u};
+    bool direct_enabled_ = false;
+
+#if defined(__linux__) && defined(O_DIRECT)
+    static bool cold_range(const StShard& s, const StReadWindow& w) {
+        // mincore may conservatively report every page present. In that case
+        // (or if the probe fails) preserve the warm buffered path.
+        thread_local std::vector<unsigned char> resident;
+        resident.resize(w.bytes / StReadWindow::Page);
+        if (::mincore(static_cast<uint8_t*>(s.base) + w.offset, w.bytes, resident.data()) != 0)
+            return false;
+        size_t cached = 0u;
+        for (unsigned char bit : resident) cached += bit & 1u;
+        return cached * 8u < resident.size();
+    }
+#endif
+
     static StDtype parse_dtype(const std::string& s) {
         if (s == "BF16")    return StDtype::BF16;
         if (s == "F32")     return StDtype::F32;

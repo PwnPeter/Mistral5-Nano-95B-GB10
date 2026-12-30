@@ -76,6 +76,34 @@ static int test_m5_df_vocab() {
         }
     }
     CHECK(!m5_engine_draft_q2_logits(eng, hidden, T, st, 65535u), "reject partial tile");
+    // Thousands of tied scores test the secondary ID order and all seven
+    // panel widths. Use the actual 48-SM launch geometry on any test GPU.
+    constexpr unsigned producers = 96;
+    const uint32_t* codes = nullptr;
+    const void *meta = nullptr, *panel = nullptr;
+    const float* scale = nullptr;
+    unsigned vocab = 0;
+    CHECK(m5_engine_draft_q2_prep_x(eng, hidden, N, st, &codes, &meta, &panel, &scale, &vocab) &&
+          vocab == V, "full Q2 panel");
+    auto* all = m5_engine_draft_q2_logits(eng, hidden, N, st);
+    CHECK(all, "full Q2 reference screen");
+    top32(all, N, scores, ids, tmp, tmp_ids, st);
+    std::array<int32_t, N * Top> expected_ids, actual_ids;
+    std::array<float, N * Top> expected_scores, actual_scores;
+    CHECK(cudaMemcpyAsync(expected_ids.data(), ids, sizeof(expected_ids), cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+          cudaMemcpyAsync(expected_scores.data(), scores, sizeof(expected_scores), cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+          cudaStreamSynchronize(st) == cudaSuccess, "read two-pass Q2 reference");
+    for (unsigned n = 1; n <= N; ++n) {
+        CHECK(launch_fused_q2_top32(codes, meta, panel, scale, n, V, scores, ids, st, producers),
+              "fused full-vocabulary selection");
+        CHECK(cudaMemcpyAsync(actual_ids.data(), ids, n * Top * sizeof(int32_t), cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+              cudaMemcpyAsync(actual_scores.data(), scores, n * Top * sizeof(float), cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+              cudaStreamSynchronize(st) == cudaSuccess, "read fused Q2 selection");
+        CHECK(std::memcmp(expected_ids.data(), actual_ids.data(), n * Top * sizeof(int32_t)) == 0 &&
+              std::memcmp(expected_scores.data(), actual_scores.data(), n * Top * sizeof(float)) == 0,
+              "96-list fused Q2 scores, IDs and ties");
+    }
+    std::puts("[PASS] 262144-row Q2 fused selection matches two-pass scores and IDs for widths 1..7");
     for (bool q2 : {true, false}) {
         for (unsigned n : {4u, N, T}) {
             DraftParams p{};

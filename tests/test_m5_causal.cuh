@@ -76,6 +76,44 @@ static int compare(bool time_projection = false) {
                       "sparse positions and order");
             }
         }
+        if (base == 2046 || base == 3004) {
+            // Capture only attention with the previously selected eight
+            // rows. A 4+4 fallback would emit four kernel nodes.
+            cudaGraph_t graph{};
+            cudaGraphExec_t executable{};
+            CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess,
+                  "sparse MQA capture");
+            launch_nope_mqa_decode_batch(q.p, k.p, v.p, ks.p, vs.p, pt.p, slots.p, lengths.p,
+                tk.p, counts.p, out.p, T, pages, H, D, 16, top, 1.f/16, true, st);
+            size_t nodes = 0;
+            CHECK(cudaStreamEndCapture(st, &graph) == cudaSuccess &&
+                  cudaGraphGetNodes(graph, nullptr, &nodes) == cudaSuccess && nodes == 2,
+                  "eight-row sparse MQA must emit one producer and one merge");
+            CHECK(cudaGraphInstantiate(&executable, graph, 0) == cudaSuccess &&
+                  cudaMemsetAsync(out.p, 0xa5, out.bytes(), st) == cudaSuccess &&
+                  cudaGraphLaunch(executable, st) == cudaSuccess && cudaStreamSynchronize(st) == cudaSuccess &&
+                  out.read() && !std::memcmp(ref.host.data(), out.host.data(), out.bytes()),
+                  "sparse MQA graph replay differs from single-row attention");
+            CHECK(cudaGraphExecDestroy(executable) == cudaSuccess && cudaGraphDestroy(graph) == cudaSuccess,
+                  "sparse MQA graph cleanup");
+        }
+        if (time_projection && (base == 127 || base == 511 || base == 705)) {
+            cudaEvent_t begin{}, end{};
+            CHECK(cudaEventCreate(&begin) == cudaSuccess && cudaEventCreate(&end) == cudaSuccess, "MQA events");
+            for (bool paired : {false, true, true, false}) {
+                CHECK(cudaEventRecord(begin, st) == cudaSuccess, "MQA start");
+                for (int rep = 0; rep < 120; ++rep) {
+                    if (paired) run(T, 0, false);
+                    else { run(4, 0, false); run(4, 4, false); }
+                }
+                float ms = 0.f;
+                CHECK(cudaEventRecord(end, st) == cudaSuccess && cudaEventSynchronize(end) == cudaSuccess &&
+                      cudaEventElapsedTime(&ms, begin, end) == cudaSuccess, "MQA stop");
+                std::printf("[BENCH] causal dense M=8 context=%u combined=%d %.3f us\n", base, paired, ms * 1000 / 120);
+            }
+            cudaEventDestroy(begin);
+            cudaEventDestroy(end);
+        }
         if (base == 23) {
             // Perturb only the first future V scale. A masked key must not
             // influence the scale of even one visible probability.
@@ -161,6 +199,62 @@ static int compare(bool time_projection = false) {
     }
 
     {
+        constexpr unsigned C = 3072;
+        Buffer<bf> x(T*C), golden(T*(Q + 2*D)), grouped(T*(Q + 2*D));
+        Buffer<uint8_t> data((Q + 2*D)*C), scale((Q + 2*D)*C / 32);
+        for (auto& v : data.host) {
+            v = random() & 255;
+            if ((v & 127) == 127) v = 0;
+        }
+        for (auto& v : scale.host) v = 116u + random()%10;
+        CHECK(fill(x) && data.upload() && scale.upload(), "grouped QKV input");
+        auto projection = [&](unsigned first, unsigned rows) {
+            return M5LinearWeight{M5_WEIGHT_MXFP8, rows, C, data.p + first*C, scale.p + first*C/32};
+        };
+        const auto wq = projection(0,Q), wk = projection(Q,D), wv = projection(Q+D,D);
+        bf* const yq = grouped.p;
+        bf* const yk = yq + Q*T;
+        bf* const yv = yk + D*T;
+        auto bad = wk;
+        bad.scale = nullptr;
+        CHECK(!try_launch_nano_qkv_mxfp8(x.p, wq, bad, wv, yq, yk, yv, 4, st),
+              "decline missing K scales");
+        for (unsigned r = 0; r < T; ++r) {
+            launch_linear_bf16(x.p + r*C, wq, golden.p + r*Q, 1, false, st);
+            launch_linear_bf16(x.p + r*C, wk, golden.p + T*Q + r*D, 1, false, st);
+            launch_linear_bf16(x.p + r*C, wv, golden.p + T*(Q+D) + r*D, 1, false, st);
+        }
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess && golden.read(), "independent QKV outputs");
+        for (unsigned rows = 1; rows <= T; ++rows) {
+            native_w4_test_helper::TreeDispatch tiles(rows > 4 ? 2 : 0);
+            cudaGraph_t graph{};
+            cudaGraphExec_t exec{};
+            CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess &&
+                  try_launch_nano_qkv_mxfp8(x.p, wq, wk, wv, yq, yk, yv, rows, st) &&
+                  cudaStreamEndCapture(st, &graph) == cudaSuccess, "capture grouped QKV");
+            size_t nodes = 0;
+            CHECK(cudaGraphGetNodes(graph, nullptr, &nodes) == cudaSuccess &&
+                  nodes == ((rows == 5 || rows == 7) ? 2u : 1u), "grouped QKV kernel count");
+            CHECK(cudaGraphInstantiate(&exec, graph, 0) == cudaSuccess &&
+                  cudaMemsetAsync(grouped.p, 0xa5, grouped.bytes(), st) == cudaSuccess &&
+                  cudaGraphLaunch(exec, st) == cudaSuccess && cudaStreamSynchronize(st) == cudaSuccess &&
+                  grouped.read(), "replay grouped QKV");
+            cudaGraphExecDestroy(exec);
+            cudaGraphDestroy(graph);
+            for (unsigned col : {0u, Q, Q+D}) {
+                const unsigned width = col == 0 ? Q : D;
+                const auto* got = grouped.host.data() + T*col;
+                CHECK(!std::memcmp(got, golden.host.data() + T*col, rows*width*sizeof(bf)),
+                      "grouped QKV changed the causal reduction");
+                const auto* tail = reinterpret_cast<const uint8_t*>(got + rows*width);
+                CHECK(std::all_of(tail, tail + (T-rows)*width*sizeof(bf), [](uint8_t b){return b == 0xa5;}),
+                      "grouped QKV overwrote a padded row");
+            }
+        }
+        std::puts("[PASS] Native Nano QKV graphs, widths 1..8, separate Q/K/V strides and guards");
+    }
+
+    {
         constexpr unsigned h = 3072, latent = 768, e = 512, k = 10;
         Buffer<bf> x(T*h), weight(h*latent), gate(e*h), z(T*latent), zref(T*latent);
         Buffer<float> bias(e), rw(T*k), rwref(T*k);
@@ -170,7 +264,6 @@ static int compare(bool time_projection = false) {
         M5LinearWeight fc1{M5_WEIGHT_BF16, latent, h, weight.p};
         M5LinearWeight fc2{M5_WEIGHT_BF16, h, latent, weight.p};
         auto latent_path = [&](unsigned first, unsigned n, bool single) {
-            // Widths 5..8 use the verifier's paired dispatch (one router launch + one top-k finalize).
             native_w4_test_helper::TreeDispatch tiles(n > 4 ? 2 : 0);
             bf* y = (single ? zref.p : z.p) + first*latent;
             launch_linear_bf16(x.p + first*h, fc1, y, n, false, st);
@@ -215,10 +308,12 @@ static int compare(bool time_projection = false) {
     CHECK(fill(norm), "FC2 normalization weights");
     Buffer<float> acc(T*L), rw(T*K);
     Buffer<int32_t> ids(T*K);
-    for (unsigned round = 0; round < 6; ++round) {
+    for (unsigned round = 0; round < 8; ++round) {
         CHECK(fill(in), "expert inputs");
         for (unsigned i = 0; i < T*K; ++i) {
             ids.host[i] = (i%K + (i/K)*round)%E;
+            if (round == 6 && i % 3 == 0) ids.host[i] = i % 2 ? -1 : int(E);
+            if (round == 7) ids.host[i] = int(E - 1); // ten tiles of the same expert
             rw.host[i] = (random()%32768)/65536.f;
         }
         CHECK(ids.upload() && rw.upload(), "top-10 routing");
@@ -237,17 +332,36 @@ static int compare(bool time_projection = false) {
         launch_rmsnorm_bf16(ref.p, norm.p, ref.p, T, L, M5_RMS_EPS, st);
         CHECK(cudaStreamSynchronize(st) == cudaSuccess && ref.read(), "standalone FC2 normalization");
         for (unsigned n = 1; n <= T; ++n) {
-            native_w4_test_helper::TreeDispatch tiles(n == 8 ? 2 : 0);
-            bool fused = launch_m5_routed_experts(in.p, ex, ids.p, rw.p, out.p, mid.p, acc.p, n,
-                                                   K, 16.f, st, norm.p, M5_RMS_EPS);
-            CHECK(fused == (n <= 4 || n == 8), "FC2 normalization dispatch");
-            if (!fused) launch_rmsnorm_bf16(out.p, norm.p, out.p, n, L, M5_RMS_EPS, st);
-            CHECK(cudaStreamSynchronize(st) == cudaSuccess && out.read() &&
-                  !std::memcmp(ref.host.data(), out.host.data(), n*L*sizeof(bf)), "fused FC2 normalization");
+            // Retain the split dispatch control and exercise the actual
+            // verifier dispatch at every width, including the Linear6 graph.
+            for (int mode : {0, 2}) {
+                native_w4_test_helper::TreeDispatch tiles(mode);
+                bool fused = launch_m5_routed_experts(in.p, ex, ids.p, rw.p, out.p, mid.p, acc.p, n,
+                                                       K, 16.f, st, norm.p, M5_RMS_EPS);
+                CHECK(fused == (n <= 4 || mode == 2), "FC2 normalization dispatch");
+                if (!fused) launch_rmsnorm_bf16(out.p, norm.p, out.p, n, L, M5_RMS_EPS, st);
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess && out.read() &&
+                      !std::memcmp(ref.host.data(), out.host.data(), n*L*sizeof(bf)), "fused FC2 normalization");
+            }
+        }
+    }
+    {
+        // MTP draft batches use the unordered accumulator. A single
+        // nonzero rank isolates the epilogue from atomic addition order.
+        M5CausalScope batch(false);
+        for (unsigned i = 0; i < T*K; ++i) rw.host[i] = i % K == 0 ? 0.75f : 0.f;
+        CHECK(rw.upload(), "draft route weights");
+        for (unsigned n : {2u, 4u, 8u}) {
+            launch_m5_routed_experts(in.p, ex, ids.p, rw.p, ref.p, mid.p, acc.p, n, K, 16.f, st);
+            launch_rmsnorm_bf16(ref.p, norm.p, ref.p, n, L, M5_RMS_EPS, st);
+            const bool fused = launch_m5_routed_experts(in.p, ex, ids.p, rw.p, out.p, mid.p, acc.p, n,
+                                                        K, 16.f, st, norm.p, M5_RMS_EPS);
+            CHECK(fused && cudaStreamSynchronize(st) == cudaSuccess && out.read() && ref.read() &&
+                  !std::memcmp(ref.host.data(), out.host.data(), n*L*sizeof(bf)), "batched MTP FC2 epilogue");
         }
     }
     CHECK(cudaStreamDestroy(st) == cudaSuccess, "causal stream cleanup");
-    std::puts("[PASS] MXFP4 768x4096 experts, widths 1..8, six top-10 overlap patterns");
+    std::puts("[PASS] MXFP4 768x4096 experts, widths 1..8, eight top-10 patterns including masked and repeated IDs");
     return 0;
 }
 } // namespace causal_test

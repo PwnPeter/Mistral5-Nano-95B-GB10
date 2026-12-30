@@ -278,10 +278,11 @@ test-inkling2: $(SERVER) $(BUILD_DIR)/test_dspark_parity
 	$(PYTHON) tests/test_inkling2_serving.py --server $(SERVER) --model $(INKLING2_MODEL)
 	$(PYTHON) tests/test_inkling2_vision_e2e.py --server-bin $(SERVER) --model $(INKLING2_MODEL)
 
-test-m5: $(BUILD_DIR)/test_m5_host $(BUILD_DIR)/test_m5_tree_gdp $(BUILD_DIR)/test_m5_dflash2_attn $(BUILD_DIR)/test_m5_parity $(M5_ENGINE) $(SERVER)
+test-m5: $(BUILD_DIR)/test_m5_host $(BUILD_DIR)/test_m5_df_q2 $(BUILD_DIR)/test_m5_tree_gdp $(BUILD_DIR)/test_m5_dflash2_attn $(BUILD_DIR)/test_m5_parity $(M5_ENGINE) $(SERVER)
 	$(PYTHON) tests/check_m5_ptx.py
 	./$(BUILD_DIR)/test_m5_host
 	./$(BUILD_DIR)/test_m5_dflash2_attn
+	./$(BUILD_DIR)/test_m5_df_q2
 	./$(BUILD_DIR)/test_m5_tree_gdp
 	$(PYTHON) -B tests/test_m5_cli_logprobs.py --engine $(M5_ENGINE) --parity $(BUILD_DIR)/test_m5_parity
 	@M5_TMP="$$(mktemp -d /tmp/sparkles_m5_parity_XXXXXX)"; \

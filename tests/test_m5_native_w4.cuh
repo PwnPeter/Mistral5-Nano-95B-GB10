@@ -3,6 +3,7 @@
 // Included after test_m5_native_w3.cuh for its independent CPU pack reference.
 // The default test uses generated matrices. --bench-native-mixer loads just the
 // native projections of three representative layers and times their graphs.
+// --check-native-mixer runs the same parity cases without the timing loops.
 #include "m5_engine_internal.h"
 
 namespace native_w4_test_helper {
@@ -132,6 +133,24 @@ static int check_tree_tiles(const M5LinearWeight& gdp, const M5LinearWeight& q,
                       cudaStreamSynchronize(st) == cudaSuccess && got == ref, "paired Linear6 native projection");
             }
         }
+        if (kind == 1) {
+            // Compare each grouped width, including odd tails, against the
+            // three independent projections in the width-four reference.
+            M5CausalScope causal(true);
+            TreeDispatch paired(2);
+            std::vector<uint16_t> got(words);
+            for (unsigned width = 1; width <= 8; ++width) {
+                CHECK(cudaMemsetAsync(out, 0xff, words * 2, st) == cudaSuccess, "poison grouped QKV");
+                for (unsigned off = 0; off < 8; off += width) {
+                    CHECK(try_launch_nano_qkv_mxfp8(x + off * H, q, k, v, out + off * 4096,
+                          out + 8 * 4096 + off * 256, out + 8 * 4352 + off * 256,
+                          std::min(width, 8u - off), st), "grouped QKV dispatch");
+                }
+                CHECK(cudaMemcpyAsync(got.data(), out, words * 2, cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+                      cudaStreamSynchronize(st) == cudaSuccess && got == ref, "grouped QKV projection");
+            }
+            std::puts("[PASS] Grouped widths 1..8 match three independent QKV projections");
+        }
         if (bench && kind < 4) {
             std::array<std::vector<float>, 4> samples;
             constexpr int arms[] = {0, 1, 2, 1};
@@ -157,7 +176,7 @@ static int check_tree_tiles(const M5LinearWeight& gdp, const M5LinearWeight& q,
     return 0;
 }
 
-static int run(const char* target) {
+static int run(const char* target, bool bench = false) {
     std::unique_ptr<M5Engine, decltype(&m5_engine_free)> owner(new M5Engine{}, m5_engine_free);
     auto* e = owner.get();
     e->opts.dense_mode = M5_DENSE_FP8;
@@ -224,7 +243,54 @@ static int run(const char* target) {
     cudaEvent_t start{}, stop{};
     CHECK(cudaEventCreate(&start) == cudaSuccess && cudaEventCreate(&stop) == cudaSuccess, "mixer events");
     CHECK(check_tree_tiles(gdp, q, k, v, up, down, update, initial, mid, output,
-                           st, start, stop, target != nullptr) == 0, "tree projection grids");
+                           st, start, stop, bench) == 0, "tree projection grids");
+    if (!target) {
+        // The fused producer must write just one [T,5,H] column. Exercise
+        // standalone, dual BF16 and dual BF16+packed routed reads.
+        constexpr unsigned taps = M5NanoSpec::DF2_TAPS, n = 65;
+        auto* columns = e->alloc_gpu<bf>(n*taps*H);
+        auto* packed_routes = e->alloc_gpu<uint8_t>(2*n*H);
+        CHECK(columns && packed_routes, "strided tap storage");
+        std::vector<uint16_t> reference(n*H), actual(n*taps*H);
+        for (unsigned mode : {0u, 1u, 2u}) {
+            const unsigned col = mode + 1;
+            CHECK(cudaMemcpyAsync(streams, initial, 6*n*H, cudaMemcpyDeviceToDevice, st) == cudaSuccess,
+                  "readout reference reset");
+            launch_wide_write_and_read_rmsnorm(streams, update, coeff, coeff+3, .1f,
+                mode ? coeff+9 : coeff+6, mode ? norm+H : norm, mode ? routed : ref_x,
+                mode ? coeff+6 : nullptr, mode ? norm : nullptr, mode ? ref_x : nullptr,
+                n, 3u, H, 1.e-5f, false, st);
+            CHECK(cudaMemcpyAsync(reference.data(), ref_x, 2*n*H, cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+                  cudaMemcpyAsync(streams, initial, 6*n*H, cudaMemcpyDeviceToDevice, st) == cudaSuccess &&
+                  cudaMemsetAsync(columns, 0x5a, actual.size()*2, st) == cudaSuccess &&
+                  cudaStreamSynchronize(st) == cudaSuccess, "readout fixture");
+            cudaGraph_t graph{};
+            cudaGraphExec_t exec{};
+            CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess, "tap graph");
+            launch_nano_wide_write_pack(streams, update, coeff, coeff+3, .1f, coeff+6, norm,
+                reinterpret_cast<uint8_t*>(input), n, 1.e-5f, st, columns + col*H, mode ? coeff+9 : nullptr,
+                mode ? norm+H : nullptr, mode ? routed : nullptr, mode == 2 ? packed_routes : nullptr, true);
+            CHECK(cudaStreamEndCapture(st, &graph) == cudaSuccess &&
+                  cudaGraphInstantiate(&exec, graph, 0) == cudaSuccess &&
+                  cudaGraphLaunch(exec, st) == cudaSuccess &&
+                  cudaMemcpyAsync(actual.data(), columns, actual.size()*2, cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+                  cudaStreamSynchronize(st) == cudaSuccess, "strided readout graph");
+            cudaGraphExecDestroy(exec);
+            cudaGraphDestroy(graph);
+            for (unsigned r = 0; r < n; ++r) for (unsigned j = 0; j < taps; ++j) {
+                auto* got = actual.data() + (r*taps + j)*H;
+                if (j == col) {
+                    CHECK(!std::memcmp(got, reference.data() + r*H, 2*H), "strided readout BF16 bits");
+                } else {
+                    CHECK(std::all_of(got, got+H, [](uint16_t w) { return w == 0x5a5a; }),
+                          "adjacent tap overwritten");
+                }
+            }
+            CHECK(native_w3_test_helper::check_packed_rows(ref_x, reinterpret_cast<uint8_t*>(input), n, H) == 0,
+                  "direct readout changed packed mixer input");
+        }
+        std::puts("[PASS] Strided DFlash readouts, three graph layouts, guard columns and MXFP8 bytes");
+    }
     const std::vector<unsigned> cases = target ? std::vector<unsigned>{512, 2048, 8192}
                                                 : std::vector<unsigned>{64, 65, 127, 128, 131};
     // Also cover a standalone, non-MoE attention layer on generated data.
@@ -305,7 +371,7 @@ static int run(const char* target) {
                 }
             }
         }
-        if (target) {
+        if (bench) {
             // Interleaved control, candidate, control. Reset outside the events.
             std::array<std::vector<float>, 3> samples;
             for (int round = 0; round < 15; ++round) for (int arm = 0; arm < 3; ++arm) {
@@ -336,4 +402,4 @@ static int run(const char* target) {
 } // namespace native_w4_test_helper
 
 static int m5_native_w4_tests() { return native_w4_test_helper::run(nullptr); }
-static int bench_m5_native_mixer(const char* target) { return native_w4_test_helper::run(target); }
+static int bench_m5_native_mixer(const char* target) { return native_w4_test_helper::run(target, true); }

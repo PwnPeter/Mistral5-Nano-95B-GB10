@@ -1549,10 +1549,14 @@ int main(int argc, char** argv) {
         return wave6_test_helper::run_wave6_tests(true);
     if (argc == 2 && std::strcmp(argv[1], "--bench-batched-w6") == 0)
         return batched_w6::compare(true);
+    if (argc == 2 && std::strcmp(argv[1], "--bench-wave9-linear") == 0)
+        return wave7_test_helper::check_single_read_dense_t58(true, false);
     if (argc == 2 && std::strcmp(argv[1], "--bench-wave7") == 0)
         return wave7_test_helper::run_wave7_tests(true);
     if (argc == 2 && std::strcmp(argv[1], "--mtp-q2-cutoff") == 0)
         return test_m5_mtp_q2_cutoff();
+    if (argc == 3 && std::strcmp(argv[1], "--check-native-mixer") == 0)
+        return native_w4_test_helper::run(argv[2]);
     if (argc == 3 && std::strcmp(argv[1], "--bench-native-mixer") == 0)
         return bench_m5_native_mixer(argv[2]);
     if (argc == 3 && std::strcmp(argv[1], "--bench-native-shared") == 0)
@@ -1582,7 +1586,7 @@ int main(int argc, char** argv) {
     }
     if (argc < 2) {
         std::fprintf(stderr, "Usage: %s <synthetic_m5_checkpoint_dir> | --sparse-fc2-only | --sparse-fc2-full | --wave19a-only | --wave21a-only | --wave2-kernels-only | --dflash2-parity TARGET DRAFT fp8|bf16\n"
-                             "       --dflash2-proposer TARGET DRAFT fp8|bf16 | --bench-native-shared TARGET | --bench-native-mixer TARGET\n", argv[0]);
+                             "       --dflash2-proposer TARGET DRAFT fp8|bf16 | --bench-native-shared TARGET | --check-native-mixer TARGET | --bench-native-mixer TARGET | --bench-wave9-linear\n", argv[0]);
         return 1;
     }
     const std::string dir = argv[1];

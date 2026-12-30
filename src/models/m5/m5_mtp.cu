@@ -9393,6 +9393,22 @@ void mtp_project_and_write_kv_batch(
  *    16-Head MQA Split-K, Fused QKV, Fork-Join Routed + Shared MoE Overlap)
  * ============================================================================ */
 
+// The draft layer uses the same latent width and BF16 round point as
+// the target. Fold FC2 normalization into the expert output cast when
+// the selected kernel supports it. Keep the explicit path for other shapes.
+static void mtp_routed_projection(M5MtpModule* mtp, const M5ModelConfig& c, unsigned rows,
+                                  cudaStream_t stream) {
+    const auto* norm = c.moe_use_norm_before_up ? mtp->fc2_norm_w : nullptr;
+    const bool normalized = launch_m5_routed_experts(
+        mtp->d_lat_in, mtp->experts, mtp->d_topk_ids, mtp->d_topk_w,
+        mtp->d_lat_out, mtp->d_moe_mid, mtp->d_moe_acc, rows,
+        c.num_experts_per_tok, mtp->act_clamp, stream, norm, mtp->rms_eps);
+    if (norm && !normalized)
+        launch_rmsnorm_bf16(mtp->d_lat_out, norm, mtp->d_lat_out,
+                            rows, c.moe_latent_size, mtp->rms_eps, stream);
+    mtp_launch_linear_bf16(mtp->d_lat_out, mtp->fc2_latent_proj, mtp->d_moe_out, rows, false, stream);
+}
+
 void enqueue_mtp_single_step_logits(
     M5MtpModule* mtp, M5Engine* eng,
     const int32_t* d_tok_in, const __nv_bfloat16* d_h_in,
@@ -9456,14 +9472,7 @@ void enqueue_mtp_single_step_logits(
                                  c.n_routed_experts, c.num_experts_per_tok,
                                  c.routed_scaling_factor, c.router_bias_space, moe_st);
             mtp_launch_linear_bf16(mtp->d_routed_in, mtp->fc1_latent_proj, mtp->d_lat_in, 1u, false, moe_st);
-            launch_m5_routed_experts(mtp->d_lat_in, mtp->experts, mtp->d_topk_ids, mtp->d_topk_w,
-                                     mtp->d_lat_out, mtp->d_moe_mid, mtp->d_moe_acc,
-                                     1u, c.num_experts_per_tok, mtp->act_clamp, moe_st);
-            if (c.moe_use_norm_before_up && mtp->fc2_norm_w) {
-                launch_rmsnorm_bf16(mtp->d_lat_out, mtp->fc2_norm_w, mtp->d_lat_out,
-                                    1u, c.moe_latent_size, mtp->rms_eps, moe_st);
-            }
-            mtp_launch_linear_bf16(mtp->d_lat_out, mtp->fc2_latent_proj, mtp->d_moe_out, 1u, false, moe_st);
+            mtp_routed_projection(mtp, c, 1u, moe_st);
         }
     }
 
@@ -9646,14 +9655,7 @@ void enqueue_mtp_single_step_logits(
                              c.n_routed_experts, c.num_experts_per_tok,
                              c.routed_scaling_factor, c.router_bias_space, st);
         mtp_launch_linear_bf16(routed_in, mtp->fc1_latent_proj, mtp->d_lat_in, 1u, false, st);
-        launch_m5_routed_experts(mtp->d_lat_in, mtp->experts, mtp->d_topk_ids, mtp->d_topk_w,
-                                 mtp->d_lat_out, mtp->d_moe_mid, mtp->d_moe_acc,
-                                 1u, c.num_experts_per_tok, mtp->act_clamp, st);
-        if (c.moe_use_norm_before_up && mtp->fc2_norm_w) {
-            launch_rmsnorm_bf16(mtp->d_lat_out, mtp->fc2_norm_w, mtp->d_lat_out,
-                                1u, c.moe_latent_size, mtp->rms_eps, st);
-        }
-        mtp_launch_linear_bf16(mtp->d_lat_out, mtp->fc2_latent_proj, mtp->d_moe_out, 1u, false, st);
+        mtp_routed_projection(mtp, c, 1u, st);
     }
 
     mtp_launch_linear_bf16_relu2(mtp->d_shared_in, mtp->shared_up_proj, mtp->d_moe_mid, 1u, mtp->act_clamp, st);
@@ -9919,14 +9921,7 @@ void enqueue_mtp_batch_step_logits(
                                  c.n_routed_experts, c.num_experts_per_tok,
                                  c.routed_scaling_factor, c.router_bias_space, moe_st);
             mtp_launch_linear_bf16(mtp->d_routed_in, mtp->fc1_latent_proj, mtp->d_lat_in, B, false, moe_st);
-            launch_m5_routed_experts(mtp->d_lat_in, mtp->experts, mtp->d_topk_ids, mtp->d_topk_w,
-                                     mtp->d_lat_out, mtp->d_moe_mid, mtp->d_moe_acc,
-                                     B, c.num_experts_per_tok, mtp->act_clamp, moe_st);
-            if (c.moe_use_norm_before_up && mtp->fc2_norm_w) {
-                launch_rmsnorm_bf16(mtp->d_lat_out, mtp->fc2_norm_w, mtp->d_lat_out,
-                                    B, c.moe_latent_size, mtp->rms_eps, moe_st);
-            }
-            mtp_launch_linear_bf16(mtp->d_lat_out, mtp->fc2_latent_proj, mtp->d_moe_out, B, false, moe_st);
+            mtp_routed_projection(mtp, c, B, moe_st);
         }
     }
 
@@ -10130,14 +10125,7 @@ void enqueue_mtp_batch_step_logits(
                              c.n_routed_experts, c.num_experts_per_tok,
                              c.routed_scaling_factor, c.router_bias_space, st);
         mtp_launch_linear_bf16(routed_in, mtp->fc1_latent_proj, mtp->d_lat_in, B, false, st);
-        launch_m5_routed_experts(mtp->d_lat_in, mtp->experts, mtp->d_topk_ids, mtp->d_topk_w,
-                                 mtp->d_lat_out, mtp->d_moe_mid, mtp->d_moe_acc,
-                                 B, c.num_experts_per_tok, mtp->act_clamp, st);
-        if (c.moe_use_norm_before_up && mtp->fc2_norm_w) {
-            launch_rmsnorm_bf16(mtp->d_lat_out, mtp->fc2_norm_w, mtp->d_lat_out,
-                                B, c.moe_latent_size, mtp->rms_eps, st);
-        }
-        mtp_launch_linear_bf16(mtp->d_lat_out, mtp->fc2_latent_proj, mtp->d_moe_out, B, false, st);
+        mtp_routed_projection(mtp, c, B, st);
     }
 
     mtp_launch_linear_bf16_relu2(mtp->d_shared_in, mtp->shared_up_proj, mtp->d_moe_mid, B, mtp->act_clamp, st);
@@ -11986,16 +11974,19 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                                     /*echo=*/false,
                                     /*has_logit_bias=*/false,
                                     /*has_penalties=*/(sp_in.presence_penalty != 0.0f));
-    // Widths above four would otherwise change the router, dense projection,
-    // sparse expert and attention reductions. Pad to two equal four-row tiles.
+    // Use the narrowest causal graph that fits the linear draft. Only a
+    // tree needs both branches and their separate checkpoint mapping.
     // Fall back to bounded stages at the last page or for a longer linear draft.
-    const bool tiled = use_df && use_q2_verify && actual_kd > 3u && actual_kd <= 7u &&
-                       max_avail_kd >= 7u;
-    if (tree && !tiled) return false;
+    const bool tiled6 = use_df && use_q2_verify && !tree && actual_kd > 3u && actual_kd <= 5u &&
+                        max_avail_kd >= 5u;
+    const bool tiled8 = use_df && use_q2_verify && !tiled6 && actual_kd > 3u && actual_kd <= 7u &&
+                        max_avail_kd >= 7u;
+    const bool tiled = tiled6 || tiled8;
+    if (tree && !tiled8) return false;
     const bool staged = use_df && plain_greedy && actual_kd > 3u && !tiled;
     m5_df::TreePath path{};
     if (tiled) {
-        K = 8u;
+        K = tiled6 ? 6u : 8u;
         if (!draft_on_device_unsynced)
             std::fill(verify_seq + 1 + actual_kd, verify_seq + K, int32_t(m5_df::Mask));
     }
@@ -12010,7 +12001,7 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         const int32_t* dev = draft_on_device_unsynced ? mtp->d_draft_seq + stage_base : nullptr;
         if (tiled)
             return m5_engine_forward_verify_batch_q2(eng, 1, &sess, host, K, h_tgt, d_v_hidden, dev,
-                tree ? M5VerifyLayout::Tree8 : M5VerifyLayout::Linear8);
+                tree ? M5VerifyLayout::Tree8 : (tiled6 ? M5VerifyLayout::Linear6 : M5VerifyLayout::Linear8));
         if (use_q2_verify)
             return m5_engine_forward_verify_slot_q2(eng, sess, host, K, h_tgt + stage_base, d_v_hidden, dev);
         if (!m5_engine_forward_verify_slot(eng, sess, host, K, d_v_logits, d_v_hidden, dev)) return false;

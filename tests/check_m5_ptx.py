@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Check M5's CUDA 13.0 conversion subset and optional verbose SM121a build log."""
+"""Check M5's CUDA 13.0 conversion subset plus optional PTXAS and linked CUDA resource reports."""
 
 import argparse
 import re
 import struct
+import subprocess
 from pathlib import Path
 
 
@@ -79,24 +80,120 @@ def check_widening():
     print("PASS exact widening of all 270 finite E4M3 and E2M1 codes including signed zeros")
 
 
-def check_log(path):
+def check_log(path, arch="sm_121a"):
     log = path.read_text(errors="replace")
     entries = re.findall(r"Compiling entry function .*? for '(sm_\w+)'", log)
     records = re.findall(r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads", log)
-    if not entries or set(entries) != {"sm_121a"} or len(entries) != len(records):
-        raise SystemExit(f"expected verbose sm_121a log, found {len(entries)} entries and {len(records)} reports")
+    if not entries or set(entries) != {arch} or len(entries) != len(records):
+        raise SystemExit(f"expected verbose {arch} log, found {len(entries)} entries and {len(records)} reports")
     bad = sum(any(map(int, row)) for row in records)
     warnings = log.count("Local memory used for function")
     if bad or warnings:
         raise SystemExit(f"FAIL {bad}/{len(records)} nonzero stack or spill reports, {warnings} local-memory warnings")
-    print(f"PASS all {len(entries)} sm_121a entries have zero stack frames, spill stores and spill loads")
+    print(f"PASS all {len(entries)} {arch} entries have zero stack frames, spill stores and spill loads")
+
+
+def check_linked(directory, arch, cuobjdump):
+    """Count every copy of a function in the shipping binaries and M5 GPU tests."""
+    total = 0
+    for name in ("sparkles_server", "m5_engine", "test_m5_parity", "test_m5_tree_gdp",
+                 "test_m5_dflash2_attn", "test_m5_df_q2"):
+        binary = directory / name
+        def dump(option):
+            return subprocess.run([cuobjdump, option, str(binary)], check=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+
+        report = dump("--dump-resource-usage")
+        targets = set(re.findall(r"^arch = (\S+)", report, re.MULTILINE))
+        if targets != {arch}:
+            raise SystemExit(f"{binary} expected {arch}, found {sorted(targets)}")
+        functions = re.findall(r"^ +Function (.+):$", report, re.MULTILINE)
+        records = re.findall(r"^ +REG:\d+ STACK:(\d+) SHARED:\d+ LOCAL:(\d+)", report, re.MULTILINE)
+        if not functions or len(functions) != len(records):
+            raise SystemExit(f"{binary} found {len(functions)} functions and {len(records)} reports")
+        for func, (stack, local) in zip(functions, records):
+            if int(stack) or int(local):
+                raise SystemExit(f"{binary} {func} uses STACK={stack}, LOCAL={local}")
+        if re.search(r"^PTX file\s+\d+", dump("--list-ptx"), re.MULTILINE):
+            raise SystemExit(f"{binary} contains embedded PTX")
+        print(f"PASS {name} has {len(records)} {arch} functions, STACK=LOCAL=0")
+        total += len(records)
+    print(f"PASS {total} linked function instances, no embedded PTX")
+
+
+def check_pdl(directory, cuobjdump):
+    """Inspect CUDA 13.0 SM121a instruction order. This does not execute a graph."""
+    families = {
+        "core": (r"k_nano_qkv_mxfp8ILj[468]E|k_linear_mxfp8_tm_smemILi[468]ELi8ELi2ELb[01]ELb[01]ELb1E", 12),
+        "prefill": (r"k_m5_mxfp8_omma_tma_128t_128x128x64I", 7),
+        "attn": (r"k_nope_mqa_verify_pair_ldm_d256ILb1ELb0E", 1),
+        "moe": (r"k_m5_ordered_routesILj[123]E", 3),
+    }
+    opcode = re.compile(r"\b(ACQBULK|PREEXIT|LDG\.E[.\w]*|LDGSTS[.\w]*|STG\.E[.\w]*|UTMALDG\.2D|DEPBAR\.LE)\b")
+    for family, (pattern, expected) in families.items():
+        binary = directory / "models" / "m5" / f"kernels_{family}.o"
+        found = {}
+        # Stream cuobjdump output. Only keep the selected memory instructions.
+        with subprocess.Popen([cuobjdump, "--dump-sass", str(binary)], stdout=subprocess.PIPE,
+                              text=True) as proc:
+            selected = None
+            for line in proc.stdout:
+                if "Function : " in line:
+                    name = line.partition("Function : ")[2].strip()
+                    selected = found.setdefault(name, []) if re.search(pattern, name) else None
+                elif selected is not None:
+                    op = opcode.search(line)
+                    if op:
+                        selected.append(op[0])
+            if proc.wait():
+                raise SystemExit(f"cuobjdump failed for {binary}")
+        if len(found) != expected:
+            raise SystemExit(f"{binary} expected {expected} pipeline variants, found {len(found)}")
+        for name, ops in found.items():
+            def require(condition, why):
+                if not condition:
+                    raise SystemExit(f"{binary} {name} {why}")
+
+            require("ACQBULK" in ops, "missing dependency wait")
+            wait = ops.index("ACQBULK")
+            before, after = ops[:wait], ops[wait + 1:]
+            if family == "core":
+                require(sum(".256" in op for op in before) == 2, "expected two early weight loads")
+                require(not any(".128" in op for op in before) and after[:1] == ["LDG.E.128"],
+                        "activation vector is missing or precedes the wait")
+            elif family == "prefill":
+                # Predicated cache-hinted and normal forms of the same W transfer.
+                require(before == ["UTMALDG.2D"] * 2 and after[:1] == ["UTMALDG.2D"],
+                        "unexpected first W/X TMA sequence")
+                if "ILb0ELb0ELb1ELb1E" in name:
+                    require("PREEXIT" in after and any(op.startswith("STG.") for op in after) and
+                            after.index("PREEXIT") < next(i for i, op in enumerate(after) if op.startswith("STG.")),
+                            "packed ReLU2 signal did not precede the epilogue stores")
+            elif family == "attn":
+                # One wait is on the out-of-range return path. Check the main path too.
+                copies = [i for i, op in enumerate(ops) if op.startswith("LDGSTS.")]
+                require(copies and min(copies) > max(i for i, op in enumerate(ops) if op == "ACQBULK")
+                        and ops.count("DEPBAR.LE") >= 3, "missing sparse K/V copy pipeline or waits")
+            else:
+                require(not before and after[:2] == ["LDG.E", "LDG.E"], "unexpected router loads")
+        print(f"PASS {family} instruction order in {len(found)} SM121a variants")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ptxas-log", type=Path, help="clean M5-only build with -Xptxas=-v,--warn-on-local-memory-usage")
+    parser.add_argument("--arch", choices=("sm_121a", "sm_120a"), default="sm_121a")
+    parser.add_argument("--build-dir", type=Path, help="directory with the two engines and all four CUDA tests")
+    parser.add_argument("--cuobjdump", default="cuobjdump")
+    parser.add_argument("--check-pdl", action="store_true", help="inspect CUDA 13.0 SM121a schedule in M5 objects")
     args = parser.parse_args()
+    if args.check_pdl and (not args.build_dir or args.arch != "sm_121a"):
+        parser.error("--check-pdl requires --build-dir and --arch sm_121a")
     check_sources()
     check_widening()
     if args.ptxas_log:
-        check_log(args.ptxas_log)
+        check_log(args.ptxas_log, args.arch)
+    if args.build_dir:
+        check_linked(args.build_dir, args.arch, args.cuobjdump)
+    if args.check_pdl:
+        check_pdl(args.build_dir, args.cuobjdump)

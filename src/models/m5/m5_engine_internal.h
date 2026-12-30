@@ -1905,7 +1905,7 @@ bool m5_df_load(M5Engine* eng, std::string& err);
 void m5_df_free(M5Engine* eng);
 void m5_df_reset(M5Engine* eng, uint32_t slot);
 size_t m5_df_mapped(const M5Engine* eng);
-bool m5_df_needs_x_norm(const M5Engine* eng, uint32_t layer);
+__nv_bfloat16* m5_df_next_post_tap(const M5Engine* eng, uint32_t layer);
 void m5_df_capture(M5Engine* eng, uint32_t layer, uint32_t rows, cudaStream_t stream);
 bool m5_df_commit(M5Engine* eng, uint32_t slot, uint32_t pos, uint32_t row, uint32_t rows,
                   bool prepend_root = false, bool defer = false);
@@ -1979,9 +1979,15 @@ bool m5_engine_forward_verify_slot_q2(M5Engine* eng,
                                       int32_t* h_out_tokens,      /* [K] host exact greedy argmax */
                                       __nv_bfloat16* d_hidden_out,/* [K, H] BF16 */
                                       const int32_t* d_tokens_in = nullptr);
-// Both DF8 modes process eight physical rows in one graph with four-row
-// reduction tiles. Tree8 forks after row 0, with alternate rows 1..3.
+// A Nano singleton already uses paired native projections for K=5..8.
+// Linear DF2 shares its slot-major metadata, causal KV visibility and GDP
+// checkpoints. Tree8 has two ancestries and must keep a separate graph.
 enum class M5VerifyLayout { Standard, Linear8, Tree8, Linear6 };
+constexpr M5VerifyLayout m5_verify_graph_layout(M5VerifyLayout layout, uint32_t hidden) {
+    return hidden == M5NanoSpec::H &&
+           (layout == M5VerifyLayout::Linear6 || layout == M5VerifyLayout::Linear8)
+           ? M5VerifyLayout::Standard : layout;
+}
 bool m5_engine_commit_tree_kv(M5Engine* eng, uint32_t sess, uint32_t pos, uint32_t count);
 bool m5_mtp_commit_df_state(M5Engine* eng, uint32_t sess, uint32_t pos, uint32_t width,
                             uint32_t accepted, bool tree, bool alternate);

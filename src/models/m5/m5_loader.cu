@@ -117,12 +117,61 @@ namespace {
 
 constexpr size_t kBulkMaxChunkBytes  = 16u * 1024u * 1024u; /* 16 MiB per sequential pread chunk */
 constexpr size_t kBulkMaxGapBytes    = 256u * 1024u;        /* bridge tiny <=256 KiB gaps */
-constexpr size_t kBulkRingSlots      = 8u;                  /* 8 x 16 MiB = 128 MiB max pinned */
-constexpr size_t kBulkReaderThreads  = 6u;                  /* parallel POSIX pread worker pool */
+constexpr size_t kBulkRingSlots      = 16u;                 /* 256 MiB payload plus alignment padding */
+constexpr size_t kBulkReaderThreads  = 12u;                  /* parallel POSIX pread worker pool */
 
 /* ============================================================================
  * Offset-Sorted Multi-Threaded Bulk H2D Loader (Pinned Staging Ring)
  * ============================================================================ */
+
+// Register ordinary aligned pages for direct NVMe reads. Some driver-owned
+// cudaHostAlloc mappings cannot be pinned a second time by the filesystem.
+// Keep the original CUDA allocation path when registration is unavailable.
+struct PinnedReadBuffer {
+    uint8_t* base = nullptr;
+    uint8_t* data = nullptr;
+    size_t capacity = 0u;
+    bool registered = false;
+
+    PinnedReadBuffer() = default;
+    PinnedReadBuffer(const PinnedReadBuffer&) = delete;
+    PinnedReadBuffer& operator=(const PinnedReadBuffer&) = delete;
+    ~PinnedReadBuffer() {
+        if (registered) {
+            cudaHostUnregister(base);
+            std::free(base);
+        } else if (base) {
+            cudaFreeHost(base);
+        }
+    }
+
+    cudaError_t allocate(const M5SafetensorsReader& r, size_t bytes) {
+        if (r.direct_enabled()) {
+            const size_t page = StReadWindow::Page;
+            const size_t padded = (bytes + StReadWindow::Padding + page - 1u) & ~(page - 1u);
+            void* ptr = nullptr;
+            if (::posix_memalign(&ptr, page, padded) == 0) {
+                const auto err = cudaHostRegister(ptr, padded, cudaHostRegisterDefault);
+                if (err == cudaSuccess) {
+                    base = static_cast<uint8_t*>(ptr);
+                    capacity = padded;
+                    registered = true;
+                    return cudaSuccess;
+                }
+                std::free(ptr);
+                if (err != cudaErrorNotSupported && err != cudaErrorMemoryAllocation &&
+                    err != cudaErrorInvalidValue) return err;
+                (void)cudaGetLastError();
+            }
+        }
+        capacity = bytes;
+        return cudaHostAlloc(&base, bytes, cudaHostAllocDefault);
+    }
+
+    bool read(const M5SafetensorsReader& r, uint32_t shard, size_t off, size_t bytes) {
+        return r.pread_staged(shard, off, bytes, base, capacity, data, registered);
+    }
+};
 
 struct BulkCopyOp {
     uint32_t    shard_idx   = 0u;
@@ -217,12 +266,12 @@ public:
 
         /* 4. Allocate dynamically sized pinned host ring + CUDA events (RAII cleaned) */
         struct Slot {
-            uint8_t*    buf = nullptr;
-            cudaEvent_t ev  = nullptr;
+            PinnedReadBuffer buf;
+            cudaEvent_t ev = nullptr;
         };
         const size_t slot_bytes  = std::min(kBulkMaxChunkBytes, std::max<size_t>(max_chunk_bytes, 64u * 1024u));
         const size_t num_slots   = std::min(kBulkRingSlots, chunks.size());
-        const size_t num_threads = std::min(kBulkReaderThreads, chunks.size());
+        const size_t num_threads = std::min(kBulkReaderThreads, num_slots);
 
         std::vector<Slot> slots(num_slots);
         struct RingGuard {
@@ -230,15 +279,14 @@ public:
             ~RingGuard() {
                 for (Slot& sl : s) {
                     if (sl.ev)  cudaEventDestroy(sl.ev);
-                    if (sl.buf) cudaFreeHost(sl.buf);
                 }
             }
         } ring_guard{slots};
 
         for (size_t s = 0u; s < num_slots; ++s) {
-            const cudaError_t ha_err = cudaHostAlloc(&slots[s].buf, slot_bytes, cudaHostAllocDefault);
+            const cudaError_t ha_err = slots[s].buf.allocate(r, slot_bytes);
             if (ha_err != cudaSuccess) {
-                std::fprintf(stderr, "[m5_loader] cudaHostAlloc(%zu) failed: %s\n", slot_bytes, cudaGetErrorString(ha_err));
+                std::fprintf(stderr, "[m5_loader] pinned read allocation (%zu bytes) failed: %s\n", slot_bytes, cudaGetErrorString(ha_err));
                 ops_.clear();
                 return false;
             }
@@ -285,7 +333,7 @@ public:
                         return;
                     }
                     const ReadChunk& ch = chunks[ci];
-                    if (!r.pread_exact(ch.shard_idx, ch.file_start, slots[s].buf, ch.read_bytes)) {
+                    if (!slots[s].buf.read(r, ch.shard_idx, ch.file_start, ch.read_bytes)) {
                         std::lock_guard<std::mutex> lk(mu);
                         io_error = true;
                         stop.store(true);
@@ -365,7 +413,7 @@ public:
             const ReadChunk& ch = chunks[ci];
             for (size_t k = ch.op_begin; k < ch.op_end; ++k) {
                 const BulkCopyOp& op = merged[k];
-                const uint8_t* src   = slots[s].buf + (op.file_offset - ch.file_start);
+                const uint8_t* src   = slots[s].buf.data + (op.file_offset - ch.file_start);
                 const cudaMemcpyKind kind = (op.dst_dev == 0) ? cudaMemcpyHostToDevice : cudaMemcpyDefault;
                 const cudaError_t mc_err = cudaMemcpyAsync(op.dst_gpu, src, op.nbytes, kind, stream);
                 if (mc_err != cudaSuccess) {
@@ -387,7 +435,10 @@ public:
             ++dispatched;
         }
 
-        stop.store(true);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop.store(true);
+        }
         cv_free.notify_all();
         for (std::thread& w : workers) {
             if (w.joinable()) w.join();
@@ -535,12 +586,12 @@ public:
 
         /* 3. Allocate reusable GPU scratch + pinned host ring (RAII cleaned) */
         struct QSlot {
-            uint8_t*    w_buf = nullptr;
+            PinnedReadBuffer w_buf;
             uint8_t*    s_buf = nullptr;
             cudaEvent_t ev    = nullptr;
         };
         const size_t num_slots   = std::min<size_t>(6u, chunks.size());
-        const size_t num_threads = std::min<size_t>(kBulkReaderThreads, chunks.size());
+        const size_t num_threads = std::min(kBulkReaderThreads, num_slots);
         const size_t w_slot_b    = std::max<size_t>(max_w_bytes, 4096u);
         const size_t s_slot_b    = max_s_bytes;
 
@@ -557,7 +608,6 @@ public:
                 if (d_s) cudaFree(d_s);
                 for (QSlot& x : sl) {
                     if (x.ev)    cudaEventDestroy(x.ev);
-                    if (x.w_buf) cudaFreeHost(x.w_buf);
                     if (x.s_buf) cudaFreeHost(x.s_buf);
                 }
             }
@@ -572,7 +622,7 @@ public:
             return false;
         }
         for (size_t s = 0u; s < num_slots; ++s) {
-            if (cudaHostAlloc(&slots[s].w_buf, w_slot_b, cudaHostAllocDefault) != cudaSuccess ||
+            if (slots[s].w_buf.allocate(r, w_slot_b) != cudaSuccess ||
                 (s_slot_b > 0u && cudaHostAlloc(&slots[s].s_buf, s_slot_b, cudaHostAllocDefault) != cudaSuccess) ||
                 cudaEventCreateWithFlags(&slots[s].ev, cudaEventDisableTiming) != cudaSuccess) {
                 strips_.clear();
@@ -645,13 +695,14 @@ public:
                     const QuantChunk& ch = chunks[ci];
                     bool ok = true;
                     if (ch.direct_bf16) {
-                        ok = r.pread_exact(ch.shard_idx, ch.file_start, slots[s].w_buf, ch.read_bytes);
+                        ok = slots[s].w_buf.read(r, ch.shard_idx, ch.file_start, ch.read_bytes);
                     } else {
                         const QuantMxfp8Strip& st = strips_[ch.begin];
                         std::vector<uint16_t> h_bf;
                         ok = r.read_slice_as_bf16_u16(st.w_info, (size_t)st.src_row_off * st.cols,
                                                       (size_t)st.rows * st.cols, h_bf);
-                        if (ok) std::memcpy(slots[s].w_buf, h_bf.data(), st.w_bf16_bytes);
+                        slots[s].w_buf.data = slots[s].w_buf.base;
+                        if (ok) std::memcpy(slots[s].w_buf.data, h_bf.data(), st.w_bf16_bytes);
                     }
                     if (ok && ch.total_scale_bytes > 0u) {
                         for (size_t k = ch.begin; k < ch.end; ++k) {
@@ -737,7 +788,7 @@ public:
             }
 
             const QuantChunk& ch = chunks[ci];
-            if (cudaMemcpyAsync(d_bf16_scratch, slots[s].w_buf, ch.read_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            if (cudaMemcpyAsync(d_bf16_scratch, slots[s].w_buf.data, ch.read_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
                 cuda_ok = false;
                 break;
             }
@@ -770,7 +821,10 @@ public:
             ++dispatched;
         }
 
-        stop.store(true);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop.store(true);
+        }
         cv_free.notify_all();
         for (std::thread& w : workers) {
             if (w.joinable()) w.join();
@@ -964,7 +1018,7 @@ public:
         };
         const size_t slot_bytes  = std::max<size_t>(max_chunk_bytes, 4096u);
         const size_t num_slots   = std::min<size_t>(kBulkRingSlots, chunks.size());
-        const size_t num_threads = std::min<size_t>(kBulkReaderThreads, chunks.size());
+        const size_t num_threads = std::min(kBulkReaderThreads, num_slots);
 
         uint8_t* d_bf16_stage = nullptr;
         float*   d_s2_arr     = nullptr;
@@ -3206,6 +3260,8 @@ M5Engine* m5_engine_create(const char* model_dir,
     }
 
     /* Execute all queued offset-sorted multi-threaded bulk transfers and GPU quantization jobs */
+    const auto t_copy = std::chrono::steady_clock::now();
+    if (c.variant == M5_VARIANT_NANO) reader.prepare_bulk_reads();
     const bool copy_ok = copy_q.flush(reader, eng->stream, [&](const void* alloc_base, size_t nbytes) {
         if (!ov_cur_dst_w || !ov_cur_dst_s) return;
         for (PendingOverlapColTr& p : overlap_tr) {
@@ -3245,6 +3301,7 @@ M5Engine* m5_engine_create(const char* model_dir,
         std::fprintf(stderr, "[m5_engine] bulk weight transfer failed (cuda=%s)\n", cudaGetErrorString(cudaGetLastError()));
         m5_engine_free(eng); return nullptr;
     }
+    const auto t_dense = std::chrono::steady_clock::now();
     if (!quant_q.flush(reader, eng->stream)) {
         std::fprintf(stderr, "[m5_engine] MXFP8 dense quantization failed (cuda=%s)\n", cudaGetErrorString(cudaGetLastError()));
         m5_engine_free(eng); return nullptr;
@@ -3253,6 +3310,8 @@ M5Engine* m5_engine_create(const char* model_dir,
         std::fprintf(stderr, "[m5_engine] NVFP4 dense quantization failed (cuda=%s)\n", cudaGetErrorString(cudaGetLastError()));
         m5_engine_free(eng); return nullptr;
     }
+
+    const auto t_state = std::chrono::steady_clock::now();
 
     /* Wave 18 fallback: transpose any remaining MXFP4 MoE layers not covered by dev-0 overlap
      * (e.g. multi-GPU dev != 0, non-BulkCopyQueue path, or OOM chunked 64-expert fallback). */
@@ -3703,6 +3762,7 @@ M5Engine* m5_engine_create(const char* model_dir,
         eng->d_logits         = reinterpret_cast<float*>(arena_ptr(off_logits, b_logits));
     }
 
+    const auto t_modules = std::chrono::steady_clock::now();
     /* Wave 2 MTP & Wave 3 Vision */
     if (eng->opts.use_mtp && c.num_nextn_predict_layers > 0u) {
         eng->mtp = m5_mtp_create_from_engine(eng, eng->model_dir.c_str(),
@@ -3758,9 +3818,15 @@ M5Engine* m5_engine_create(const char* model_dir,
         }
     }
 
-    if (out_load_s) {
-        *out_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const auto t_end = std::chrono::steady_clock::now();
+    if (c.variant == M5_VARIANT_NANO) {
+        auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        std::fprintf(stderr, "[m5_loader] plan_ms=%.1f bulk_ms=%.1f dense_ms=%.1f state_ms=%.1f "
+                     "modules_ms=%.1f staged_bytes=%zu direct_bytes=%zu\n",
+                     ms(t0, t_copy), ms(t_copy, t_dense), ms(t_dense, t_state),
+                     ms(t_state, t_modules), ms(t_modules, t_end), reader.staged_bytes(), reader.direct_bytes());
     }
+    if (out_load_s) *out_load_s = std::chrono::duration<double>(t_end - t0).count();
     return eng;
 }
 

@@ -59,6 +59,7 @@ struct M5NanoSpec {
     static constexpr uint32_t MOE_I        = 4096u;
     static constexpr uint32_t SHARED_I     = 4096u;
     static constexpr uint32_t NUM_LAYERS   = 44u; /* 72 sublayers -> 44 merged HF blocks */
+    static constexpr uint32_t DF2_TAPS     = 5u;
     static constexpr uint32_t NUM_ATTN     = 8u;
     static constexpr uint32_t NUM_GDP      = 32u;
     static constexpr uint32_t NUM_MOE      = 28u;
