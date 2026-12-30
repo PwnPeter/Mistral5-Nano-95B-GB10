@@ -89,10 +89,14 @@ int main() {
                     double mx = -1e300, z = 0;
                     for (double v : sc) mx = v > mx ? v : mx;
                     for (double& v : sc) { v = std::exp(v - mx); z += v; }
+                    // Stream each CPU reference row once while preserving
+                    // the order of every double-precision dot product.
+                    double accum[D]{};
+                    for (size_t t = 0; t < sc.size(); ++t)
+                        for (unsigned d = 0; d < D; ++d)
+                            accum[d] += sc[t] * bf2f(rows[t][KVWidth + d]);
                     for (unsigned d = 0; d < D; ++d) {
-                        double ref = 0;
-                        for (size_t t = 0; t < sc.size(); ++t) ref += sc[t] * bf2f(rows[t][KVWidth + d]);
-                        ref /= z;
+                        const double ref = accum[d] / z;
                         const double got = bf2f(out[(size_t(b) * Block + r) * H + h * D + d]);
                         const double err = std::fabs(got - ref);
                         const double tol = 4e-3 + 8e-3 * std::fabs(ref);

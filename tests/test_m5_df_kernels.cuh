@@ -227,6 +227,43 @@ static int head_and_selector() {
           "forked conditional replay");
     constexpr int expected[] = {1, 2, 3, 2, 3, 2, 3, 2};
     CHECK(std::equal(p->seq, p->seq + 8, expected), "alternate predecessor must restart at the runner-up");
+    // Joint head: unconditional MTP seed in row 4 (tree) or row 0 (linear), tie-broken by token ID.
+    p->mtp_hidden = x;
+    p->dmtp_tree = true;
+    CHECK(cudaGraphLaunch(exec, st) == cudaSuccess && cudaStreamSynchronize(st) == cudaSuccess &&
+          p->seq[4] == 2 && p->seq[1] == 3, "joint tree keeps unconditional seed and conditional DF2 root");
+    p->tree = p->dmtp_tree = false;
+    p->dmtp_seed = true;
+    CHECK(cudaGraphLaunch(exec, st) == cudaSuccess && cudaStreamSynchronize(st) == cudaSuccess &&
+          p->seq[1] == 2 && p->seq[2] == 3, "joint linear conditions on MTP");
+    std::swap(ids[1], ids[8]);
+    scores[8] = scores[2];
+    CHECK(cudaGraphLaunch(exec, st) == cudaSuccess && cudaStreamSynchronize(st) == cudaSuccess &&
+          p->seq[1] == 1, "joint seed breaks native ties by smallest token ID");
+    std::swap(ids[1], ids[8]);
+    scores[8] = -10.f;
+    p->tree = true;
+    p->dmtp_seed = false;
+    p->mtp_hidden = nullptr;
+    // The MTP root owns the primary path. The ninth entry is the second root DFlash-2 would
+    // have used alone, or -1 when it would have forked deeper: the host prices MTP with it.
+    auto* root = mem.make<int32_t>(1);
+    CHECK(root, "MTP root");
+    p->adaptive_fork = p->dmtp_tree = true;
+    p->t1_mtp_dev = root;
+    const struct { int32_t mtp; float second; int32_t seq[9]; } roots[] = {
+        {5,   1.f, {1, 3, 2, 3, 5, 2, 3, 2,  2}},
+        {3,   1.f, {1, 3, 2, 2, 3, 2, 3, 2,  2}},
+        {5, -10.f, {1, 3, 2, 3, 5, 2, 3, 2, -1}},
+    };
+    for (const auto& r : roots) {
+        *root = r.mtp;
+        scores[2] = r.second;
+        CHECK(cudaGraphLaunch(exec, st) == cudaSuccess && cudaStreamSynchronize(st) == cudaSuccess &&
+              std::equal(p->seq, p->seq + 9, r.seq), "DMTP roots, fork and exported runner-up");
+    }
+    p->adaptive_fork = p->dmtp_tree = false;
+    p->t1_mtp_dev = nullptr;
     for (unsigned j = 0; j < Top; ++j) scores[j] = -FLT_MAX;
     CHECK(cudaGraphLaunch(exec, st) == cudaSuccess && cudaStreamSynchronize(st) == cudaSuccess &&
           p->seq[4] == 0 && p->seq[1] == 1, "stable top-two when every score is tied");

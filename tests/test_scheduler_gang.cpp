@@ -36,7 +36,8 @@ public:
         bool     has_mtp = true;
     };
 
-    explicit MockGangBackend(uint32_t max_ctx = 40960u, uint32_t pool_pages = 16384u, uint32_t chunk_cap = 4096u) {
+    explicit MockGangBackend(uint32_t max_ctx = 40960u, uint32_t pool_pages = 16384u, uint32_t chunk_cap = 4096u,
+                             bool any_slot_spec = false) {
         caps_.model_arch           = "mock_c4_spec";
         caps_.default_model_name   = "Mock-C4-Spec";
         caps_.max_batch            = 4u;
@@ -50,6 +51,7 @@ public:
         caps_.uses_state_snapshots = true;
         caps_.eos_token_ids        = {MOCK_EOS};
         caps_.has_speculation      = true;
+        caps_.has_any_slot_spec    = any_slot_spec;
         caps_.has_mtp              = true;
         caps_.has_batch_mtp        = true;
         caps_.batch_mtp_cap        = 4u;
@@ -63,6 +65,9 @@ public:
     const BackendCapabilities& caps() const override { return caps_; }
     double gpu_allocated_gb() const override { return 0.0; }
     void sync_stream() override {}
+    void track_df_slots() { caps_.mtp_uses_dflash2 = true; }
+    void set_active_slots(uint32_t n) override { if (caps_.mtp_uses_dflash2) hints.push_back(n); }
+    std::vector<uint32_t> hints;
 
     void reset_session(uint32_t sess) override {
         pos_[sess]  = 0u;
@@ -155,17 +160,25 @@ public:
         return true;
     }
 
-    bool spec_step_slot0_ex(int32_t cur_tok, uint32_t max_emit, bool, bool,
+    bool spec_step_slot0_ex(int32_t cur_tok, uint32_t max_emit, bool allow_mtp, bool allow_block,
                             std::vector<int32_t>& emitted_out,
                             uint64_t* out_drafted, uint64_t* out_accepted,
-                            const SamplingParams*, bool) override {
+                            const SamplingParams* sampling, bool ignore_eos) override {
+        return spec_step_slot_ex(0u, cur_tok, max_emit, allow_mtp, allow_block, emitted_out,
+                                 out_drafted, out_accepted, sampling, ignore_eos);
+    }
+
+    bool spec_step_slot_ex(uint32_t sess, int32_t cur_tok, uint32_t max_emit, bool, bool,
+                           std::vector<int32_t>& emitted_out,
+                           uint64_t* out_drafted, uint64_t* out_accepted,
+                           const SamplingParams*, bool) override {
         ++spec_slot0_calls;
         const uint32_t emit_n = std::min<uint32_t>(max_emit, 4u);
         emitted_out.clear();
         int32_t tok = cur_tok;
         for (uint32_t k = 0u; k < emit_n; ++k) {
-            advance_token(0u, tok);
-            const int32_t nt = predict_next(0u);
+            advance_token(sess, tok);
+            const int32_t nt = predict_next(sess);
             emitted_out.push_back(nt);
             tok = nt;
         }
@@ -634,6 +647,66 @@ static void test_srpt_band_chain_unchanged() {
     for (int i = 0; i < 3; ++i) REQUIRE(got[i] == refs[i]);
 }
 
+static void test_df_drain_hint() {
+    MockGangBackend mock;
+    mock.track_df_slots();
+    SparklesScheduler sched(&mock, SchedulerConfig{});
+    std::vector<std::shared_ptr<RequestHandle>> handles;
+    for (unsigned i = 0; i < 4; ++i) {
+        RequestSpec rs{};
+        rs.prompt_tokens = make_prompt(800+i, 512);
+        rs.max_tokens = i ? 8u : 48u;
+        rs.ignore_eos = true;
+        handles.push_back(sched.submit(std::move(rs)));
+    }
+    for (unsigned step = 0; sched.has_pending_work(); ++step) {
+        REQUIRE(step < 256);
+        sched.step_once();
+    }
+    REQUIRE(std::find(mock.hints.begin(), mock.hints.end(), 4u) != mock.hints.end());
+    REQUIRE(mock.hints.back() == 1u);
+}
+
+/* A C4 batch that drains to one request must keep speculating whatever slot the survivor holds, and so
+ * must a lone decoder on slot != 0 while a long prompt prefills. The mock keys its state by slot, so a
+ * step run on the wrong slot breaks the token stream. */
+static void test_lone_decoder_speculates_on_any_slot() {
+    std::printf("[drain 6] a lone decoder on slot != 0 keeps speculating (C4 drain, long prefill beside it)\n");
+    ScopedEnv gang_env("SPARKLES_LONG_PREFILL_GANG");
+    gang_env.unset();
+    struct Req { uint32_t prompt_len, max_tokens; };
+    const std::vector<Req> scenarios[2] = {
+        {{600u, 12u}, {610u, 12u}, {620u, 12u}, {630u, 120u}}, /* slots 0..2 finish first: slot 3 survives */
+        {{36000u, 8u}, {600u, 24u}},                          /* slot 0 prefills 36K while slot 1 decodes */
+    };
+    for (const std::vector<Req>& reqs : scenarios) {
+        MockGangBackend mock(40960u, 16384u, 4096u, /*any_slot_spec=*/true);
+        SparklesScheduler sched(&mock, SchedulerConfig{});
+        std::vector<StreamTrace> tr(reqs.size());
+        std::vector<std::vector<int32_t>> refs;
+        for (size_t i = 0u; i < reqs.size(); ++i) {
+            RequestSpec r{};
+            r.prompt_tokens = make_prompt(60u + (uint32_t)i, reqs[i].prompt_len);
+            r.max_tokens    = reqs[i].max_tokens;
+            r.ignore_eos    = true;
+            refs.push_back(MockGangBackend::reference_generate(r.prompt_tokens, r.max_tokens));
+            tr[i].h = sched.submit(std::move(r));
+        }
+        uint32_t step = 0u;
+        while (sched.has_pending_work()) {
+            sched.step_once();
+            drain(tr, mock, ++step);
+            REQUIRE(step < 10000u);
+        }
+        for (size_t i = 0u; i < reqs.size(); ++i) REQUIRE(tr[i].got == refs[i]);
+        const auto piggyback = std::count(mock.event_log.begin(), mock.event_log.end(), 'M');
+        std::printf("  solo_spec=%u batch_spec=%u plain_decode=%u piggyback=%lld\n", mock.spec_slot0_calls,
+                    mock.spec_batch_calls, mock.decode_batch_calls, (long long)piggyback);
+        REQUIRE(mock.decode_batch_calls == 0u);
+        REQUIRE(piggyback == 0);
+    }
+}
+
 } /* anonymous namespace */
 
 int main() {
@@ -644,6 +717,8 @@ int main() {
     test_gang_dissimilar_lengths_stay_srpt();
     test_staggered_c4_srpt_invariants_unchanged();
     test_srpt_band_chain_unchanged();
+    test_df_drain_hint();
+    test_lone_decoder_speculates_on_any_slot();
     std::printf("test_scheduler_gang: all scheduler gang/SRPT tests passed\n");
     return 0;
 }

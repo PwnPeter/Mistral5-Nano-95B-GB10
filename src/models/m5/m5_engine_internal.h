@@ -1600,6 +1600,9 @@ struct M5Engine {
     struct M5DFlash2*     df     = nullptr;
     M5MtpModule*          mtp    = nullptr;
     M5VisionModule*       vision = nullptr;
+    uint32_t              df_max_active               = 1u;
+    uint32_t              active_serving_slots        = 1u;
+    bool                  active_serving_slots_hinted = false;
     M5DecodeGraphCache    decode_graphs{};
     std::atomic<uint64_t> lazy_graph_captures{0ull};
 
@@ -1616,7 +1619,9 @@ struct M5Engine {
          *   - non-final GDP break:  variant 0 only
          *   - non-final Attn break: variant 0 = dense (k_only), variant 1 = full sparse, variant 2 = straddle0 (0..T across index_topk)
          *   - final segment:        variant 0 = tail_last_only=false, variant 1 = tail_last_only=true */
-        static constexpr uint32_t MAX_VARIANTS = 3u;
+        // Only segments producing a DF2 readout need untapped variants.
+        static constexpr uint32_t NO_TAPS = 3u;
+        static constexpr uint32_t MAX_VARIANTS = 2u * NO_TAPS;
         uint32_t                                        captured_T   = 0u;
         bool                                            ready        = false;
         bool                                            has_straddle = false;
@@ -1912,8 +1917,15 @@ bool m5_df_commit(M5Engine* eng, uint32_t slot, uint32_t pos, uint32_t row, uint
 bool m5_df_flush_pending(M5Engine* eng, uint32_t slot = UINT32_MAX);
 uint32_t m5_df_depth(const M5Engine* eng, uint32_t slot, uint32_t pos);
 bool m5_df_prefer_tree(const M5Engine* eng, uint32_t slot);
-namespace m5_df { struct Arbiter; }
+namespace m5_df { struct Arbiter; struct DmtpGate; enum class Regime : uint8_t; }
 m5_df::Arbiter* m5_df_arbiter(M5Engine* eng, uint32_t slot);
+m5_df::DmtpGate* m5_df_dmtp_gate(M5Engine* eng);
+M5DmtpMode m5_df_dmtp_mode(const M5Engine* eng);
+bool m5_df_joint_head(const M5Engine* eng);
+bool m5_df_dmtp_explicit(const M5Engine* eng);
+void m5_df_note_dmtp_cycle(M5Engine* eng, bool agree, bool mtp_won, bool df2_won);
+void m5_df_note_arbiter_regime(M5Engine* eng, m5_df::Regime regime);
+void m5_df_note_prefill_bypass(M5Engine* eng);
 void m5_df_prompt(M5Engine* eng, uint32_t slot, const int32_t* tokens, uint32_t count);
 void m5_df_account_cycle(M5Engine* eng, uint32_t slot, bool df, uint32_t emitted, uint64_t ns);
 void m5_df_observe(M5Engine* eng, uint32_t slot, uint32_t proposed, uint32_t accepted,
@@ -1922,9 +1934,19 @@ bool m5_df_hybrid_mtp_enabled(const M5Engine* eng);
 bool m5_df_should_use_mtp(M5Engine* eng, uint32_t slot);
 void m5_df_observe_mtp(M5Engine* eng, uint32_t slot, uint32_t proposed, uint32_t accepted);
 void m5_df_observe_tokens(M5Engine* eng, uint32_t slot, const int32_t* tokens, uint32_t count);
+bool m5_df_draft_dmtp(M5Engine* eng, uint32_t slot, uint32_t pos, int32_t anchor, uint32_t kd,
+                      int32_t* seq, float temperature, const float* uniforms,
+                      float* q, float* inv_z, int32_t* argmax, bool tree,
+                      const int32_t* d_t1_mtp, M5DmtpMode dmtp_mode,
+                      const __nv_bfloat16* mtp_hidden = nullptr);
 bool m5_df_draft(M5Engine* eng, uint32_t slot, uint32_t pos, int32_t anchor, uint32_t kd,
                  int32_t* seq, float temperature, const float* uniforms,
                  float* q, float* inv_z, int32_t* argmax, bool tree = false);
+
+inline bool m5_df_capture_enabled(const M5Engine* eng) {
+    // Only the scheduler knows concurrency. Cached sessions survive a batch drain.
+    return eng && eng->df && std::max(1u, eng->active_serving_slots) <= eng->df_max_active;
+}
 
 /* Internal forward pass helpers exposed for Wave 2 MTP verification (1..8 slots x K tokens).
  * When d_tokens_in != nullptr, reads the B*K token IDs (slot-major [b*K + k]) directly from GPU

@@ -75,7 +75,8 @@ int main(int argc, char** argv) {
         }
         if (rows <= 7) {
             // Rank the independent target scores on the CPU. This tests
-            // the actual fused selector without relying on another GPU sort.
+            // the actual fused selector (including 2-bank SMEM for rows<=6)
+            // without relying on another GPU sort.
             const size_t limit = rows * (blocks + 1) * top;
             check(cudaMemset(winners.p, 0x5a, (limit + 1) * sizeof(float)));
             check(cudaMemset(tokens.p, 0x5a, (limit + 1) * sizeof(int32_t)));
@@ -104,7 +105,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if (bench && (rows == 4 || rows == 7)) {
+        if (bench && (rows == 4 || rows == 6 || rows == 7)) {
             for (bool cached : {false, true, true, false}) {
                 check(cudaEventRecord(begin));
                 for (int rep = 0; rep < 25; ++rep) run(cached);
@@ -119,6 +120,6 @@ int main(int argc, char** argv) {
     check(cudaEventDestroy(begin));
     check(cudaEventDestroy(end));
     std::puts("[PASS] 262144-row draft Q2 scores, widths 1 through 8 and untouched tails");
-    std::puts("[PASS] Fused top-32 against CPU ranking for widths 1 through 7, with guarded output");
+    std::puts("[PASS] Fused top-32 against CPU ranking for widths 1 through 7 (incl. 6-row 2-bank dmtp-seed), with guarded output");
     return 0;
 }

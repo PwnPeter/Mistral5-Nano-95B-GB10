@@ -36,7 +36,6 @@ struct M5CausalScope {
 // Per-thread layout override for paired-width verifier graph benchmarks.
 // Returns the prior setting so a caller can restore it after graph capture.
 bool m5_set_tree_pair_tiles(bool enabled);
-bool m5_set_full_tm_tiles(bool enabled);
 
 
 /* Default deterministic seed for Wave 23A block-16 Randomized Hadamard Transform (WHT-16 / DENSEW4R1). */

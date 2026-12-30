@@ -251,8 +251,6 @@ int test_staged_weight_reads(const std::string& tmp_dir) {
           "staged bytes match unaligned source at EOF");
     CHECK(base[-1] == 0xb7 && base[capacity] == 0xb7, "staging guards");
 
-    // Exercise the same aligned-window read on every filesystem, even if the
-    // test directory only supports buffered I/O. Padding beyond EOF is fine.
     const StReadWindow span = StReadWindow::covering(off, count);
     CHECK(span.offset + span.skip == off && span.bytes <= capacity && span.bytes % page == 0u,
           "aligned weight interval");
@@ -3237,6 +3235,25 @@ int test_m5_dflash2() {
     CHECK(hist.depth == 3, "early rejection reduces depth");
     for (unsigned i = 0; i < 48; ++i) hist.observe(hist.depth, hist.depth);
     CHECK(hist.depth == 7, "probe censored positions after a change of workload");
+    // Wave 10: Verify arbiter [THINK]/[/THINK], fast streak->7, and paired Linear6 (d=5)
+    // tier selection on moderate acceptance (M5VerifyLayout asserts are in test_m5_tree_w4.cuh).
+    {
+        m5_df::History h10{};
+        h10.commit(0u, 16u);
+        const int32_t open_t = m5_df::Arbiter::Open, close_t = m5_df::Arbiter::Close;
+        h10.observe_tokens(&open_t, 1u);
+        CHECK(h10.should_use_mtp(), "Wave 10 immediate [THINK] -> MTP switch");
+        h10.observe_tokens(&close_t, 1u);
+        CHECK(!h10.should_use_mtp() && h10.depth == 7u, "Wave 10 immediate [/THINK] -> DFlash d=7");
+        for (int i = 0; i < 20; ++i) h10.observe(h10.depth, 1u);
+        CHECK(h10.depth == 3u, "Wave 10 low accept settles at d=3");
+        h10.observe(3u, 3u);
+        h10.observe(3u, 3u);
+        CHECK(h10.depth == 7u, "Wave 10 fast streak>=2 escalates directly to Linear8 (d=7)");
+        // Moderate acceptance (4 accepted out of 7 repeatedly -> s3=1, s4..s6=0 -> r5=5/32 > r7=5/34.4 & r3=4/29.2)
+        for (int i = 0; i < 32; ++i) h10.observe(h10.depth, std::min(h10.depth, 4u));
+        CHECK(h10.depth == 5u, "Wave 10 moderate acceptance settles on paired Linear6 (d=5)");
+    }
     CHECK(hist.prefer_tree(), "hybrid tree starts in Tree8 fork mode");
     hist.observe_tree(4u, false);
     CHECK(hist.prefer_tree(), "single full primary accept stays in Tree8");
@@ -3466,6 +3483,440 @@ int test_m5_q2_screen_layout() {
     return 0;
 }
 
+int test_m5_arbiter_v2() {
+    using m5_df::Arbiter;
+    using m5_df::History;
+    using m5_df::Regime;
+
+    // 1. Default env helpers
+    ::unsetenv("SPARKLES_M5_DF2_MAX_BATCH");
+    ::unsetenv("SPARKLES_M5_DF2_CODE_MTP");
+    ::unsetenv("SPARKLES_M5_DF2_PROBE_INT");
+    CHECK(m5_df::df2_max_batch_env() == 1u, "df2_max_batch_env default must be 1 (C4/C8 bypass)");
+    CHECK(m5_df::code_mtp_env_enabled(), "code_mtp_env_enabled default must be true");
+    CHECK(m5_df::probe_interval_env() == 32u, "probe_interval_env default must be 32");
+    ::setenv("SPARKLES_M5_DF2_MAX_BATCH", "4", 1);
+    ::setenv("SPARKLES_M5_DF2_CODE_MTP", "0", 1);
+    ::setenv("SPARKLES_M5_DF2_PROBE_INT", "64", 1);
+    CHECK(m5_df::df2_max_batch_env() == 4u && !m5_df::code_mtp_env_enabled() &&
+          m5_df::probe_interval_env() == 64u, "ArbiterV2 env overrides");
+    ::unsetenv("SPARKLES_M5_DF2_MAX_BATCH");
+    ::unsetenv("SPARKLES_M5_DF2_CODE_MTP");
+    ::unsetenv("SPARKLES_M5_DF2_PROBE_INT");
+
+    // 2. [THINK] / [/THINK] instant regime switch & reset
+    History h{};
+    h.arbiter.configure(true, 32u);
+    h.commit(0u, 32u);
+    CHECK(!h.should_use_mtp() && h.arbiter.regime == Regime::DFlash, "initial DFlash regime");
+    const int32_t open_t = Arbiter::Open, close_t = Arbiter::Close;
+    h.observe_tokens(&open_t, 1u);
+    CHECK(h.should_use_mtp() && h.arbiter.thinking && h.arbiter.regime == Regime::MtpThink,
+          "[THINK] immediate MtpThink");
+    // While thinking, timed observations must never leave MtpThink
+    for (int i = 0; i < 64; ++i)
+        h.arbiter.observe_timed(false, 3u, 0u, 1u, 30.0f, true, false);
+    CHECK(h.should_use_mtp() && h.arbiter.regime == Regime::MtpThink, "thinking stays locked in MtpThink");
+    h.observe_tokens(&close_t, 1u);
+    CHECK(!h.should_use_mtp() && !h.arbiter.thinking && h.arbiter.regime == Regime::DFlash && h.depth == 7u,
+          "[/THINK] immediate return to DFlash d=7");
+
+    // 3. MtpLowYield probation (8 samples) + NEVER evict MTP during hot bursts (fixes W8 bug!)
+    for (int i = 0; i < 7; ++i) {
+        h.arbiter.observe_timed(true, 7u, 0u, 1u, 40.0f, true, false);
+        CHECK(!h.should_use_mtp(), "must not enter MtpLowYield before 8 samples");
+    }
+    h.arbiter.observe_timed(true, 7u, 0u, 1u, 40.0f, true, false);
+    CHECK(h.should_use_mtp() && h.arbiter.regime == Regime::MtpLowYield, "enter MtpLowYield at 8 samples");
+    for (int i = 0; i < 10; ++i) {
+        h.arbiter.observe_timed(false, 3u, 3u, 4u, 38.0f, true, false);
+        CHECK(h.should_use_mtp() && h.arbiter.regime == Regime::MtpLowYield,
+              "hot MTP bursts must NEVER evict MTP (W8 regression guard)");
+    }
+
+    // 4. MtpHighPredict code entry (sustained high DF2 acceptance + suffix_hot + opt-out)
+    {
+        Arbiter a{};
+        a.configure(true, 32u);
+        for (int i = 0; i < 5; ++i) {
+            a.observe_timed(true, 7u, 7u, 8u, 80.0f, true, false);
+            CHECK(!a.use_mtp(), "MtpHighPredict waits for >=6 samples");
+        }
+        a.observe_timed(true, 7u, 7u, 8u, 80.0f, true, false);
+        CHECK(a.use_mtp() && a.regime == Regime::MtpHighPredict,
+              "6 high-acc DF2 cycles enter MtpHighPredict");
+
+        // Fast entropy escape: 1 low-yield MTP cycle stays, 2nd escapes immediately to DFlash
+        a.observe_timed(false, 3u, 1u, 2u, 30.0f, true, false);
+        CHECK(a.regime == Regime::MtpHighPredict, "1 low-yield MTP cycle stays in MtpHighPredict");
+        a.observe_timed(false, 3u, 0u, 1u, 30.0f, true, false);
+        CHECK(!a.use_mtp() && a.regime == Regime::DFlash && a.ema_df_tps > 0.0f && a.ema_mtp_tps > 0.0f,
+              "2 consecutive low-yield MTP cycles fast-escape to DFlash keeping EMAs");
+
+        // suffix_hot immediate promotion when code_mtp_en=true, ignored when code_mtp_en=false
+        a.reset_for_dflash(false);
+        a.observe_timed(true, 7u, 3u, 4u, 45.0f, true, /*suffix_hot=*/true);
+        CHECK(a.use_mtp() && a.regime == Regime::MtpHighPredict, "suffix_hot promotes to MtpHighPredict");
+
+        a.configure(false, 32u);
+        a.reset_for_dflash(false);
+        for (int i = 0; i < 12; ++i)
+            a.observe_timed(true, 7u, 7u, 8u, 80.0f, true, /*suffix_hot=*/true);
+        CHECK(!a.use_mtp() && a.regime == Regime::DFlash, "code_mtp_en=false disables MtpHighPredict");
+    }
+
+    // 5. Periodic 2-cycle probe, 32 -> 64 -> 128 exponential backoff & 3% hysteresis (zero jitter oscillation!)
+    {
+        Arbiter a{};
+        a.configure(true, 32u);
+        // Enter MtpHighPredict via suffix_hot
+        a.observe_timed(true, 7u, 7u, 8u, 80.0f, true, /*suffix_hot=*/true);
+        CHECK(a.regime == Regime::MtpHighPredict && a.probe_int == 32u, "start probe_int=32");
+        // Run 31 MTP cycles at 105 tok/s (4 toks / 38.095 ms = 0.105 tok/ms)
+        for (int i = 0; i < 31; ++i) {
+            a.observe_timed(false, 3u, 3u, 4u, 4.0f / 0.105f, true, false);
+            CHECK(a.regime == Regime::MtpHighPredict, "dwell < 32 stays in MtpHighPredict");
+        }
+        // 32nd cycle opens 2-cycle ProbeDFlash
+        a.observe_timed(false, 3u, 3u, 4u, 4.0f / 0.105f, true, false);
+        CHECK(a.is_probing() && !a.use_mtp() && a.probe_rem == 2u, "cycle 32 enters ProbeDFlash");
+
+        // Probe yields 106 tok/s (+0.95% <= 3% hysteresis band -> must stay on MTP & double backoff to 64!)
+        a.observe_timed(true, 7u, 6u, 7u, 7.0f / 0.106f, true, false);
+        CHECK(a.is_probing() && a.probe_rem == 1u, "probe cycle 1/2 stays in ProbeDFlash");
+        a.observe_timed(true, 7u, 6u, 7u, 7.0f / 0.106f, true, false);
+        CHECK(a.regime == Regime::MtpHighPredict && a.probe_int == 64u,
+              "within 3% hysteresis returns to MTP and backs off 32->64");
+
+        // Run 64 MTP cycles -> second probe at 99 tok/s (MTP clearly faster) -> backoff 64->128
+        for (int i = 0; i < 64; ++i)
+            a.observe_timed(false, 3u, 3u, 4u, 4.0f / 0.105f, true, false);
+        CHECK(a.is_probing() && a.probe_rem == 2u, "cycle 64 enters second ProbeDFlash");
+        a.observe_timed(true, 7u, 5u, 6u, 6.0f / 0.099f, true, false);
+        a.observe_timed(true, 7u, 5u, 6u, 6.0f / 0.099f, true, false);
+        CHECK(a.regime == Regime::MtpHighPredict && a.probe_int == 128u,
+              "MTP win returns to MTP and backs off 64->128");
+
+        // Run 128 MTP cycles -> third probe at 120 tok/s (+14.3% > 3% hysteresis) -> switches cleanly to DFlash!
+        for (int i = 0; i < 128; ++i)
+            a.observe_timed(false, 3u, 3u, 4u, 4.0f / 0.105f, true, false);
+        CHECK(a.is_probing(), "cycle 128 enters third ProbeDFlash");
+        a.observe_timed(true, 7u, 7u, 8u, 8.0f / 0.120f, true, false);
+        a.observe_timed(true, 7u, 7u, 8u, 8.0f / 0.120f, true, false);
+        CHECK(!a.use_mtp() && a.regime == Regime::DFlash && a.probe_int == 32u,
+              "probe beating MTP by >3% switches cleanly to DFlash and resets probe_int");
+
+        // Verify once ema_df_tps clearly beats ema_mtp_tps (>3%), 4 normal DF2 full accepts do NOT bounce back
+        for (int i = 0; i < 4; ++i) {
+            a.observe_timed(true, 7u, 7u, 8u, 8.0f / 0.125f, true, false);
+            CHECK(a.regime == Regime::DFlash, "DF2 winning by >3% must not bounce immediately back to MTP");
+        }
+    }
+
+    // 6. History::commit preserves arbiter configuration across discontinuities
+    {
+        History hc{};
+        hc.arbiter.configure(false, 64u);
+        hc.commit(0u, 16u);
+        hc.commit(128u, 4u);
+        CHECK(!hc.arbiter.code_mtp_en && hc.arbiter.probe_base == 64u,
+              "History::commit must preserve arbiter config");
+    }
+
+    std::puts("[PASS] Wave 11 ArbiterV2 (THINK, MtpLowYield, MtpHighPredict, 0 hot-burst eviction, 2-cyc escape, 32->64->128 backoff + 3% hysteresis)");
+    return 0;
+}
+
+int test_m5_dmtp_and_hybrid_leviathan() {
+    // 1. DMTP mode parsing & env override precedence
+    M5DmtpMode mode = M5_DMTP_OFF;
+    CHECK(m5_df::parse_dmtp_mode("", mode) && mode == M5_DMTP_TREE, "empty defaults to tree");
+    CHECK(m5_df::parse_dmtp_mode("1", mode) && mode == M5_DMTP_TREE, "1 -> tree");
+    CHECK(m5_df::parse_dmtp_mode("tree", mode) && mode == M5_DMTP_TREE &&
+          std::string(m5_df::dmtp_mode_name(mode)) == "tree", "tree roundtrip");
+    CHECK(m5_df::parse_dmtp_mode("seed", mode) && mode == M5_DMTP_SEED &&
+          std::string(m5_df::dmtp_mode_name(mode)) == "seed", "seed roundtrip");
+    CHECK(m5_df::parse_dmtp_mode("inject", mode) && mode == M5_DMTP_INJECT &&
+          std::string(m5_df::dmtp_mode_name(mode)) == "inject", "inject roundtrip");
+    CHECK(m5_df::parse_dmtp_mode("0", mode) && mode == M5_DMTP_OFF &&
+          std::string(m5_df::dmtp_mode_name(mode)) == "off", "0 -> off");
+    CHECK(!m5_df::parse_dmtp_mode("bogus", mode), "reject invalid DMTP mode");
+
+    {
+        M5RuntimeOptions opts{};
+        opts.dflash2_dir = "draft";
+        CHECK(opts.dmtp_mode == M5_DMTP_TREE, "M5RuntimeOptions defaults dmtp_mode=M5_DMTP_TREE");
+        std::string err;
+        ::setenv("SPARKLES_M5_DMTP", "0", 1);
+        CHECK(m5_df::apply_dmtp_override(opts, /*explicit_mode=*/false, err) && opts.dmtp_mode == M5_DMTP_OFF,
+              "SPARKLES_M5_DMTP=0 opts out cleanly");
+        opts.dmtp_mode = M5_DMTP_SEED;
+        CHECK(m5_df::apply_dmtp_override(opts, /*explicit_mode=*/true, err) && opts.dmtp_mode == M5_DMTP_SEED,
+              "explicit CLI mode overrides SPARKLES_M5_DMTP");
+        ::unsetenv("SPARKLES_M5_DMTP");
+        ::setenv("SPARKLES_M5_DMTP_INJECT", "1", 1);
+        opts.dmtp_mode = M5_DMTP_TREE;
+        CHECK(m5_df::apply_dmtp_override(opts, false, err) && opts.dmtp_mode == M5_DMTP_INJECT,
+              "SPARKLES_M5_DMTP_INJECT=1 activates inject mode");
+        ::unsetenv("SPARKLES_M5_DMTP_INJECT");
+    }
+
+    // 2. DmtpTreePlan dual-root vs agreement deeper fork
+    {
+        // Disagree -> dual-root at fork=0 regardless of gaps
+        auto p = m5_df::DmtpTreePlan::resolve(1200, 3400, true, 0.05f, 0.80f, 0.99f);
+        CHECK(p.dual_root && p.fork == 0u, "disagreement must force dual-root at fork=0");
+        // Agree -> deeper fork j in {1,2}, NEVER j=0 even when g0 is largest!
+        auto a1 = m5_df::DmtpTreePlan::resolve(1200, 1200, true, 0.99f, 0.40f, 0.30f);
+        CHECK(!a1.dual_root && a1.fork == 1u, "agreement with g1>=g2 must fork at j=1");
+        auto a2 = m5_df::DmtpTreePlan::resolve(1200, 1200, true, 0.99f, 0.30f, 0.40f);
+        CHECK(!a2.dual_root && a2.fork == 2u, "agreement with g2>g1 must fork at j=2");
+        auto na = m5_df::DmtpTreePlan::resolve(1200, 1200, false, 0.10f, 0.20f, 0.90f);
+        CHECK(!na.dual_root && na.fork == 0u, "non-adaptive agreement stays at fork=0");
+        // Invalid T1_mtp -> fallback to standard adaptive fork {0,1,2}
+        auto fb0 = m5_df::DmtpTreePlan::resolve(-1, 1200, true, 0.90f, 0.20f, 0.10f);
+        auto fb1 = m5_df::DmtpTreePlan::resolve(int32_t(m5_df::V), 1200, true, 0.10f, 0.80f, 0.20f);
+        CHECK(!fb0.dual_root && fb0.fork == 0u && !fb1.dual_root && fb1.fork == 1u,
+              "invalid T1_mtp falls back to standard adaptive fork");
+    }
+
+    // 3. End-to-end dmtp-tree8 dual-root & agreement TreePath::select outcomes
+    {
+        // Dual-root layout: seq[0]=anchor(50), primary seq[4..7]={T1_mtp(100), 101, 102, 103},
+        // alternate seq[1..3]={T1_df2(200), 201, 202}.
+        // Case A: MTP primary wins
+        int32_t propA[8] = {50, 200, 201, 202, 100, 101, 102, 103};
+        int32_t tgtA[8]  = {100, 999, 998, 997, 101, 102, 103, 104};
+        auto rA = m5_df::TreePath::select(propA, tgtA);
+        CHECK(!rA.alternate && rA.depth() == 4u && propA[1] == 100 && propA[4] == 103 && tgtA[4] == 104,
+              "dmtp-tree8 primary (MTP) win");
+        // Case B: DF2 alternate rescues when target picks T1_df2 (200)
+        int32_t propB[8] = {50, 200, 201, 202, 100, 101, 102, 103};
+        int32_t tgtB[8]  = {200, 201, 202, 203, 888, 887, 886, 885};
+        auto rB = m5_df::TreePath::select(propB, tgtB);
+        CHECK(rB.alternate && rB.depth() == 3u && propB[1] == 200 && tgtB[3] == 203,
+              "dmtp-tree8 alternate (DF2) win");
+        // Case C: Both miss (target picks 777)
+        int32_t propC[8] = {50, 200, 201, 202, 100, 101, 102, 103};
+        int32_t tgtC[8]  = {777, 201, 202, 203, 101, 102, 103, 104};
+        auto rC = m5_df::TreePath::select(propC, tgtC);
+        CHECK(!rC.alternate && tgtC[0] == 777 && propC[1] == 100, "dmtp-tree8 double-miss bonus");
+        // Case D: Agreement deeper fork j=2 (shared {100, 110}, primary {120, 130}, alt {220})
+        int32_t propD[8] = {50, 100, 110, 220, 100, 110, 120, 130};
+        int32_t tgtD[8]  = {100, 110, 220, 230, 110, 220, 130, 140};
+        auto rD = m5_df::TreePath::select(propD, tgtD);
+        CHECK(rD.alternate && rD.depth() == 3u && propD[1] == 100 && propD[2] == 110 && propD[3] == 220,
+              "dmtp-tree8 agreement deeper fork j=2");
+    }
+
+    // 4. dmtp-seed 6-row Q2 screen index mapping (skip_row0 -> rows = kd - 1 <= 6 -> 2-bank SMEM)
+    for (unsigned kd = 2u; kd <= 7u; ++kd) {
+        const unsigned q2_rows = kd - 1u;
+        CHECK(q2_rows >= 1u && q2_rows <= 6u, "dmtp-seed Q2 rows fit 2-bank SMEM (<=6)");
+        for (unsigned d = 1u; d < kd; ++d) {
+            const unsigned cand_row = d - 1u;
+            CHECK(cand_row < q2_rows, "dmtp-seed cand_row bijection");
+        }
+    }
+
+    // 5. Exact Hybrid Leviathan stochastic sampling proof across full V=262144 support:
+    //    - Depth 0: native MTP-1 proposal supported on [0, 65536) with zero-padded tail [65536, 262144),
+    //      tested BOTH normalized (inv_zq=1) AND unnormalized (inv_zq=1.25 after top-p/k truncation).
+    //    - Depth 1..6: DFlash-2 top-32 shortlist over full [0, 262144).
+    {
+        struct Bucket { uint32_t id; double p_tgt; double q_raw; };
+        // Target spans both MTP draft vocab (<65536) and full Tekken tail (>=65536, q_raw=0).
+        const Bucket depth0_cases[] = {
+            {100u,    0.35, 0.40}, /* in-MTP, over-proposed (q > p) */
+            {200u,    0.25, 0.16}, /* in-MTP, under-proposed (q < p) */
+            {50000u,  0.15, 0.24}, /* in-MTP, over-proposed */
+            {65535u,  0.10, 0.00}, /* in-MTP, zero-proposed */
+            {150000u, 0.10, 0.00}, /* >= V_mtp (zero-padded tail!) */
+            {262143u, 0.05, 0.00}, /* >= V_mtp (last Tekken token!) */
+        };
+        // Note sum(p_tgt) == 1.00, sum(q_raw) == 0.80 -> inv_zq = 1.25 restores exact sum(q) == 1.0!
+        for (double scale_q : {1.0, 1.25}) {
+            double zq = 0.0;
+            for (const auto& b : depth0_cases) zq += b.q_raw * scale_q;
+            const double inv_zq = 1.0 / zq;
+            double total_accept = 0.0, total_res = 0.0;
+            for (const auto& b : depth0_cases) {
+                const double q = b.q_raw * scale_q * inv_zq;
+                const float alpha = m5_df::hybrid_leviathan_accept_prob(float(b.p_tgt), float(q));
+                total_accept += q * double(alpha);
+                total_res += std::max(0.0, b.p_tgt - q);
+            }
+            const double reject_prob = 1.0 - total_accept;
+            CHECK(std::fabs(reject_prob - total_res) < 1e-6, "Leviathan rejection mass == residual norm");
+            double sum_emit = 0.0;
+            for (const auto& b : depth0_cases) {
+                const double q = b.q_raw * scale_q * inv_zq;
+                const float alpha = m5_df::hybrid_leviathan_accept_prob(float(b.p_tgt), float(q));
+                const double p_emit = q * double(alpha) +
+                    (total_res > 0.0 ? reject_prob * std::max(0.0, b.p_tgt - q) / total_res : 0.0);
+                CHECK(std::fabs(p_emit - b.p_tgt) < 1e-6,
+                      "Hybrid Leviathan depth-0 marginal must match exact target distribution (incl. >=65536 tail!)");
+                sum_emit += p_emit;
+            }
+            CHECK(std::fabs(sum_emit - 1.0) < 1e-6, "Hybrid Leviathan depth-0 probabilities sum to 1");
+        }
+    }
+
+    std::puts("[PASS] Wave 11 dmtp-seed / dmtp-tree8 layout, CLI/env overrides & exact hybrid Leviathan math (0 skipped)");
+    return 0;
+}
+
+int test_m5_wave12_unified() {
+    using namespace m5_df;
+
+    // 1. Seed policy, joint graph widths (incl. 5-row 2-bank kd==5 & joint tree), and device KV refresh order
+    {
+        CHECK(seed_cycle(/*auto_mode=*/true, /*sparse_ctx=*/false, /*probing=*/false, /*greedy=*/true),
+              "dense greedy auto DMTP allowed");
+        CHECK(!seed_cycle(true, true, false, true), "sparse long context auto DMTP skipped cleanly");
+        CHECK(!seed_cycle(true, false, true, true) && !seed_cycle(true, false, false, false),
+              "probe and non-greedy auto cycles avoid second proposer");
+        CHECK(seed_cycle(false, true, false, false) && !seed_cycle(false, false, true, true),
+              "explicit DMTP honored on sparse/stochastic while still avoiding probes");
+        CHECK(seed_row(false) == 0 && seed_row(true) == 4, "MTP readout placement");
+        for (unsigned kd = 2; kd <= MaxDepth; ++kd) {
+            const auto plain = HeadSpecs[head_index(kd, false, false, false)];
+            const auto seeded = HeadSpecs[head_index(kd, false, true, false)];
+            CHECK(plain.rows >= kd && !plain.skip_first, "DF2 row coverage");
+            CHECK(seeded.rows >= kd - 1u && seeded.skip_first, "separate MTP head skips row 0");
+            if (kd <= 7) CHECK(head_index(kd, false, true, true) == head_index(kd, false, false, false),
+                               "joint linear reuses existing graph");
+        }
+        CHECK(HeadSpecs[head_index(5, false, false, false)].rows == 5u &&
+              HeadSpecs[head_index(5, false, true, true)].rows == 5u,
+              "kd==5 linear uses 5-row 2-bank Q2 SMEM graph");
+        const auto fork = HeadSpecs[head_index(7, true, false, true)];
+        CHECK(!fork.skip_first && fork.rows == 5 && HeadSpecs[head_index(7, true, false, false)].rows == 4,
+              "joint tree preserves the four conditional DF2 rows plus row 4 MTP");
+        // Match the contiguous device slice used to refresh MTP KV after compaction.
+        for (unsigned first = 0; first <= 3; ++first) {
+            int32_t device[] = {99, 11, 12, 13, 21, 22, 23, 24};
+            for (unsigned i = 0; i < first; ++i) device[1+i] = device[4+i];
+            for (bool alt : {false, true}) {
+                int32_t host[8], target[8]{};
+                std::copy_n(device, 8, host);
+                for (unsigned i = 0; i < 3; ++i)
+                    target[i ? 3+i : 0] = device[(alt ? 1 : 4)+i];
+                const auto path = TreePath::select(host, target);
+                CHECK(path.alternate == (alt && first != 3), "physical branch selection");
+                CHECK(std::equal(host+1, host+1+path.depth(), device+(path.alternate ? 1 : 4)),
+                      "accepted device token order");
+            }
+        }
+    }
+
+    // 2. Counterfactual dmtp_root_gain & closed-loop DmtpGate cost/benefit controller
+    {
+        const int32_t split[8] = {50, 200, 201, 202, 100, 101, 102, 103};
+        const int32_t mtp4[8] = {100, 0, 0, 0, 101, 102, 103, 104};
+        const int32_t mtp2[8] = {100, 0, 0, 0, 101, 999, 0, 0};
+        CHECK(dmtp_root_gain(split, mtp4, -1) == 4.f, "MTP root right, DFlash-2 had nothing");
+        CHECK(dmtp_root_gain(split, mtp4, 100) == 1.f, "DFlash-2's own second root gave three rows");
+        CHECK(dmtp_root_gain(split, mtp2, 100) == 0.f, "same tokens from the second root");
+        const int32_t df2[8] = {200, 201, 999, 0, 0, 0, 0, 0};
+        const int32_t df3[8] = {200, 201, 202, 203, 0, 0, 0, 0};
+        CHECK(dmtp_root_gain(split, df2, -1) == 0.f, "DFlash-2 root right, path ended early");
+        CHECK(dmtp_root_gain(split, df3, -1) < 0.f, "DFlash-2 root lost its fourth row");
+        const int32_t miss[8] = {777, 0, 0, 0, 0, 0, 0, 0};
+        CHECK(dmtp_root_gain(split, miss, -1) == 0.f, "both miss");
+        CHECK(dmtp_root_gain(split, miss, 777) < 0.f, "the MTP root displaced the right second root");
+        const int32_t agree[8] = {50, 100, 110, 220, 100, 110, 120, 130};
+        const int32_t deep[8]  = {100, 110, 220, 230, 110, 220, 0, 0};
+        const int32_t main4[8] = {100, 110, 120, 0, 110, 120, 130, 140};
+        CHECK(dmtp_root_gain(agree, deep, 300) == 1.f, "the deeper fork added its token");
+        CHECK(dmtp_root_gain(agree, deep, -1) == 0.f, "DFlash-2 would have forked there too");
+        CHECK(dmtp_root_gain(agree, main4, 300) == 0.f, "the primary path needs no fork");
+        CHECK(dmtp_root_gain(agree, miss, 777) < 0.f, "agreement gave up the right second root");
+
+        struct Sim {
+            DmtpGate gate;
+            uint64_t rng = 0x9E3779B97F4A7C15ull;
+            double tokens = 0, ms = 0;
+            unsigned ran = 0, total = 0;
+            double uniform() {
+                rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                return double(rng >> 11) * 0x1p-53;
+            }
+            void run(unsigned cycles, double win, double cost) {
+                tokens = ms = 0; ran = total = 0;
+                for (unsigned i = 0; i < cycles; ++i) {
+                    const bool on = gate.want();
+                    const double gain = uniform() < win ? 1. + double(int(uniform() * 3.)) : 0.;
+                    const double base = 1.15 + 3. * uniform();
+                    const double t = 39.18 + (uniform() - .5) * 1.5 + (on ? cost : 0.);
+                    const double out = base + (on ? gain : 0.);
+                    gate.observe(on, float(gain), float(out), float(t));
+                    tokens += out; ms += t; ran += on; ++total;
+                }
+            }
+            double rate() const { return tokens / ms; }
+        };
+        const double without = 2.65 / 39.18;
+
+        Sim lossy;
+        CHECK(lossy.gate.want(), "DMTP starts enabled");
+        lossy.run(200, .0475, 2.6);
+        CHECK(lossy.ran < 80, "a losing MTP pass stops within one reply");
+        lossy.run(4000, .0475, 2.6);
+        CHECK(lossy.ran < lossy.total / 8, "a losing MTP pass is only re-probed");
+        CHECK(lossy.rate() > without * .985, "probing costs under 1.5%");
+
+        Sim useful;
+        useful.run(4000, .20, 2.6);
+        CHECK(useful.ran > useful.total * 3 / 4, "a paying MTP pass stays on");
+        CHECK(useful.rate() > without * 1.05, "the paying stream keeps its gain");
+
+        Sim cheap;
+        cheap.run(4000, .0475, .3);
+        CHECK(cheap.ran > cheap.total * 3 / 4, "a nearly free joint MTP pass stays on");
+
+        lossy.gate.new_context();
+        lossy.run(600, .20, 2.6);
+        CHECK(lossy.ran > lossy.total / 2, "a better context turns DMTP back on");
+    }
+
+    // 3. ArbiterV2 sparse-100K protection: never jumps from high-acc O(window) DF2 into 100K sparse MTP
+    {
+        Arbiter a{};
+        a.configure(true, 32u);
+        for (int i = 0; i < 10; ++i) {
+            a.observe_timed(true, 7u, 7u, 8u, 80.0f, true, /*suffix_hot=*/false, /*sparse_ctx=*/true);
+            CHECK(!a.use_mtp() && a.regime == Regime::DFlash,
+                  "sparse-100K high-acc DF2 must not speculatively enter MtpHighPredict");
+        }
+        a.observe_timed(true, 7u, 3u, 4u, 45.0f, true, /*suffix_hot=*/true, /*sparse_ctx=*/true);
+        CHECK(a.use_mtp() && a.regime == Regime::MtpHighPredict,
+              "suffix_hot still promotes to MtpHighPredict on sparse ctx");
+        a.marker(Arbiter::Close);
+        CHECK(!a.use_mtp() && a.regime == Regime::DFlash, "[/THINK] returns to DFlash");
+        a.marker(Arbiter::Open);
+        CHECK(a.use_mtp() && a.regime == Regime::MtpThink, "[THINK] enters MtpThink");
+        a.marker(Arbiter::Close);
+        a.ema_df_tps  = 0.080f;
+        a.ema_mtp_tps = 0.095f;
+        for (int i = 0; i < 6; ++i) {
+            a.observe_timed(true, 7u, 7u, 8u, 100.0f, true, false, /*sparse_ctx=*/true);
+        }
+        CHECK(a.use_mtp() && a.regime == Regime::MtpHighPredict,
+              "measured faster MTP still allowed on sparse ctx");
+    }
+
+    // 4. Adaptive DF2 depth snapping
+    CHECK(snap_adaptive_df2_depth(1u) == 1u && snap_adaptive_df2_depth(2u) == 2u &&
+          snap_adaptive_df2_depth(3u) == 3u && snap_adaptive_df2_depth(4u) == 3u &&
+          snap_adaptive_df2_depth(5u) == 5u && snap_adaptive_df2_depth(6u) == 5u &&
+          snap_adaptive_df2_depth(7u) == 7u && snap_adaptive_df2_depth(15u) == 15u,
+          "snap_adaptive_df2_depth maps 4->3 and 6->5 while keeping all pre-warmed depths");
+
+    std::puts("[PASS] Wave 12 unified: joint head, seed policy, counterfactual DmtpGate, sparse ArbiterV2 & depth snap");
+    return 0;
+}
+
 } /* anonymous namespace */
 
 int main(int argc, char** argv) {
@@ -3479,6 +3930,9 @@ int main(int argc, char** argv) {
     if (rc == 0 && test_m5_split_layout() != 0) rc = 1;
     if (rc == 0 && test_m5_q2_screen_layout() != 0) rc = 1;
     if (rc == 0 && test_m5_q2_pending_lists() != 0) rc = 1;
+    if (rc == 0 && test_m5_arbiter_v2() != 0) rc = 1;
+    if (rc == 0 && test_m5_dmtp_and_hybrid_leviathan() != 0) rc = 1;
+    if (rc == 0 && test_m5_wave12_unified() != 0) rc = 1;
     if (rc == 0 && test_m5_dflash2() != 0) rc = 1;
     if (rc == 0 && test_nano_flash_patterns_and_config(tmp_dir) != 0) rc = 1;
     if (rc == 0 && test_sharded_safetensors(tmp_dir) != 0)            rc = 1;

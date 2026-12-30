@@ -109,6 +109,151 @@ inline bool parse_depth(const std::string& value, unsigned& result) {
     return true;
 }
 
+inline const char* dmtp_mode_name(M5DmtpMode mode) {
+    switch (mode) {
+        case M5_DMTP_OFF:    return "off";
+        case M5_DMTP_SEED:   return "seed";
+        case M5_DMTP_TREE:   return "tree";
+        case M5_DMTP_INJECT: return "inject";
+    }
+    return "off";
+}
+
+inline bool parse_dmtp_mode(const std::string& value, M5DmtpMode& mode) {
+    if (value.empty() || value == "1" || value == "true" || value == "TRUE" || value == "on" ||
+        value == "tree" || value == "auto") {
+        mode = M5_DMTP_TREE;
+    } else if (value == "0" || value == "false" || value == "FALSE" || value == "off") {
+        mode = M5_DMTP_OFF;
+    } else if (value == "seed") {
+        mode = M5_DMTP_SEED;
+    } else if (value == "inject") {
+        mode = M5_DMTP_INJECT;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+// Resolve DMTP mode from env unless explicitly set on CLI.
+// Default ON (M5_DMTP_TREE -> dual-root Tree8 when tree active, dmtp-seed when linear).
+inline bool apply_dmtp_override(M5RuntimeOptions& opts, bool explicit_mode, std::string& err) {
+    if (opts.dflash2_dir.empty()) return true;
+    if (!explicit_mode) {
+        const char* dmtp_env = std::getenv("SPARKLES_M5_DMTP");
+        const char* inj_env  = std::getenv("SPARKLES_M5_DMTP_INJECT");
+        if (dmtp_env && *dmtp_env) {
+            if (!parse_dmtp_mode(dmtp_env, opts.dmtp_mode)) {
+                err = "SPARKLES_M5_DMTP expects off|0|seed|tree|inject";
+                return false;
+            }
+        } else if (inj_env && *inj_env &&
+                   std::strcmp(inj_env, "0") != 0 && std::strcmp(inj_env, "false") != 0 &&
+                   std::strcmp(inj_env, "FALSE") != 0 && std::strcmp(inj_env, "off") != 0) {
+            opts.dmtp_mode = M5_DMTP_INJECT;
+        }
+    }
+    return true;
+}
+
+// Maximum concurrent active serving slots that install DFlash-2 prefill taps (default 1: C1 only).
+// At C>=2 (e.g. 100K C4 / C8), server decode runs batched MTP so skipping unused prefill tap
+// commits eliminates 4x100K fc+5xKV projections & VmmSlab pages.
+inline unsigned df2_max_batch_env() {
+    const char* v = std::getenv("SPARKLES_M5_DF2_MAX_BATCH");
+    if (!v || !*v) return 1u;
+    char* endp = nullptr;
+    const unsigned long parsed = std::strtoul(v, &endp, 10);
+    if (!endp || endp == v) return 1u;
+    return parsed > 64ul ? 64u : unsigned(parsed);
+}
+
+inline bool code_mtp_env_enabled() {
+    const char* v = std::getenv("SPARKLES_M5_DF2_CODE_MTP");
+    if (!v || !*v) return true;
+    return std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 &&
+           std::strcmp(v, "FALSE") != 0 && std::strcmp(v, "off") != 0;
+}
+
+inline unsigned probe_interval_env() {
+    const char* v = std::getenv("SPARKLES_M5_DF2_PROBE_INT");
+    if (!v || !*v) return 32u;
+    char* endp = nullptr;
+    const unsigned long parsed = std::strtoul(v, &endp, 10);
+    if (!endp || endp == v || parsed < 8ul) return 32u;
+    return parsed > 128ul ? 128u : unsigned(parsed);
+}
+
+// Auto DMTP skips sparse long contexts (where 100K Sparse DSA MTP-1 competes with
+// O(window) DFlash-2), arbiter probes (avoid distorting ProbeDFlash), and non-greedy
+// auto cycles (stochastic cannot use the zero-scan joint head). Explicit DMTP modes
+// bypass the auto filter while still avoiding probes.
+inline bool seed_cycle(bool auto_mode, bool sparse_ctx, bool probing, bool greedy) {
+    if (probing) return false;
+    return !auto_mode || (greedy && !sparse_ctx);
+}
+
+// The linear seed replaces the first prediction. A fork needs both roots,
+// so the MTP readout occupies the first row after the four DF2 predictions.
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr unsigned seed_row(bool tree) { return tree ? 4u : 0u; }
+
+struct HeadSpec {
+    unsigned rows;
+    bool skip_first;
+};
+constexpr HeadSpec HeadSpecs[] = {
+    {4, false}, {7, false}, {MaxDepth, false},
+    {3, true},  {6, true},  {MaxDepth - 1, true},
+    {5, false}
+};
+constexpr unsigned head_index(unsigned depth, bool tree, bool seed, bool joint) {
+    if (tree) return joint ? 6u : 0u;
+    if (seed && !joint) {
+        return (depth <= 4u ? 0u : depth <= 7u ? 1u : 2u) + 3u;
+    }
+    return depth <= 4u ? 0u : depth == 5u ? 6u : depth <= 7u ? 1u : 2u;
+}
+
+// Host+device model of DMTP-Tree8 root/fork layout resolution (mirrors select_path on GPU).
+// Returns whether dual-root mode was taken (T1_mtp != T1_df2) and fills fork_out in {0,1,2}.
+struct DmtpTreePlan {
+    bool dual_root = false;
+    unsigned fork = 0u;
+
+#ifdef __CUDACC__
+    __host__ __device__
+#endif
+    static DmtpTreePlan resolve(int32_t t1_mtp, int32_t t1_df2, bool adaptive_fork,
+                                float g0, float g1, float g2) {
+        const bool valid_mtp = (t1_mtp >= 0 && unsigned(t1_mtp) < V);
+        if (valid_mtp && t1_mtp != t1_df2) {
+            return {true, 0u};
+        }
+        if (!adaptive_fork) return {false, 0u};
+        // Both MTP-1 and DFlash-2 agreed on T1 (or fallback): when agreed, forbid wasted j=0
+        // fork and allocate the alternate branch to deeper position j in {1, 2}.
+        if (valid_mtp) {
+            return {false, g2 > g1 ? 2u : 1u};
+        }
+        return {false, g2 > (g0 > g1 ? g0 : g1) ? 2u : (g1 > g0 ? 1u : 0u)};
+    }
+};
+
+// Pure host+device math verifier for hybrid Leviathan rejection sampling where depth 0 comes
+// from native MTP-1 (support [0, V_mtp), unnormalized q0 * inv_zq0) and depths 1..kd-1 come
+// from DFlash-2 conditional selector (support [0, V), normalized top-32 q_d with inv_zq = 1).
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline float hybrid_leviathan_accept_prob(float p_x, float q_x) {
+    if (q_x <= 0.0f) return p_x > 0.0f ? 1.0f : 0.0f;
+    const float r = p_x / q_x;
+    return r < 1.0f ? r : 1.0f;
+}
+
 // A fixed CLI value, including 0, takes precedence over the environment.
 inline bool apply_depth_override(M5RuntimeOptions& opts, bool explicit_depth, std::string& err) {
     const char* value = std::getenv("SPARKLES_M5_DF2_DEPTH");
@@ -152,6 +297,14 @@ inline unsigned bounded_depth(unsigned requested, unsigned max_emit, unsigned av
     if (max_emit < 2) return 0;
     const unsigned cap = q2_greedy && available >= MaxDepth ? MaxDepth : 7u;
     return std::min({requested, max_emit - 1, available, cap});
+}
+
+// Snap adaptive non-tree DFlash-2 depth to the pre-warmed B=1 verify graph set
+// so page/max_emit tails never trigger lazy K=5 or K=7 captures.
+inline unsigned snap_adaptive_df2_depth(unsigned kd) {
+    if (kd == 4u) return 3u;
+    if (kd == 6u) return 5u;
+    return kd;
 }
 
 inline unsigned verify_width(unsigned proposed) {
@@ -214,22 +367,83 @@ inline bool hybrid_mode(const char* setting, unsigned fixed_depth, bool& enabled
 
 enum class Proposer : uint8_t { None, DFlash, Mtp };
 
-// Wave 8 lossless per-cycle MTP <-> DFlash-2 arbiter:
-//   - Immediate switch to native MTP on Tekken v15 [THINK] (34) (zero wasted slow DFlash probes).
-//   - Immediate switch back to DFlash-2 at full depth=7 on [/THINK] (35).
-//   - Outside [THINK]: 8-cycle probation; if DFlash yield drops below 2.25 tok/cyc, hand off to
-//     MTP for 24 cycles (with early return after 3 consecutive full MTP-3 bursts).
+enum class Regime : uint8_t {
+    DFlash         = 0u, /* Normal DFlash-2 / dmtp operation */
+    MtpThink       = 1u, /* Inside [THINK] (34) ... [/THINK] (35) */
+    MtpLowYield    = 2u, /* Low DFlash yield (< 2.25 tok/cyc after >= 8 samples) */
+    MtpHighPredict = 3u, /* High-predictability code/JSON where MTP-3/5/7 + Suffix wins */
+    ProbeDFlash    = 4u  /* Periodic 2-cycle DFlash/dmtp probe */
+};
+
+// Wave 11 ArbiterV2 — 3-Signal Adaptive Multi-Regime Lossless dmtp/DF2 <-> MTP Arbiter:
+//   1. Reasoning gate: instant switch to MTP on [THINK] (34), instant return to DFlash/dmtp on [/THINK] (35).
+//   2. High-predictability / Code gate: enters MtpHighPredict on suffix_hot or sustained high acceptance
+//      (df_acc >= 0.86 & full_streak >= 3 after >= 6 samples), and NEVER evicts MTP during hot bursts!
+//   3. Low-yield & Live tok/ms Hysteresis:
+//      - Escapes DFlash to MtpLowYield if yield < 2.25 after >= 8 samples.
+//      - Fast entropy escape: 2 consecutive low-yield MTP cycles (emitted <= 2) return to DFlash/dmtp.
+//      - Periodic 2-cycle probe every probe_int (32 -> 64 -> 128 exponential backoff) compares
+//        probe_df_tps vs ema_mtp_tps * 1.03 (3% hysteresis band to eliminate oscillation).
 struct Arbiter {
-    static constexpr int32_t Open = 34, Close = 35;
-    bool thinking = false;
-    unsigned samples = 0, cooldown = 0, strong = 0;
-    float yield = 2.75f;
+    static constexpr int32_t  Open        = 34;
+    static constexpr int32_t  Close       = 35;
+    static constexpr unsigned MinDwell    = 8u;
+    static constexpr unsigned ProbeCycles = 2u;
+    static constexpr unsigned ProbeInit   = 32u;
+    static constexpr unsigned ProbeMax    = 128u;
+    static constexpr float    Hysteresis  = 1.03f;
+    static constexpr float    TpsAlpha    = 0.20f;
+    static constexpr float    LowYieldTh  = 2.25f;
+    static constexpr float    HighAccTh   = 0.86f;
+
+    Regime   regime         = Regime::DFlash;
+    Regime   probe_origin   = Regime::MtpHighPredict;
+    bool     thinking       = false;
+    bool     code_mtp_en    = true;
+    unsigned samples        = 0u;
+    unsigned dwell          = 0u;
+    unsigned probe_rem      = 0u;
+    unsigned probe_base     = ProbeInit;
+    unsigned probe_int      = ProbeInit;
+    unsigned full_streak    = 0u;
+    unsigned low_mtp_streak = 0u;
+    float    yield          = 2.75f;
+    float    df_acc         = 0.65f;
+    float    ema_df_tps     = 0.0f;
+    float    ema_mtp_tps    = 0.0f;
+    float    probe_tps_sum  = 0.0f;
+    unsigned probe_obs      = 0u;
+
+    void configure(bool enable_code_mtp, unsigned base_probe_int) {
+        code_mtp_en = enable_code_mtp;
+        probe_base  = std::min(ProbeMax, std::max(MinDwell, base_probe_int));
+        probe_int   = probe_base;
+    }
+
+    void reset_for_dflash(bool keep_tps = false) {
+        const bool keep_code  = code_mtp_en;
+        const unsigned pbase  = probe_base;
+        const float prev_df   = ema_df_tps;
+        const float prev_mtp  = ema_mtp_tps;
+        *this                 = {};
+        code_mtp_en           = keep_code;
+        probe_base            = pbase;
+        probe_int             = pbase;
+        if (keep_tps) {
+            ema_df_tps  = prev_df;
+            ema_mtp_tps = prev_mtp;
+        }
+    }
 
     void marker(int32_t token) {
         if (token != Open && token != Close) return;
-        *this = {};
-        thinking = (token == Open);
+        reset_for_dflash(false);
+        if (token == Open) {
+            thinking = true;
+            regime   = Regime::MtpThink;
+        }
     }
+
     void prompt(const int32_t* tokens, unsigned count) {
         if (!tokens) return;
         while (count) {
@@ -240,19 +454,218 @@ struct Arbiter {
             }
         }
     }
-    bool use_mtp() const { return thinking || cooldown > 0u; }
-    void observe(bool df, unsigned emitted, bool complete) {
-        if (!complete || thinking) return;
-        if (df) {
-            yield += (float(emitted) - yield) * .125f;
-            if (++samples >= 8u && yield < 2.25f) {
-                cooldown = 24u;
-                strong = 0u;
+
+    bool use_mtp() const {
+        return thinking || regime == Regime::MtpThink ||
+               regime == Regime::MtpLowYield || regime == Regime::MtpHighPredict;
+    }
+
+    bool is_probing() const { return !thinking && regime == Regime::ProbeDFlash; }
+
+    void observe_timed(bool used_df, unsigned proposed, unsigned accepted, unsigned emitted,
+                       float dt_ms, bool complete, bool suffix_hot = false,
+                       bool sparse_ctx = false) {
+        if (!complete || thinking || regime == Regime::MtpThink) return;
+        const float tps = (dt_ms > 1.e-4f) ? (float(emitted) / dt_ms) : 0.0f;
+        auto update_ema = [](float& ema, float v) {
+            if (v > 0.0f) ema = (ema <= 0.0f) ? v : (ema + TpsAlpha * (v - ema));
+        };
+
+        if (regime == Regime::DFlash) {
+            if (!used_df) {
+                update_ema(ema_mtp_tps, tps);
+                if (code_mtp_en && suffix_hot) {
+                    regime         = Regime::MtpHighPredict;
+                    dwell          = 0u;
+                    low_mtp_streak = 0u;
+                    full_streak    = 0u;
+                    probe_int      = probe_base;
+                }
+                return;
             }
-        } else if (cooldown) {
-            strong = (emitted >= 4u) ? (strong + 1u) : 0u;
-            if (!--cooldown || strong >= 3u) *this = {};
+            yield += (float(emitted) - yield) * 0.125f;
+            const float acc_rate = (proposed > 0u) ? (float(accepted) / float(proposed)) : 0.0f;
+            if (proposed > 0u) df_acc += (acc_rate - df_acc) * 0.20f;
+            update_ema(ema_df_tps, tps);
+            const bool hot_df = (proposed >= 3u) &&
+                                (accepted >= proposed || (proposed >= 4u && acc_rate >= HighAccTh));
+            full_streak = hot_df ? (full_streak + 1u) : 0u;
+            ++samples;
+            // Wave 12: On sparse long contexts (> index_topk), O(window) DFlash-2 at high
+            // acceptance beats 5-7 sequential 100K MTP Sparse DSA passes; do not speculatively
+            // enter MtpHighPredict unless suffix_hot or measured MTP tok/ms clearly beats DF2.
+            const bool allow_high_pred = !sparse_ctx || suffix_hot ||
+                (ema_mtp_tps > 0.0f && ema_df_tps > 0.0f && ema_mtp_tps > ema_df_tps * Hysteresis);
+            if (samples >= 8u && yield < LowYieldTh) {
+                regime         = Regime::MtpLowYield;
+                dwell          = 0u;
+                low_mtp_streak = 0u;
+                full_streak    = 0u;
+                probe_int      = probe_base;
+            } else if (code_mtp_en && allow_high_pred &&
+                       (suffix_hot || (samples >= 6u && df_acc >= HighAccTh && full_streak >= 3u))) {
+                // If we already have fresh measurements showing DFlash beating MTP by >3%,
+                // require suffix_hot or an extended hot streak before switching back.
+                const bool df_clearly_faster =
+                    (ema_df_tps > 0.0f && ema_mtp_tps > 0.0f && ema_df_tps > ema_mtp_tps * Hysteresis);
+                if (!df_clearly_faster || suffix_hot || full_streak >= 6u) {
+                    regime         = Regime::MtpHighPredict;
+                    dwell          = 0u;
+                    low_mtp_streak = 0u;
+                    full_streak    = 0u;
+                    probe_int      = probe_base;
+                }
+            }
+            return;
         }
+
+        if (regime == Regime::MtpHighPredict || regime == Regime::MtpLowYield) {
+            if (used_df) return;
+            update_ema(ema_mtp_tps, tps);
+            ++dwell;
+            // NEVER evict MTP during hot bursts (emitted >= 4).
+            // Fast entropy escape: 2 consecutive low-yield MTP cycles (emitted <= 2).
+            low_mtp_streak = (emitted <= 2u) ? (low_mtp_streak + 1u) : 0u;
+            if (regime == Regime::MtpHighPredict && low_mtp_streak >= 2u) {
+                reset_for_dflash(/*keep_tps=*/true);
+                return;
+            }
+            if (regime == Regime::MtpLowYield && low_mtp_streak >= 2u && dwell >= MinDwell) {
+                probe_origin  = regime;
+                regime        = Regime::ProbeDFlash;
+                probe_rem     = ProbeCycles;
+                probe_tps_sum = 0.0f;
+                probe_obs     = 0u;
+                low_mtp_streak = 0u;
+                return;
+            }
+            if (dwell >= std::max(MinDwell, probe_int)) {
+                probe_origin  = regime;
+                regime        = Regime::ProbeDFlash;
+                probe_rem     = ProbeCycles;
+                probe_tps_sum = 0.0f;
+                probe_obs     = 0u;
+            }
+            return;
+        }
+
+        if (regime == Regime::ProbeDFlash) {
+            if (!used_df) return;
+            yield += (float(emitted) - yield) * 0.125f;
+            const float acc_rate = (proposed > 0u) ? (float(accepted) / float(proposed)) : 0.0f;
+            if (proposed > 0u) df_acc += (acc_rate - df_acc) * 0.20f;
+            update_ema(ema_df_tps, tps);
+            if (tps > 0.0f) {
+                probe_tps_sum += tps;
+                ++probe_obs;
+            }
+            if (probe_rem > 0u) --probe_rem;
+            if (probe_rem == 0u) {
+                const float probe_df_tps = (probe_obs > 0u) ? (probe_tps_sum / float(probe_obs)) : ema_df_tps;
+                bool keep_dflash = false;
+                if (probe_df_tps > 0.0f && ema_mtp_tps > 0.0f) {
+                    keep_dflash = (probe_df_tps > ema_mtp_tps * Hysteresis);
+                } else {
+                    keep_dflash = (yield >= LowYieldTh) &&
+                                  !(probe_origin == Regime::MtpHighPredict && df_acc >= HighAccTh);
+                }
+                if (keep_dflash) {
+                    regime         = Regime::DFlash;
+                    samples        = ProbeCycles;
+                    dwell          = 0u;
+                    full_streak    = 0u;
+                    low_mtp_streak = 0u;
+                    probe_int      = probe_base;
+                } else {
+                    regime         = probe_origin;
+                    dwell          = 0u;
+                    low_mtp_streak = 0u;
+                    probe_int      = std::min(ProbeMax, probe_int * 2u);
+                }
+            }
+        }
+    }
+
+    // Legacy untimed helper (preserves source compatibility with existing callers/tests).
+    void observe(bool df, unsigned emitted, bool complete) {
+        const unsigned acc = emitted > 0u ? (emitted - 1u) : 0u;
+        observe_timed(df, 0u, acc, emitted, 0.0f, complete, false);
+    }
+};
+
+// Tokens the MTP root added to one verified Tree8, against the tree DFlash-2 would have
+// built alone. Takes the raw physical rows, before TreePath::select compacts them.
+// `runner` is DFlash-2's own second root, or -1 when it would have forked deeper.
+inline float dmtp_root_gain(const int32_t* seq, const int32_t* target, int32_t runner) {
+    // Rows that were never verified are priced with History's survival prior.
+    constexpr float FourthRow = .8f, SecondRoot = 2.3f;
+    int32_t s[8], t[8];
+    std::copy_n(seq, 8, s);
+    std::copy_n(target, 8, t);
+    const unsigned depth = TreePath::select(s, t).depth();
+    unsigned accepted = 0;
+    while (accepted < depth && t[accepted] == s[accepted + 1]) ++accepted;
+
+    const int32_t want = target[0], df = seq[1], mtp = seq[4];
+    if (!accepted) return want == runner ? -SecondRoot : 0.f;
+    if (mtp != df) {
+        if (want == mtp) return float(accepted - (runner == mtp ? std::min(accepted, 3u) : 0u));
+        return accepted == 3 ? -FourthRow : 0.f;
+    }
+    if (runner < 0) return 0.f;
+    unsigned fork = 1; // agreement never forks at the root
+    while (fork < 2 && seq[1 + fork] == seq[4 + fork]) ++fork;
+    return depth == 3 && accepted > fork ? float(accepted - fork) : 0.f;
+}
+
+// Runs the MTP-1 pass ahead of DFlash-2 only while it pays for itself.
+// The gain is a counterfactual on the same Tree8 cycle (against DF2's own second root),
+// and the cost is the live time difference between neighbouring cycles with and without
+// the pass (automatically pricing Astra's cheaper joint head vs full pass!).
+struct DmtpGate {
+    static constexpr unsigned Trial = 8, Hold = 32, RestMin = 32, RestMax = 256;
+    float gain = .25f, cost = 1.2f;     // tokens and ms per joint MTP pass: optimistic priors
+    float tokens = 2.7f, ms = 40.f;     // recent stream averages
+    float last_ms = 0.f;
+    unsigned seen = 8, left = 2 * Trial - 1, rest = RestMin;
+    bool on = true, trial = true, last_ran = false;
+
+    // Trials alternate. A paying pass still skips one cycle per Hold to keep its cost fresh.
+    bool want() const { return on && (trial ? left % 2 : left) != 0; }
+
+    void observe(bool ran, float added, float emitted, float dt_ms) {
+        if (last_ms > 0.f && ran != last_ran) {
+            const float delta = ran ? dt_ms - last_ms : last_ms - dt_ms;
+            cost += (std::min(std::max(delta, -2.f), 8.f) - cost) / 8.f;
+        }
+        last_ms = dt_ms;
+        last_ran = ran;
+        tokens += (emitted - tokens) / 16.f;
+        ms += (dt_ms - ms) / 16.f;
+        if (ran) {
+            seen = std::min(seen + 1u, 128u);
+            gain += (added - gain) / float(seen);
+        }
+        if (left) { --left; return; }
+        if (!on) { start_trial(Trial); return; }
+        trial = false;
+        on = gain * ms >= cost * tokens;
+        left = on ? Hold - 1 : rest;
+        rest = on ? RestMin : std::min(2 * rest, RestMax);
+    }
+
+    // New prompt or [/THINK] exit: discount what the previous segment taught and test again at once.
+    // A trial already running continues, or short replies would never reach a verdict.
+    void new_context() {
+        seen = std::min(seen, 16u);
+        rest = RestMin;
+        if (!trial) start_trial(2 * Trial);
+    }
+
+private:
+    void start_trial(unsigned cycles) {
+        on = trial = true;
+        left = cycles - 1;
     }
 };
 
@@ -272,9 +685,15 @@ struct History {
     void commit(unsigned pos, unsigned count) {
         if (pos != end) {
             const bool keep_think = (pos > 0u) && arbiter.thinking;
+            const bool keep_code  = arbiter.code_mtp_en;
+            const unsigned pbase  = arbiter.probe_base;
             *this = {};
             begin = pos;
-            arbiter.thinking = keep_think;
+            arbiter.configure(keep_code, pbase);
+            if (keep_think) {
+                arbiter.thinking = true;
+                arbiter.regime   = Regime::MtpThink;
+            }
         }
         end = pos + count;
     }
@@ -310,15 +729,19 @@ struct History {
         for (unsigned j = 0; j < (accepted < proposed ? 7u : proposed); ++j)
             survival[j] += .125f * (float(j < accepted) - survival[j]);
 
-        // Preserve the measured k=3 and k=7 adaptive operating points.
-        // Fixed depths and budget tails may still select the paired 3+3 path.
+        // Wave 10: 3-tier adaptive depth d in {3, 5, 7} backed by L2-normal paired Linear6/Linear8,
+        // grouped Nano QKV, and unified single-pass sparse indexer, with fast streak>=2 jump to d=7.
         const float y3 = 1.f + survival[0] + survival[1] + survival[2];
-        const float y7 = y3 + survival[3] + survival[4] + survival[5] + survival[6];
-        const float r3 = y3 / 29.5f;
-        const float r7 = y7 / 34.8f;
-        const unsigned best = (r7 >= r3) ? 7u : 3u;
-        const float best_rate = (best == 7u) ? r7 : r3;
-        const float current_rate = (depth == 3u) ? r3 : r7;
+        const float y5 = y3 + survival[3] + survival[4];
+        const float y7 = y5 + survival[5] + survival[6];
+        const float r3 = y3 / 29.2f;
+        const float r5 = y5 / 32.0f;
+        const float r7 = y7 / 34.4f;
+        unsigned best = 3u;
+        float best_rate = r3;
+        if (r5 > best_rate) { best = 5u; best_rate = r5; }
+        if (r7 >= best_rate) { best = 7u; best_rate = r7; }
+        const float current_rate = (depth <= 3u) ? r3 : (depth <= 5u ? r5 : r7);
         streak = (accepted == proposed) ? (streak + 1u) : 0u;
         if (streak >= 2u && depth < 7u) {
             depth = 7u;

@@ -117,8 +117,8 @@ namespace {
 
 constexpr size_t kBulkMaxChunkBytes  = 16u * 1024u * 1024u; /* 16 MiB per sequential pread chunk */
 constexpr size_t kBulkMaxGapBytes    = 256u * 1024u;        /* bridge tiny <=256 KiB gaps */
-constexpr size_t kBulkRingSlots      = 16u;                 /* 256 MiB payload plus alignment padding */
-constexpr size_t kBulkReaderThreads  = 12u;                  /* parallel POSIX pread worker pool */
+constexpr size_t kBulkRingSlots      = 16u;                 /* Wave 10: 16 x 16 MiB temporary pinned ring (freed post-load) */
+constexpr size_t kBulkReaderThreads  = 12u;                 /* Wave 10: saturate Gen4 NVMe O_DIRECT queue depth on 20-core Grace GB10 */
 
 /* ============================================================================
  * Offset-Sorted Multi-Threaded Bulk H2D Loader (Pinned Staging Ring)
@@ -590,7 +590,7 @@ public:
             uint8_t*    s_buf = nullptr;
             cudaEvent_t ev    = nullptr;
         };
-        const size_t num_slots   = std::min<size_t>(6u, chunks.size());
+        const size_t num_slots   = std::min<size_t>(12u, chunks.size());
         const size_t num_threads = std::min(kBulkReaderThreads, num_slots);
         const size_t w_slot_b    = std::max<size_t>(max_w_bytes, 4096u);
         const size_t s_slot_b    = max_s_bytes;
@@ -1018,7 +1018,7 @@ public:
         };
         const size_t slot_bytes  = std::max<size_t>(max_chunk_bytes, 4096u);
         const size_t num_slots   = std::min<size_t>(kBulkRingSlots, chunks.size());
-        const size_t num_threads = std::min(kBulkReaderThreads, num_slots);
+        const size_t num_threads = std::min<size_t>(kBulkReaderThreads, chunks.size());
 
         uint8_t* d_bf16_stage = nullptr;
         float*   d_s2_arr     = nullptr;
@@ -3164,6 +3164,10 @@ M5Engine* m5_engine_create(const char* model_dir,
     }
     } /* End ScopedLoadBatch */
     if (c.variant == M5_VARIANT_NANO && eng->opts.dense_mode != M5_DENSE_NVFP4) {
+        if (eng->opts.dense_mode == M5_DENSE_FP8) {
+            std::fprintf(stderr, "[m5] Nano fp8 converts dense BF16 to MXFP8 on load, including computed "
+                                 "scales for unscaled GDP and output weights. Use --dense-mode bf16 to keep dense BF16.\n");
+        }
         auto native = [](const M5LinearWeight& w) {
             return !w.data || (!w.wht16_rht && (w.format == M5_WEIGHT_BF16 || w.format == M5_WEIGHT_MXFP8));
         };

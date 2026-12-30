@@ -28,7 +28,10 @@ struct DraftParams {
     int32_t* seq;
     float *q, *inv_z;
     int32_t* argmax;
+    const int32_t* t1_mtp_dev;
+    const bf* mtp_hidden;
     bool tree, adaptive_fork;
+    bool dmtp_seed, dmtp_tree, dmtp_inject, dmtp_skip_row0;
 };
 
 // Copy one already-normalized target readout into its column of [T,5,H].
@@ -59,9 +62,14 @@ __device__ __forceinline__ float reduce_warp(float v) {
     return v;
 }
 
-static __global__ void embeddings(const bf* table, const int32_t* anchors, bf* x) {
+static __global__ void embeddings(const bf* table, const int32_t* anchors, bf* x,
+                                  const DraftParams* dp = nullptr) {
     const unsigned row = blockIdx.x;
-    const unsigned token = row % Block ? Mask : unsigned(anchors[row / Block]);
+    unsigned token = row % Block ? Mask : unsigned(anchors[row / Block]);
+    if (row == 1u && dp && dp->dmtp_inject && dp->t1_mtp_dev) {
+        const int32_t t1 = *dp->t1_mtp_dev;
+        if (t1 >= 0 && unsigned(t1) < V) token = unsigned(t1);
+    }
     // Tile is always launched with 256 threads. Copy aligned 16-byte
     // vectors instead of 12 scalar loads and stores per thread.
     const auto* src = reinterpret_cast<const uint4*>(table + size_t(token) * H);
@@ -136,13 +144,18 @@ __device__ __forceinline__ uint4 conv8(const bf* x, const bf* delta, const bf* b
 
 static __global__ void conv_pre8(const bf* x, const bf* delta, const bf* base, bf* out) {
     const unsigned row = blockIdx.y, c = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
-    *reinterpret_cast<uint4*>(out + row * H + c) = conv8<false>(x, delta, base, nullptr, row, c);
+    const uint4 v = conv8<false>(x, delta, base, nullptr, row, c);
+    // Wave 10 PDL: let dependent w.qkv / w.gate_up launch on idle SMs and prefetch tile-0 weights.
+    sparkles::m5::m5_pdl_launch_dependents();
+    *reinterpret_cast<uint4*>(out + row * H + c) = v;
 }
 
 // One CTA owns 64 groups of 16 channels. The first four taps never
 // leave this CTA. Only the post-convolution needs the last four later.
+// Signals PDL dependents right before storing df.prepared so w.qkv / w.gate_up
+// hoists tile-0 immutable NVFP4 weights concurrently (partial is read before __syncthreads).
 static __global__ void conv_pre8_split4(const bf* x, const float* partial, bf* delta,
-                                       const bf* base, bf* out) {
+                                        const bf* base, bf* out) {
     constexpr unsigned pitch = 64;
     static_assert(Groups == 3 * pitch && Delta == 8 * Groups);
     __shared__ __align__(8) bf pre[4 * pitch];
@@ -153,28 +166,46 @@ static __global__ void conv_pre8_split4(const bf* x, const float* partial, bf* d
     else *reinterpret_cast<uint2*>(delta + j) = d;
     __syncthreads();
     const unsigned c = (blockIdx.x * 128 + threadIdx.x) * 8;
-    *reinterpret_cast<uint4*>(out + row * H + c) = conv8<false, pitch>(x, pre, base, nullptr, row, c);
+    const uint4 v = conv8<false, pitch>(x, pre, base, nullptr, row, c);
+    sparkles::m5::m5_pdl_launch_dependents();
+    *reinterpret_cast<uint4*>(out + row * H + c) = v;
 }
 
 // A producer leaves its rounded residual row in shared memory for RMSNorm.
 // Keep the exact 256-strided sum and eight-warp order of k_rmsnorm_bf16_exact.
-// The last projection consumes rows [1,predicts] and has no later residual user.
-enum class NormSource { Embedding, Post, Final };
+// Final consumes rows [1,predicts]; FinalSkip1 skips row 1 (dmtp-seed) and packs rows [2,predicts].
+enum class NormSource { Embedding, Post, Final, FinalSkip1 };
 
 template<NormSource Source>
 static __global__ void __launch_bounds__(256) body_norm(
         const bf* x, const int32_t* anchor, const bf* delta, const bf* base,
-        bf* residual, const bf* gamma, bf* out) {
+        bf* residual, const bf* gamma, bf* out, const DraftParams* dp = nullptr) {
     using namespace sparkles::sm121;
-    constexpr bool last = Source == NormSource::Final;
-    const unsigned row = blockIdx.x + unsigned(last);
+    constexpr bool last = (Source == NormSource::Final || Source == NormSource::FinalSkip1);
+    constexpr unsigned row_bias = (Source == NormSource::FinalSkip1) ? 2u
+                                : (Source == NormSource::Final) ? 1u : 0u;
+    const unsigned row = blockIdx.x + row_bias;
+    if constexpr (Source == NormSource::Final) {
+        if (dp && dp->mtp_hidden && blockIdx.x == seed_row(dp->tree)) {
+            sparkles::m5::m5_pdl_launch_dependents();
+            // MTP already applied its own final RMSNorm. Preserve every BF16 bit.
+            for (unsigned i = threadIdx.x; i < H / 8; i += 256)
+                reinterpret_cast<uint4*>(out + blockIdx.x * H)[i] =
+                    reinterpret_cast<const uint4*>(dp->mtp_hidden)[i];
+            return;
+        }
+    }
     __shared__ __align__(16) bf staged[H];
     __shared__ float partial[8];
     #pragma unroll
     for (unsigned i = threadIdx.x; i < H / 8; i += 256) {
         uint4 v;
         if constexpr (Source == NormSource::Embedding) {
-            const unsigned id = row ? Mask : unsigned(*anchor);
+            unsigned id = row ? Mask : unsigned(*anchor);
+            if (row == 1u && dp && dp->dmtp_inject && dp->t1_mtp_dev) {
+                const int32_t t1 = *dp->t1_mtp_dev;
+                if (t1 >= 0 && unsigned(t1) < V) id = unsigned(t1);
+            }
             v = reinterpret_cast<const uint4*>(x + size_t(id) * H)[i];
         } else {
             v = conv8<true>(x, delta, base, residual, row, 8 * i);
@@ -191,6 +222,9 @@ static __global__ void __launch_bounds__(256) body_norm(
     }
     const float inv = rsqrtf(sparkles::m5::m5_block_sum_once<8>(ss, partial) *
                              fast_rcp_f32(float(H)) + 1.e-6f);
+    // Wave 10 PDL: body_norm occupies only 8-16 SMs; signal dependents so conv.projection
+    // spins up on the other 32-40 idle SMs and prefetches cold NVFP4 weights concurrently!
+    sparkles::m5::m5_pdl_launch_dependents();
     auto normalize4 = [inv](float4 r, float4 g) {
         return pack_bf16x4(make_float4(r.x * inv * g.x, r.y * inv * g.y,
                                        r.z * inv * g.z, r.w * inv * g.w));
@@ -592,14 +626,17 @@ inline void top32(const float* logits, unsigned rows, float* scores, int32_t* id
     shortlist<<<dim3(1, rows),256,0,st>>>(temp, temp_ids, second, scores, ids);
 }
 
-// Fused Q2 screening and per-CTA top 32 for shallow DFlash-2 proposals.
-// Keep the full panel in shared memory and emit only ranked candidates.
-// The exact target screen and the native verifier weights stay read-only.
+// Wave 10: Fused Zero-DRAM-Intermediate Q2 Screening + Warp-Register Top-32 + Parallel Bitonic Merge.
+// Default ON (SPARKLES_M5_DF2_FUSED_Q2_TOP32=0 opts out to 2-pass draft_screen + shortlist_2k).
+// Combines zero-DRAM warp-register top-32 & deferred multi-group ballot flush (with immediate
+// post-flush cutoff tightening) + race-free cross-group prefetch_tile(grp+1, 0) + exact
+// w0_hi/w1_hi shift-by-8 Q2 extraction (<0..3>) matching lm_head_q2.cuh bit-for-bit.
 inline bool use_fused_q2_top32() {
     static const bool enabled = [] {
         const char* v = std::getenv("SPARKLES_M5_DF2_FUSED_Q2_TOP32");
-        return !v || !*v || (std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 &&
-                             std::strcmp(v, "FALSE") != 0 && std::strcmp(v, "off") != 0);
+        if (!v || !*v) return true;
+        return std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 &&
+               std::strcmp(v, "FALSE") != 0 && std::strcmp(v, "off") != 0;
     }();
     return enabled;
 }
@@ -627,14 +664,14 @@ __device__ __forceinline__ float df2_q2_decode_key(uint64_t key) {
 }
 
 // Two resident 256-thread blocks per SM, bounded by the score arena.
-// The GB10 launch uses 96 lists. Resolve once before graph capture.
+// The GB10 launch uses 96 lists (2 CTAs/SM x 48 SMs, 0 register spills).
 constexpr unsigned MaxQ2Blocks = 192u;
 static_assert((MaxQ2Blocks + 1u) * Top <= FirstPass);
 inline unsigned fused_q2_blocks() {
     int dev = 0, sms = 0;
     if (cudaGetDevice(&dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
-        sms <= 0) return 0;
+        sms <= 0) return 0u;
     return std::min(MaxQ2Blocks, 2u * unsigned(sms));
 }
 
@@ -652,16 +689,16 @@ __device__ __forceinline__ uint64_t df2_warp_bitonic_sort32_desc(uint64_t v, uin
     return v;
 }
 
-__device__ __forceinline__ uint64_t df2_warp_bitonic_merge_top32_desc(uint64_t a, uint64_t b, uint32_t lane) {
-    const uint64_t b_rev = __shfl_sync(0xffffffffu, b, 31 - (int)lane);
-    uint64_t m = (a >= b_rev) ? a : b_rev;
+__device__ __forceinline__ uint64_t df2_warp_bitonic_merge_top32_desc(uint64_t a_desc, uint64_t b_desc, uint32_t lane) {
+    const uint64_t b_asc = __shfl_sync(0xffffffffu, b_desc, int(31u - lane));
+    uint64_t v = (a_desc >= b_asc) ? a_desc : b_asc;
     #pragma unroll
     for (uint32_t j = 16u; j > 0u; j >>= 1) {
-        const uint64_t o = __shfl_xor_sync(0xffffffffu, m, (int)j);
+        const uint64_t o = __shfl_xor_sync(0xffffffffu, v, (int)j);
         const bool lo = ((lane & j) == 0u);
-        m = lo ? (m >= o ? m : o) : (m <= o ? m : o);
+        v = lo ? (v >= o ? v : o) : (v <= o ? v : o);
     }
-    return m;
+    return v;
 }
 
 template <unsigned MAX_ROWS>
@@ -679,15 +716,15 @@ static __global__ void __launch_bounds__(256, 2) k_df2_q2_screen_top32(
     constexpr unsigned H_Q4 = H >> 2;
     constexpr unsigned K_TILES = H >> 8;
     // A warp owns the running top 32 for one row. Other warps feed it
-    // raw logits for one group of 128 IDs. The 7-row panel, scores and
-    // private insertion buffers total 48,384 bytes.
+    // raw logits for one group of 128 IDs. Two score banks for MAX_ROWS<=6
+    // (4 rows = 29,696 B; 6 rows dmtp-seed = 44,544 B <= 48 KiB, 2 CTAs/SM!)
+    // eliminate 2,048 trailing __syncthreads() barriers; 7 rows uses 1 bank (48,384 B).
     __shared__ uint2 panel[MAX_ROWS][H_Q4];
-    // Two score banks let the spare warps start the next group without
-    // waiting for selection. Seven rows only fit one bank under 48 KiB.
-    constexpr unsigned Banks = MAX_ROWS <= 4 ? 2 : 1;
+    constexpr unsigned Banks = MAX_ROWS <= 6u ? 2u : 1u;
     __shared__ float scores[Banks][MAX_ROWS][128];
     __shared__ uint64_t pending[MAX_ROWS][32];
-    uint64_t best = 0;
+    uint64_t best = 0ull;
+
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -707,46 +744,45 @@ static __global__ void __launch_bounds__(256, 2) k_df2_q2_screen_top32(
 
     const uint32_t total_groups = vocab / 128u;
     const uint32_t grp_beg = Q2ScreenLayout::boundary(blockIdx.x, total_groups, gridDim.x);
-    const uint32_t grp_end = Q2ScreenLayout::boundary(blockIdx.x + 1, total_groups, gridDim.x);
+    const uint32_t grp_end = Q2ScreenLayout::boundary(blockIdx.x + 1u, total_groups, gridDim.x);
     const uint32_t* meta_u32 = reinterpret_cast<const uint32_t*>(meta);
     const uint64_t l2_pol = sparkles::sm121::l2_evict_first_policy();
     const uint32_t tok0 = t << 1;
     const uint32_t tok1 = tok0 + 1u;
-    const float scale = warp < rows ? x_scale[warp] : 0.f;
+    const float scale = (warp < rows) ? x_scale[warp] : 0.f;
     const unsigned dest = Q2ScreenLayout::column(tok0, warp * 16u + g);
 
-    // Carry a partial ballot across groups. Once 32 winners exist, most
-    // late groups add just a few keys. A pending key can only raise the
-    // next cutoff, so deferring its merge never excludes a true winner.
-    unsigned count = 0;
+    // Carry a partial ballot across groups (minimizes bitonic sort+merge rounds).
+    unsigned count = 0u;
     auto flush = [&]() {
         __syncwarp();
-        uint64_t v = lane < count ? pending[warp][lane] : 0;
+        const uint64_t v = (lane < count) ? pending[warp][lane] : 0ull;
         __syncwarp();
         best = df2_warp_bitonic_merge_top32_desc(best, df2_warp_bitonic_sort32_desc(v, lane), lane);
-        count = 0;
+        count = 0u;
     };
 
-    for (uint32_t grp = grp_beg; grp < grp_end; ++grp) {
-        const uint32_t rt = (grp << 3) + warp;
-        const uint32_t* tile_codes = codes    + uint64_t(rt) * H;
-        const uint32_t* tile_meta  = meta_u32 + uint64_t(rt) * (H >> 1);
+    // Race-free cross-group software pipelining into warp-private registers (immutable codes/meta).
+    uint4 nx{}, ny{}, nm{};
+    auto prefetch_tile = [&](uint32_t grp_id, uint32_t kt) {
+        const uint32_t rt = (grp_id << 3) + warp;
+        const uint32_t k0 = kt << 8;
+        sparkles::sm121::ld_evict_first_256b_u8(codes + uint64_t(rt) * H + k0 + (lane << 3), l2_pol, nx, ny);
+        nm = sparkles::sm121::ld_evict_first_u4(meta_u32 + uint64_t(rt) * (H >> 1) + (k0 >> 1) + (lane << 2), l2_pol);
+    };
+    if (grp_beg < grp_end) prefetch_tile(grp_beg, 0u);
 
+    for (uint32_t grp = grp_beg; grp < grp_end; ++grp) {
         float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
 
-        // Prefetch strictly within this group. No code or scale vector
-        // is carried across a score publication or selection barrier.
-        uint4 nx, ny, nm;
-        auto prefetch = [&](uint32_t kt) {
-            const uint32_t k0 = kt << 8;
-            sparkles::sm121::ld_evict_first_256b_u8(tile_codes + k0 + (lane << 3), l2_pol, nx, ny);
-            nm = sparkles::sm121::ld_evict_first_u4(tile_meta + (k0 >> 1) + (lane << 2), l2_pol);
-        };
-        prefetch(0);
         #pragma unroll 1
         for (uint32_t kt = 0u; kt < K_TILES; ++kt) {
             const uint4 c0 = nx, c1 = ny, m01 = nm;
-            if (kt + 1u < K_TILES) prefetch(kt + 1u);
+            if (kt + 1u < K_TILES) {
+                prefetch_tile(grp, kt + 1u);
+            } else if (grp + 1u < grp_end) {
+                prefetch_tile(grp + 1u, 0u);
+            }
             const uint32_t kt_off = kt << 6;
 
             auto run_u32_4steps = [&](uint32_t w0_u32, uint32_t w1_u32,
@@ -757,8 +793,6 @@ static __global__ void __launch_bounds__(256, 2) k_df2_q2_screen_top32(
                 const uint32_t sw_mask = ((row_safe & 3u) << 2) ^ t;
                 auto mma_step = [&](uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t step) {
                     const uint32_t c_idx = (t << 4) + s_base + step;
-                    // Unused MMA columns can alias row zero. Their logits
-                    // never enter the candidate set, even for partial panels.
                     const uint2 xv = panel[row_safe][kt_off | (c_idx ^ sw_mask)];
                     sparkles::sm121::mma_m16n8k16_f16_f32(d0, d1, d2, d3, a0, a1, a2, a3, xv.x, xv.y);
                 };
@@ -800,36 +834,39 @@ static __global__ void __launch_bounds__(256, 2) k_df2_q2_screen_top32(
         }
         __syncthreads();
         if (warp < rows) {
-            const uint64_t floor = __shfl_sync(0xffffffffu, best, 31);
+            uint64_t floor = __shfl_sync(0xffffffffu, best, 31);
             #pragma unroll 1
-            for (unsigned q = 0; q < 128; q += 32) {
+            for (unsigned q = 0u; q < 128u; q += 32u) {
                 const unsigned col = q + lane;
-                const uint64_t key = df2_q2_make_key(raw[warp][Q2ScreenLayout::column(warp, col)] * scale, grp * 128 + col);
-                const unsigned mask = __ballot_sync(0xffffffffu, key > floor);
+                const uint64_t key = df2_q2_make_key(raw[warp][Q2ScreenLayout::column(warp, col)] * scale, grp * 128u + col);
+                const bool hit = (key > floor);
+                const unsigned mask = __ballot_sync(0xffffffffu, hit);
                 const unsigned added = __popc(mask);
-                // The threshold is conservative after a flush. Keeping extra
-                // candidates cannot evict a winner. Never truncate a ballot.
-                if (count + added > Top) flush();
-                if (key > floor) {
-                    const unsigned rank = __popc(mask & ((1u << lane) - 1));
+                if (count + added > Top) {
+                    flush();
+                    floor = __shfl_sync(0xffffffffu, best, 31);
+                }
+                if (hit) {
+                    const unsigned rank = __popc(mask & ((1u << lane) - 1u));
                     pending[warp][count + rank] = key;
                 }
                 count += added;
             }
             // Seed the cutoff after the first group. Thereafter merge
             // only full buffers or the last incomplete ballot.
-            if (Q2ScreenLayout::drain(count, grp + 1 == grp_end)) flush();
+            if (Q2ScreenLayout::drain(count, grp + 1u == grp_end)) flush();
         }
         // With two banks, the next publication barrier also retires
         // every reader of this bank before any writer can reuse it.
-        if constexpr (Banks == 1) {
+        if constexpr (Banks == 1u) {
             if (grp + 1u < grp_end) __syncthreads();
         }
     }
+
     if (warp < rows) {
         const size_t dst = (size_t(warp) * gridDim.x + blockIdx.x) * Top + lane;
         out_scores[dst] = df2_q2_decode_key(best);
-        out_ids[dst] = int32_t(~uint32_t(best));
+        out_ids[dst]    = int32_t(~uint32_t(best));
     }
 }
 
@@ -837,30 +874,29 @@ static __global__ void __launch_bounds__(256) merge_q2_lists(
     const float* __restrict__ in, const int32_t* __restrict__ ids,
     unsigned n, float* __restrict__ scores, int32_t* __restrict__ out)
 {
-    // Each producer already sorted a disjoint vocabulary interval. Merging
-    // top-32 lists is associative, including ties (token ID is part of the key).
-    // Eight independent warp reductions and three shared-memory merge rounds
-    // replace three 1,024-key block sorts. Empty intervals contribute zero.
     static_assert(Top == 32u);
     __shared__ uint64_t partial[8][Top];
     const unsigned row = blockIdx.y, warp = threadIdx.x / 32u, lane = threadIdx.x % 32u;
-    uint64_t best = 0;
+    uint64_t best = 0ull;
     #pragma unroll 2
     for (unsigned list = warp; list < n / Top; list += 8u) {
         const unsigned j = row * n + list * Top + lane;
         const int id = ids[j];
-        const uint64_t next = id >= 0 && id != INT32_MAX ? df2_q2_make_key(in[j], unsigned(id)) : 0ull;
-        best = list < 8u ? next : df2_warp_bitonic_merge_top32_desc(best, next, lane);
+        const uint64_t next = (id >= 0 && id != INT32_MAX) ? df2_q2_make_key(in[j], unsigned(id)) : 0ull;
+        best = (list < 8u) ? next : df2_warp_bitonic_merge_top32_desc(best, next, lane);
     }
     #pragma unroll
-    for (unsigned stride = 4; stride; stride >>= 1) {
-        if (warp >= stride && warp < 2 * stride) partial[warp][lane] = best;
+    for (unsigned stride = 4u; stride; stride >>= 1) {
+        if (warp >= stride && warp < 2u * stride) partial[warp][lane] = best;
         __syncthreads();
         if (warp < stride) best = df2_warp_bitonic_merge_top32_desc(best, partial[warp + stride][lane], lane);
     }
-    if (warp == 0) {
+    // Wave 10 PDL: let dependent refine<FP8> launch early and stage df.normed into SMEM
+    // before waiting for the final 32 shortlisted IDs.
+    sparkles::m5::m5_pdl_launch_dependents();
+    if (warp == 0u) {
         scores[row * Top + lane] = df2_q2_decode_key(best);
-        out[row * Top + lane] = int32_t(~uint32_t(best));
+        out[row * Top + lane]    = int32_t(~uint32_t(best));
     }
 }
 
@@ -874,29 +910,32 @@ inline bool launch_fused_q2_top32(
     const unsigned first = blocks * Top;
     const size_t stage_off = size_t(rows) * Top;
     if (rows <= 4u) {
-        k_df2_q2_screen_top32<4u><<<blocks, 256, 0, st>>>(
+        k_df2_q2_screen_top32<4u><<<blocks, 256u, 0, st>>>(
+            codes, reinterpret_cast<const __half2*>(meta),
+            reinterpret_cast<const __half*>(x_fp16), x_scale,
+            rows, vocab, scores + stage_off, ids + stage_off);
+    } else if (rows <= 6u) {
+        k_df2_q2_screen_top32<6u><<<blocks, 256u, 0, st>>>(
             codes, reinterpret_cast<const __half2*>(meta),
             reinterpret_cast<const __half*>(x_fp16), x_scale,
             rows, vocab, scores + stage_off, ids + stage_off);
     } else {
-        k_df2_q2_screen_top32<7u><<<blocks, 256, 0, st>>>(
+        k_df2_q2_screen_top32<7u><<<blocks, 256u, 0, st>>>(
             codes, reinterpret_cast<const __half2*>(meta),
             reinterpret_cast<const __half*>(x_fp16), x_scale,
             rows, vocab, scores + stage_off, ids + stage_off);
     }
-    merge_q2_lists<<<dim3(1, rows), 256, 0, st>>>(scores + stage_off, ids + stage_off, first, scores, ids);
+    merge_q2_lists<<<dim3(1u, rows), 256u, 0, st>>>(scores + stage_off, ids + stage_off, first, scores, ids);
     return true;
 }
 
 // Refine only 32 shortlisted rows with the existing, read-only native head.
-// Each warp reads one row. This avoids passing draft logit error to the
-// bilinear selector or installing any draft weights in the target.
+// Wave 10: Vectorized 256-bit MXFP8 / 128-bit BF16 shortlist refine with SMEM x-reuse
+// + PDL overlap (stages immutable df.normed into SMEM before fenced ACQBULK + coherent ids load).
 template<bool FP8>
 __global__ void __launch_bounds__(256) refine(const bf* __restrict__ x, const void* __restrict__ head,
                        const uint8_t* __restrict__ scale,
                        const int32_t* __restrict__ ids, float* __restrict__ scores) {
-    // Share one activation row across eight candidate IDs. The FP8 path
-    // assigns one complete 32-element scale block to each lane per round.
     static_assert((H % 32u) == 0u);
     constexpr unsigned VEC8 = H >> 3;
     __shared__ __align__(16) uint4 s_x[VEC8];
@@ -909,8 +948,9 @@ __global__ void __launch_bounds__(256) refine(const bf* __restrict__ x, const vo
     }
     __syncthreads();
 
+    sparkles::m5::m5_pdl_wait_fenced(static_cast<uint32_t>(head == nullptr));
     const unsigned j  = row * Top + blockIdx.x * 8u + (tid >> 5);
-    const unsigned id = unsigned(ids[j]);
+    const unsigned id = static_cast<unsigned>(sparkles::m5::m5_pdl_ld_i32(&ids[j]));
     float sum = 0.0f;
     const uint64_t l2_pol = sparkles::m5::l2_evict_first_policy();
     if constexpr (FP8) {
@@ -960,29 +1000,64 @@ static __global__ void select_path(const int32_t* ids, const float* unary, const
     using Max = cub::WarpReduce<float>;
     __shared__ typename Max::TempStorage max_tmp;
     __shared__ int32_t prev;
+    __shared__ int32_t t1_mtp_val;
     __shared__ float code[Rank], score[Top];
     __shared__ float primary_mass[3], second_mass[3];
     __shared__ int32_t runner[3];
     __shared__ unsigned fork;
-    if (!tid) prev = p->seq[0] = p->anchor;
-    __syncthreads();
+    __shared__ bool dmtp_dual_root;
     // Physical order is root, three alternate rows, four primary rows.
     // Adaptive fork picks the highest-marginal-yield branch point j in {0,1,2}.
-    const bool tree = p->tree && !q && kd == 7;
-    const bool plan = tree && p->adaptive_fork;
-    for (unsigned d = 0; d < (tree ? 6u : kd); ++d) {
+    // In dmtp-tree8: if T1_mtp != T1_df2, dual-root verifies {T1_mtp -> DF2(T1_mtp)}
+    // on Primary (seq[4..7]) and {T1_df2 -> DF2(T1_df2)} on Alternate (seq[1..3]);
+    // when equal, allocates the alternate fork deeper at j in {1,2}.
+    const bool tree        = p->tree && !q && kd == 7;
+    const bool plan        = tree && p->adaptive_fork;
+    const bool seeded      = p->mtp_hidden || p->t1_mtp_dev;
+    const bool dmtp_linear = !tree && p->dmtp_seed && seeded;
+    const bool dmtp_tree   = tree && p->dmtp_tree && seeded;
+    int32_t seed = -1;
+    if (p->mtp_hidden && tid < Top) {
+        // The seed has no DF2 predecessor term. Resolve native score ties
+        // by token ID, independently of the Q2 shortlist order.
+        const unsigned i = seed_row(tree) * Top + tid;
+        const float v = isfinite(unary[i]) ? unary[i] : -FLT_MAX;
+        const float high = Max(max_tmp).Reduce(v, cuda::maximum<>{});
+        seed = __reduce_min_sync(0xffffffffu, v == __shfl_sync(0xffffffffu, high, 0) ? ids[i] : int(V));
+    }
+    if (!tid) {
+        p->seq[0] = p->anchor;
+        prev = p->anchor;
+        fork = 0u;
+        dmtp_dual_root = false;
+        t1_mtp_val = -1;
+        if (dmtp_linear || dmtp_tree) {
+            const int32_t raw_t1 = p->mtp_hidden ? seed : *p->t1_mtp_dev;
+            if (raw_t1 >= 0 && unsigned(raw_t1) < V) {
+                t1_mtp_val = raw_t1;
+                if (dmtp_linear) prev = p->seq[1] = raw_t1;
+            }
+        }
+    }
+    __syncthreads();
+    const unsigned d_start    = (dmtp_linear && t1_mtp_val >= 0) ? 1u : 0u;
+    const unsigned cand_shift = (dmtp_linear && p->dmtp_skip_row0) ? 1u : 0u;
+    for (unsigned d = d_start; d < (tree ? 6u : kd); ++d) {
         const unsigned row = tree && d >= 4 ? d - 3 : d;
-        if (plan && d >= 4 && row <= fork) continue;
+        if ((plan || dmtp_tree) && d >= 4 && row <= fork) continue;
+        const unsigned cand_row = (dmtp_linear && cand_shift)
+                                      ? (d >= cand_shift ? d - cand_shift : 0u)
+                                      : row;
         const int parent = tree && d >= 4 ? p->seq[row] : prev;
         code[tid] = float(projection[row * Rank + tid]) * float(predecessor[parent * Rank + tid]);
         __syncthreads();
         for (unsigned j = tid / 32; j < Top; j += 8) {
-            const unsigned id = ids[row * Top + j];
+            const unsigned id = ids[cand_row * Top + j];
             float dot = 0;
             #pragma unroll
             for (unsigned i = lane; i < Rank; i += 32)
                 dot = fmaf(code[i], float(successor[id * Rank + i]), dot);
-            const float v = unary[row * Top + j] + reduce_warp(dot);
+            const float v = unary[cand_row * Top + j] + reduce_warp(dot);
             if (!lane) score[j] = isfinite(v) ? v : -FLT_MAX;
         }
         __syncthreads();
@@ -995,7 +1070,17 @@ static __global__ void select_path(const int32_t* ids, const float* unary, const
                 const unsigned ties = __ballot_sync(0xffffffffu, v == __shfl_sync(0xffffffffu, high, 0));
                 const unsigned best = __ffs(ties) - 1;
                 const unsigned dst = !tree ? d + 1 : (d < 4 ? d + 4 : d - 2);
-                if (!tid) prev = p->seq[dst] = ids[row * Top + best];
+                const int32_t top_id = ids[cand_row * Top + best];
+                if (!tid) {
+                    if (dmtp_tree && d == 0 && t1_mtp_val >= 0 && t1_mtp_val != top_id) {
+                        dmtp_dual_root = true;
+                        fork = 0u;
+                        prev = p->seq[4] = t1_mtp_val;
+                        p->seq[1] = top_id;
+                    } else {
+                        prev = p->seq[dst] = top_id;
+                    }
+                }
                 if (tree && (d == 0 || (plan && d < 3))) {
                     __syncwarp();
                     const float remaining = tid == best ? -CUDART_INF_F : v;
@@ -1008,32 +1093,42 @@ static __global__ void select_path(const int32_t* ids, const float* unary, const
                         const float total = reduce_warp(mass);
                         const float other = __shfl_sync(0xffffffffu, mass, alt);
                         if (!tid) {
-                            runner[d] = ids[row * Top + alt];
+                            runner[d] = ids[cand_row * Top + alt];
                             primary_mass[d] = __frcp_rn(total);
                             second_mass[d] = other * primary_mass[d];
                         }
-                    } else if (!tid) p->seq[1] = ids[alt];
+                    } else if (!tid) {
+                        if (!dmtp_dual_root) p->seq[1] = ids[alt];
+                        if (dmtp_tree) p->seq[kd + 1] = ids[alt];
+                    }
                 }
                 if (plan && d == 3 && !tid) {
                     const float p0 = primary_mass[0], p1 = primary_mass[1], p2 = primary_mass[2];
                     const float g0 = second_mass[0] * (1.f + p1 * (1.f + p2));
                     const float g1 = p0 * second_mass[1] * (1.f + p2);
                     const float g2 = p0 * p1 * second_mass[2];
-                    const unsigned j = g2 > fmaxf(g0, g1) ? 2u : (g1 > g0 ? 1u : 0u);
-                    fork = j;
-                    if (j >= 1u) p->seq[1] = p->seq[4];
-                    if (j >= 2u) p->seq[2] = p->seq[5];
-                    p->seq[j + 1u] = runner[j];
+                    // Past the verified rows: the second root of the tree without MTP.
+                    if (dmtp_tree)
+                        p->seq[kd + 1] = DmtpTreePlan::resolve(-1, -1, true, g0, g1, g2).fork ? -1 : runner[0];
+                    if (!dmtp_dual_root) {
+                        const auto res = DmtpTreePlan::resolve(
+                            dmtp_tree ? t1_mtp_val : -1, p->seq[4], true, g0, g1, g2);
+                        const unsigned j = res.fork;
+                        fork = j;
+                        if (j >= 1u) p->seq[1] = p->seq[4];
+                        if (j >= 2u) p->seq[2] = p->seq[5];
+                        p->seq[j + 1u] = runner[j];
+                    }
                 }
             }
         } else if (!tid) {
             unsigned best;
             const unsigned pick = sample_conditional(score, p->temperature, p->u[d], best);
             for (unsigned j = 0; j < Top; ++j)
-                q[row * V + ids[row * Top + j]] = score[j];
+                q[row * V + ids[cand_row * Top + j]] = score[j];
             p->inv_z[row] = 1.f;
-            p->argmax[row] = ids[row * Top + best];
-            prev = p->seq[d + 1] = ids[row * Top + pick];
+            p->argmax[row] = ids[cand_row * Top + best];
+            prev = p->seq[d + 1] = ids[cand_row * Top + pick];
         }
         __syncthreads();
     }

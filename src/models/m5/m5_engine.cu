@@ -2319,7 +2319,8 @@ void run_wide_write_with_plan(M5Engine* eng,
             auto& dst = *plan.mixer_input;
             auto* buffer = dst.keep_bf16 ? eng->d_mixer_proj : eng->d_x_norm;
             const uintptr_t ptrs = (uintptr_t)eng->d_streams | (uintptr_t)update_a | (uintptr_t)buffer |
-                (uintptr_t)plan.out_a | (uintptr_t)plan.out_b | (uintptr_t)plan.norm_w_a | (uintptr_t)plan.norm_w_b;
+                (uintptr_t)dst.tap | (uintptr_t)plan.out_a | (uintptr_t)plan.out_b |
+                (uintptr_t)plan.norm_w_a | (uintptr_t)plan.norm_w_b;
             // Packing shortens the row stride, so even exact in-place aliases
             // with update_a would allow later CTAs to overwrite earlier inputs.
             if (buffer && !(ptrs & 31u) && m5_fused_out_safe(buffer, bf16_b, update_a, bf16_b, false) &&
@@ -3131,10 +3132,9 @@ void enqueue_verify_step_batch(M5Engine* eng, uint32_t B, uint32_t K, bool use_s
                     (B > 1u) ? K : 1u);
             };
             write(0, 0, tree ? 4u : T);
-            // Nano linear verification uses the standard graph for all rows,
-            // including sparse attention. Tree branches install KV separately.
-            // Keep the legacy tiling for other model shapes.
-            const bool split_attn = tree || (tiled && (run_sparse || K != 8u));
+            // Wave 10: Dense Linear6/Linear8 already installed all KV rows (<=8 rows fit 96 split records).
+            // On Nano, Linear6/Linear8 map to Standard (tiled==false) so even 100K sparse indexer runs in 1 pass!
+            const bool split_attn = tree || (tiled && run_sparse);
             attend(0, 0, split_attn ? 4u : T);
             if (tree) {
                 write(1, 5, 3);
@@ -3342,7 +3342,7 @@ bool ensure_verify_graph(M5Engine* eng, uint32_t B, uint32_t K, bool use_sparse_
 
 void run_single_slot_layers(M5Engine* eng, uint32_t sess, uint32_t start_pos, uint32_t T,
                             bool dump_layer_debug = false, bool steer_active = false,
-                            bool tail_last_only = false) {
+                            bool tail_last_only = false, bool capture_df_taps = true) {
     const M5ModelConfig& c = eng->cfg;
     const uint32_t H = c.hidden_size;
     const uint32_t R = c.wide_streams;
@@ -3369,7 +3369,8 @@ void run_single_slot_layers(M5Engine* eng, uint32_t sess, uint32_t start_pos, ui
     const size_t stream_tok_bytes = (size_t)R * H * (c.residual_in_fp32 ? sizeof(float) : sizeof(__nv_bfloat16));
     const uint32_t dense_1t_mask = m5_prefill_1term_dense_mask();
     M5PrefillNvfp41TermScope nvfp4_1t_scope(false);
-    M5PrefillInput mixer_input{do_tail_skip};
+    const bool do_df_taps = (eng->df != nullptr) && capture_df_taps;
+    M5PrefillInput mixer_input{do_tail_skip, do_df_taps};
     auto* const next_input = T >= 64u ? &mixer_input : nullptr;
 
     for (uint32_t l = 0u; l < c.num_hidden_layers; ++l) {
@@ -3444,7 +3445,7 @@ void run_single_slot_layers(M5Engine* eng, uint32_t sess, uint32_t start_pos, ui
             launch_wide_read_rmsnorm(eng->d_streams, lw.read_logit, lw.input_ln_w,
                                      eng->d_x_norm, T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
         }
-        if (eng->df && !mixer_input.wrote_tap()) m5_df_capture(eng, l, T, st);
+        if (do_df_taps && !mixer_input.wrote_tap()) m5_df_capture(eng, l, T, st);
         x_norm_ready = false;
         if (lw.type == M5_LAYER_GDP || lw.type == M5_LAYER_SHORTCUT_MOE_GDP) {
             const bool is_l42_tail = do_tail_skip && (lw.type == M5_LAYER_GDP) && (l + 2u == c.num_hidden_layers);
@@ -3677,6 +3678,8 @@ void enqueue_prefill_segment(M5Engine* eng, uint32_t seg_idx, uint32_t T, uint32
     const uint32_t n_breaks = static_cast<uint32_t>(pg.breaks.size());
     const bool is_first = (seg_idx == 0u);
     const bool is_last  = (seg_idx == n_breaks);
+    const bool capture_df_taps = variant < pg.NO_TAPS;
+    variant %= pg.NO_TAPS;
     const bool tail_last_only = is_last && (variant == 1u);
     const bool do_tail_skip = tail_last_only && m5_l43_tail_skip_enabled() &&
                               (T > 1u) && (c.num_hidden_layers >= 1u) &&
@@ -3688,7 +3691,7 @@ void enqueue_prefill_segment(M5Engine* eng, uint32_t seg_idx, uint32_t T, uint32
     bool tail_compacted_l43 = false;
     uint8_t* routed_packed  = nullptr;
     M5PrefillNvfp41TermScope nvfp4_1t_scope(false);
-    M5PrefillInput mixer_input{do_tail_skip};
+    M5PrefillInput mixer_input{do_tail_skip, capture_df_taps};
     auto* const next_input = T >= 64u ? &mixer_input : nullptr;
 
     uint32_t l_start = 0u;
@@ -3844,7 +3847,7 @@ void enqueue_prefill_segment(M5Engine* eng, uint32_t seg_idx, uint32_t T, uint32
                                  eng->d_x_norm, T, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
     }
 
-    if (eng->df && !mixer_input.wrote_tap()) m5_df_capture(eng, bl, T, st);
+    if (capture_df_taps && eng->df && !mixer_input.wrote_tap()) m5_df_capture(eng, bl, T, st);
     if (!nbr.is_attn) {
         nvfp4_1t_scope.set(interior_1t && ((dense_1t_mask & 8u) != 0u));
         mixer_input.project(eng, lw, lw.gdp_in_proj, eng->d_mixer_proj, T, st);
@@ -4002,10 +4005,16 @@ bool warmup_prefill_chunk_graphs(M5Engine* eng) {
 
     bool all_ok = true;
     for (uint32_t s = 0u; s < n_breaks && all_ok; ++s) {
-        if (!capture_one(s, 0u)) { all_ok = false; break; }
-        if (pg.breaks[s].is_attn && pg.breaks[s].has_indexer) {
-            if (!capture_one(s, 1u)) { all_ok = false; break; }
-            if (pg.has_straddle && !capture_one(s, 2u)) { all_ok = false; break; }
+        auto& br = pg.breaks[s];
+        const unsigned variants = (br.is_attn && br.has_indexer) ? (pg.has_straddle ? 3u : 2u) : 1u;
+        const bool alternate = eng->df && eng->opts.max_batch > eng->df_max_active &&
+                               m5_df_next_post_tap(eng, br.layer_idx);
+        for (unsigned v = 0; v < variants && all_ok; ++v) {
+            all_ok = capture_one(s, v);
+            if (!all_ok || !alternate) continue;
+            // Both paths must agree on the input layout of the following segment.
+            const bool packed = br.routed_packed;
+            all_ok = capture_one(s, v + pg.NO_TAPS) && packed == br.routed_packed;
         }
     }
     if (all_ok) {
@@ -4024,7 +4033,7 @@ bool warmup_prefill_chunk_graphs(M5Engine* eng) {
 }
 
 bool try_run_prefill_chunk_graphed(M5Engine* eng, uint32_t sess, uint32_t start_pos, uint32_t T,
-                                   bool tail_last_only) {
+                                   bool tail_last_only, bool capture_df_taps = true) {
     if (!eng || !eng->opts.use_cuda_graph || !m5_prefill_graph_enabled()) return false;
     const M5Engine::M5PrefillGraphCache& pg = eng->prefill_graphs;
     if (!pg.ready || T != pg.captured_T) return false;
@@ -4053,6 +4062,8 @@ bool try_run_prefill_chunk_graphed(M5Engine* eng, uint32_t sess, uint32_t start_
         const M5Engine::M5PrefillBreak& br = pg.breaks[s];
         const uint32_t var = (br.is_attn && br.has_indexer) ? attn_var : 0u;
         cudaGraphExec_t exec = pg.segs[s][var].exec;
+        if (!capture_df_taps && pg.segs[s][var + pg.NO_TAPS].exec)
+            exec = pg.segs[s][var + pg.NO_TAPS].exec;
         if (!exec || cudaGraphLaunch(exec, st) != cudaSuccess) return false;
 
         const M5LayerWeights& lw = eng->layers[br.layer_idx];
@@ -4480,11 +4491,14 @@ bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
                     if (!ensure_verify_graph(eng, b, k, false, M5LmHeadMode::kExactFull)) ok = false;
                     if (capture_sparse && !ensure_verify_graph(eng, b, k, true, M5LmHeadMode::kExactFull)) ok = false;
                 }
-                if (capture_q2 && (b * k) <= q2_max_t) {
+                // Keep every verify width 2..b_max_vk warmed up (including K=5 and K=7) so both
+                // DFlash-2 and MTP verify paths hit 0 lazy graph captures across all widths.
+                const bool skip_odd_b1 = false;
+                if (capture_q2 && !skip_odd_b1 && (b * k) <= q2_max_t) {
                     if (!ensure_verify_graph(eng, b, k, false, M5LmHeadMode::kQ2Greedy)) ok = false;
                     if (capture_sparse && !ensure_verify_graph(eng, b, k, true, M5LmHeadMode::kQ2Greedy)) ok = false;
                 }
-                if (capture_stoch && (b * k) <= stoch_max_t) {
+                if (capture_stoch && !skip_odd_b1 && (b * k) <= stoch_max_t) {
                     if (!ensure_verify_graph(eng, b, k, false, M5LmHeadMode::kExactStoch)) ok = false;
                     if (capture_sparse && !ensure_verify_graph(eng, b, k, true, M5LmHeadMode::kExactStoch)) ok = false;
                 }
@@ -4493,8 +4507,8 @@ bool m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms) {
         if (eng->df && capture_q2 && q2_max_t >= 8u) {
             if (!ensure_verify_graph(eng, 1u, 8u, false, M5LmHeadMode::kQ2Greedy, M5VerifyLayout::Linear8)) ok = false;
             if (capture_sparse && !ensure_verify_graph(eng, 1u, 8u, true, M5LmHeadMode::kQ2Greedy, M5VerifyLayout::Linear8)) ok = false;
-            // The singleton loop already covered both linear widths on Nano.
-            // These lookups also cover models that require dedicated tiling.
+            // The singleton loop already covered both linear widths on Nano via m5_verify_graph_layout;
+            // these lookups are instant cache hits on Nano and cover non-Nano models.
             if (!ensure_verify_graph(eng, 1u, 6u, false, M5LmHeadMode::kQ2Greedy, M5VerifyLayout::Linear6)) ok = false;
             if (capture_sparse && !ensure_verify_graph(eng, 1u, 6u, true, M5LmHeadMode::kQ2Greedy, M5VerifyLayout::Linear6)) ok = false;
             if (eng->opts.dflash2_tree) {
@@ -5333,6 +5347,12 @@ void m5_engine_sync_stream(M5Engine* eng) {
     }
 }
 
+void m5_engine_set_active_slots(M5Engine* eng, uint32_t active_slots) {
+    if (!eng) return;
+    eng->active_serving_slots        = active_slots;
+    eng->active_serving_slots_hinted = true;
+}
+
 void m5_engine_reset_session(M5Engine* eng, uint32_t sess) {
     if (!eng || sess >= eng->opts.max_batch) return;
     eng->clear_slot_snap_links(sess);
@@ -5957,8 +5977,9 @@ bool m5_engine_prefill_chunk_multimodal(M5Engine* eng,
 
     if (!eng->prefill_tok_ring.stage_tokens_async(tokens, T, eng->d_token_ids, st)) return false;
 
+    const bool capture_df_taps = m5_df_capture_enabled(eng);
     const bool ran_graphed = (num_images == 0u && !dbg_layers && !steer_prefill) &&
-                             try_run_prefill_chunk_graphed(eng, sess, start_pos, T, tail_last_only);
+                             try_run_prefill_chunk_graphed(eng, sess, start_pos, T, tail_last_only, capture_df_taps);
     if (!ran_graphed) {
         launch_embed_to_wide_streams(eng->embed_tokens, eng->d_token_ids, eng->d_streams,
                                      T, c.wide_streams, c.hidden_size, c.residual_in_fp32, st);
@@ -6030,21 +6051,23 @@ bool m5_engine_prefill_chunk_multimodal(M5Engine* eng,
         }
 
         run_single_slot_layers(eng, sess, start_pos, T, dbg_layers, steer_prefill,
-                               /*tail_last_only=*/tail_last_only);
+                               /*tail_last_only=*/tail_last_only,
+                               /*capture_df_taps=*/capture_df_taps);
     }
     eng->sess_pos[sess] = start_pos + T;
     eng->observe_slot_suffix_span(sess, start_pos, tokens, T);
-    if (eng->df) m5_df_prompt(eng, sess, tokens, T);
 
     const __nv_bfloat16* d_last_h = eng->d_final_hidden + (size_t)(T - 1u) * c.hidden_size;
     cudaMemcpyAsync(eng->d_slot_hidden + (size_t)sess * c.hidden_size, d_last_h,
                     c.hidden_size * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, st);
     if (eng->mtp && m5_mtp_is_ready(eng->mtp)) {
         if (!m5_mtp_ingest_prefill_chunk(eng, eng->mtp, sess, start_pos,
-                                         eng->d_token_ids, eng->d_final_hidden, T)) {
+                                         eng->d_token_ids, eng->d_final_hidden, T,
+                                         capture_df_taps)) {
             return false;
         }
     }
+    if (capture_df_taps) m5_df_prompt(eng, sess, tokens, T);
 
     int32_t captured_tok = 0;
     bool    captured_greedy = false;
@@ -6068,7 +6091,7 @@ bool m5_engine_prefill_chunk_multimodal(M5Engine* eng,
         cudaStreamSynchronize(st);
         eng->prefill_tok_ring.mark_all_idle();
         eng->observe_slot_suffix_cur(sess, start_pos + T, tok);
-        if (eng->df) m5_df_prompt(eng, sess, &tok, 1u);
+        if (capture_df_taps) m5_df_prompt(eng, sess, &tok, 1u);
         if (next_token_out) *next_token_out = tok;
         captured_tok    = tok;
         captured_greedy = !sess_masked && (sp.temperature <= 0.0f || sp.top_k == 1u) && (sp.presence_penalty == 0.0f);
@@ -6418,7 +6441,8 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
     };
     const uint32_t dense_1t_mask = m5_prefill_1term_dense_mask();
     M5PrefillNvfp41TermScope nvfp4_1t_scope(false);
-    M5PrefillInput mixer_input{do_tail_skip, n_items == 1};
+    const bool capture_df_taps = n_items == 1u && m5_df_capture_enabled(eng);
+    M5PrefillInput mixer_input{do_tail_skip, capture_df_taps};
     auto* const next_input = T_total >= 64u ? &mixer_input : nullptr;
 
     for (uint32_t l = 0u; l < c.num_hidden_layers; ++l) {
@@ -6493,9 +6517,9 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
             launch_wide_read_rmsnorm(eng->d_streams, lw.read_logit, lw.input_ln_w,
                                      eng->d_x_norm, T_total, R, H, c.rms_norm_eps, c.residual_in_fp32, st);
         }
-        // Multi-slot waves verify through batched MTP. Do not copy five
-        // readouts or project a second KV cache for these same inputs.
-        if (eng->df && n_items == 1 && !mixer_input.wrote_tap()) m5_df_capture(eng, l, T_total, st);
+        // Multi-slot waves and concurrent C>=2 serving verify through batched MTP.
+        // Do not copy five readouts or project a second KV cache for these inputs.
+        if (capture_df_taps && !mixer_input.wrote_tap()) m5_df_capture(eng, l, T_total, st);
         x_norm_ready = false;
         if (lw.type == M5_LAYER_GDP || lw.type == M5_LAYER_SHORTCUT_MOE_GDP) {
             const uint32_t g = lw.gdp_idx;
@@ -6801,10 +6825,10 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
         if (has_mtp) {
             if (!m5_mtp_ingest_prefill_chunk(eng, eng->mtp, s, start_pos[i],
                                              eng->d_token_ids + offsets[i],
-                                             eng->d_final_hidden + (size_t)offsets[i] * H, L, n_items == 1)) {
+                                             eng->d_final_hidden + (size_t)offsets[i] * H, L, capture_df_taps)) {
                 return false;
             }
-            if (eng->df && n_items == 1) m5_df_prompt(eng, s, items[i].tokens, L);
+            if (capture_df_taps) m5_df_prompt(eng, s, items[i].tokens, L);
         }
         if (items[i].compute_next_token) {
             comp_slots.push_back(s);
@@ -7598,7 +7622,8 @@ bool m5_engine_decode_slots(M5Engine* eng, uint32_t B, const uint32_t* slot_ids,
     }
 
     if (eng->mtp && m5_mtp_is_ready(eng->mtp)) {
-        if (eng->df && B == 1 && !m5_df_commit(eng, slot_ids[0], h_seq[0] - 1, 0, 1)) return false;
+        if (B == 1 && m5_df_capture_enabled(eng) &&
+            !m5_df_commit(eng, slot_ids[0], h_seq[0] - 1, 0, 1)) return false;
         m5_mtp_note_ar_decode_slots(eng->mtp, B, slot_ids, h_seq);
     }
     for (uint32_t b = 0u; b < B; ++b) {
@@ -7610,21 +7635,31 @@ bool m5_engine_decode_slots(M5Engine* eng, uint32_t B, const uint32_t* slot_ids,
     return true;
 }
 
+bool m5_engine_spec_step_slot_ex(M5Engine* eng, uint32_t sess, int32_t cur_tok, uint32_t max_emit, bool allow_mtp,
+                                 int32_t* out_tokens, uint32_t* out_count,
+                                 uint64_t* out_drafted, uint64_t* out_accepted,
+                                 const M5SamplingParams* sampling,
+                                 bool ignore_eos, bool allow_dflash2) {
+    if (!eng || !eng->mtp || !m5_mtp_is_ready(eng->mtp) || sess >= eng->opts.max_batch) return false;
+    eng->clear_slot_snap_links(sess);
+    if (!m5_gdp_ensure_slot_mapped(eng, sess, eng->stream)) return false;
+    M5StochVerifyScope stoch_scope(eng, sampling, sampling ? 1u : 0u);
+    // The layer debugger uses the serial forward path. It has no deep or
+    // strided checkpoints, so keep it on a single committed input.
+    if (eng->df && g_m5_debug_layers.load(std::memory_order_relaxed)) max_emit = std::min(max_emit, 1u);
+    return m5_mtp_run_spec_step_slot(eng, eng->mtp, sess, cur_tok, max_emit, allow_mtp,
+                                     out_tokens, out_count, out_drafted, out_accepted,
+                                     sampling, ignore_eos, allow_dflash2);
+}
+
 bool m5_engine_spec_step_slot0_ex(M5Engine* eng, int32_t cur_tok, uint32_t max_emit, bool allow_mtp,
                                   int32_t* out_tokens, uint32_t* out_count,
                                   uint64_t* out_drafted, uint64_t* out_accepted,
                                   const M5SamplingParams* sampling,
                                   bool ignore_eos, bool allow_dflash2) {
-    if (!eng || !eng->mtp || !m5_mtp_is_ready(eng->mtp)) return false;
-    eng->clear_slot_snap_links(0u);
-    if (!m5_gdp_ensure_slot_mapped(eng, 0u, eng->stream)) return false;
-    M5StochVerifyScope stoch_scope(eng, sampling, sampling ? 1u : 0u);
-    // The layer debugger uses the serial forward path. It has no deep or
-    // strided checkpoints, so keep it on a single committed input.
-    if (eng->df && g_m5_debug_layers.load(std::memory_order_relaxed)) max_emit = std::min(max_emit, 1u);
-    return m5_mtp_run_spec_step_slot0(eng, eng->mtp, cur_tok, max_emit, allow_mtp,
-                                      out_tokens, out_count, out_drafted, out_accepted,
-                                      sampling, ignore_eos, allow_dflash2);
+    return m5_engine_spec_step_slot_ex(eng, 0u, cur_tok, max_emit, allow_mtp,
+                                       out_tokens, out_count, out_drafted, out_accepted,
+                                       sampling, ignore_eos, allow_dflash2);
 }
 
 bool m5_engine_spec_step_slot0(M5Engine* eng, int32_t cur_tok, uint32_t max_emit, bool allow_mtp,

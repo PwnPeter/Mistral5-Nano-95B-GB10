@@ -22,6 +22,7 @@ static int run_dflash2_proposer(const char* target, const char* draft, M5DenseQu
     eng->opts.dense_mode = mode;
     const char* head = std::getenv("SPARKLES_M5_DF2_HEAD");
     eng->opts.use_lm_head_q2 = !head || std::strcmp(head, "nvfp4") != 0;
+    eng->opts.dflash2_tree = eng->opts.use_lm_head_q2;
     eng->opts.max_batch = 2;
     eng->opts.max_ctx = end + 32;
     eng->max_work_tokens = chunk;
@@ -122,6 +123,29 @@ static int run_dflash2_proposer(const char* target, const char* draft, M5DenseQu
           mapped <= size_t(end + 8 * Window) * KvRowBytes + (16u << 20), "bounded FP8 KV mapping");
     std::printf("[PASS] DFlash-2 component, synthetic readouts, rows=%u replay=%llu mapped=%zu\n",
                 end, (unsigned long long)s.graph_replays, mapped);
+    // Replay the same root through the independent pre-scored seed path.
+    // The rank-256 DF2 selector must produce identical conditional descendants.
+    if (m5_df_joint_head(eng)) {
+        auto* token = eng->alloc_gpu<int32_t>(1);
+        CHECK(token, "seed replay buffer");
+        for (unsigned k : {3u, 5u, 7u}) for (bool tree : {false, true}) {
+            if (tree && k != 7) continue;
+            const auto draft_mode = tree ? M5_DMTP_TREE : M5_DMTP_SEED;
+            CHECK(m5_df_draft_dmtp(eng, 1, 17, 214875, k, seq, 0.f, nullptr, nullptr, nullptr, nullptr,
+                                   tree, nullptr, draft_mode, eng->d_final_hidden) &&
+                  cudaMemcpyAsync(a, seq, sizeof(a), cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+                  cudaStreamSynchronize(st) == cudaSuccess, "joint draft");
+            const int32_t seed = a[tree ? 4 : 1];
+            CHECK(unsigned(seed) < V && cudaMemcpyAsync(token, &seed, sizeof(seed), cudaMemcpyHostToDevice, st) == cudaSuccess &&
+                  m5_df_draft_dmtp(eng, 1, 17, 214875, k, seq, 0.f, nullptr, nullptr, nullptr, nullptr,
+                                   tree, token, draft_mode) &&
+                  cudaMemcpyAsync(b, seq, sizeof(b), cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+                  cudaStreamSynchronize(st) == cudaSuccess && std::equal(a, a+Block, b),
+                  "joint and pre-scored proposal paths differ");
+        }
+        CHECK(m5_engine_dflash2_stats(eng).graph_replays == s.graph_replays + (graph ? 8u : 0u),
+              "joint and separate graph coverage");
+    }
     // Keep the 32-cycle accounting gate above independent of profiling.
     // Rebuild each history from the reset slot, then replay fixed inputs.
     // The engine events fence only the proposal, excluding history commits,

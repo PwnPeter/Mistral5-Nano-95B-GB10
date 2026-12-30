@@ -20,6 +20,8 @@
 #include <cub/warp/warp_scan.cuh>
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <float.h>
 #include <stdint.h>
 #include <type_traits>
@@ -4910,7 +4912,8 @@ __global__ void __launch_bounds__(128, (MAX_T <= 4u) ? 8 : 5) k_m5_expert_up_mxf
         const uint32_t off     = m5_pdl_ld_u32(&g_m5_dedup_tile_off[tile_id]);
         if (cnt == 0u) return;
 
-        // Start the first eight of the 24 Nano W1 blocks while staging X.
+        /* Wave 10: Prefetch blk=sub_lane (1/3 of W1 for latent_dim=768) right after reading e
+         * and BEFORE staging s_x_u4 + __syncthreads() to hide LPDDR5X latency across all 28 MoE layers. */
         const uint64_t l2_pol = m5_moe_l2_policy(evict_w);
         const uint64_t rg_a   = (uint64_t)e * inter_dim + row_a;
         const uint8_t* wpa    = up_data  + rg_a * half_k;
@@ -5087,8 +5090,8 @@ __global__ void __launch_bounds__(128, (MAX_T <= 4u) ? 8 : 5) k_m5_expert_up_mxf
                 float acc_b[MAX_T];
                 #pragma unroll
                 for (uint32_t i = 0u; i < MAX_T; ++i) { acc_a[i] = 0.0f; acc_b[i] = 0.0f; }
-                /* Wave 9: Issue BOTH wa and wb loads together before va FMAs so row_b weight
-                 * latency overlaps row_a compute (2x MLP for cnt=3..8!), reusing prefetched blk0. */
+                /* Wave 10: Issue BOTH wa and wb loads together before va FMAs so row_b weight
+                 * latency overlaps row_a compute (2x MLP for cnt=3..8), reusing prefetched blk0. */
                 for (uint32_t blk = sub_lane; blk < n_blk32; blk += 8u) {
                     const bool is_first = (blk == sub_lane);
                     uint4 wa{}, wb{};
@@ -7752,9 +7755,9 @@ __global__ void __launch_bounds__(128, (N_TILE == 16) ? 5 : 6) k_m5_expert_down_
     m5_pdl_launch_dependents();
 }
 
-// A warp accumulates one quarter of K for all routes sharing this expert.
-// Give each route its own 128-column row so a single barrier suffices.
-// Consumer warps keep the same (0+1)+(2+3) tree and BF16 round per route.
+// Wave 10: Unified 1-barrier, 4-warp-parallel Sparse w2_col Down-Proj (MaxRoutes in {4, 8}).
+// Combines Astra W9's single-barrier 4-warp reduction + register sums + direct e2m1x2_to_f32x2_sm121
+// with Gemini W9/W10's 2x-ILP paired weight loads and per-token zero-block (tok_nz) FMA/scale skip.
 template<unsigned MaxRoutes>
 __global__ void __launch_bounds__(128, MaxRoutes == 8 ? 5 : 6)
 k_m5_expert_down_mxfp4_col_dedup_d128(
@@ -7818,25 +7821,23 @@ k_m5_expert_down_mxfp4_col_dedup_d128(
         stage(0u, a0_0, a1_0, a2_0, a3_0);
         stage(1u, a0_1, a1_1, a2_1, a3_1);
         stage(2u, a0_2, a1_2, a2_2, a3_2);
-        if (cnt == 4u) {
-            stage(3u, a0_3, a1_3, a2_3, a3_3);
-        }
+        if (cnt == 4u) stage(3u, a0_3, a1_3, a2_3, a3_3);
     } else if constexpr (MaxRoutes == 8) {
         // Keep the scaled sums in registers across K groups. Each live
         // weight pair serves the entire union of the active ReLU masks.
         float4 sums[8]{};
         const auto* mid = reinterpret_cast<const uint16_t*>(mid_in + (size_t)off * inter_dim);
         for (uint32_t kg = warp_id; kg < n_blk32; kg += 4u) {
-            uint16_t any = 0;
+            uint16_t any = 0u;
             float xs[8];
             #pragma unroll
-            for (unsigned t = 0; t < 8; ++t) {
-                const uint16_t v = t < cnt
+            for (unsigned t = 0u; t < 8u; ++t) {
+                const uint16_t v = (t < cnt)
                     ? m5_col_pdl_ld_u16(mid + (size_t)t * inter_dim + kg * 32u + lane) : 0u;
                 any |= v;
                 xs[t] = __bfloat162float(__ushort_as_bfloat16(v));
             }
-            unsigned mask = __ballot_sync(0xffffffffu, (any & 0x7fffu) != 0);
+            unsigned mask = __ballot_sync(0xffffffffu, (any & 0x7fffu) != 0u);
             if (!mask) continue;
             const auto sc = m5_col_ld_evict_u32(s_e + (size_t)kg * latent_dim, l2_pol);
             const auto* w = w_e + (size_t)kg * 32u * half_d;
@@ -7846,7 +7847,7 @@ k_m5_expert_down_mxfp4_col_dedup_d128(
                 e2m1x2_to_f32x2_sm121(packed, w0, w1);
                 e2m1x2_to_f32x2_sm121(packed >> 8, w2, w3);
                 #pragma unroll
-                for (unsigned t = 0; t < 8; ++t) {
+                for (unsigned t = 0u; t < 8u; ++t) {
                     const float x = __shfl_sync(0xffffffffu, xs[t], bit);
                     group[t].x = fmaf(x, w0, group[t].x);
                     group[t].y = fmaf(x, w1, group[t].y);
@@ -7854,13 +7855,11 @@ k_m5_expert_down_mxfp4_col_dedup_d128(
                     group[t].w = fmaf(x, w3, group[t].w);
                 }
             };
-            // Issue both independent requests before consuming the first.
-            // Process set bits in ascending order, including an odd tail.
             while (mask) {
                 const unsigned i = __ffs(mask) - 1u;
                 mask &= mask - 1u;
                 const uint32_t a = m5_col_ld_evict_u16(w + (size_t)i * half_d, l2_pol);
-                const bool pair = mask != 0;
+                const bool pair = (mask != 0u);
                 const unsigned j = __ffs(mask) - 1u;
                 const uint32_t b = pair ? m5_col_ld_evict_u16(w + (size_t)j * half_d, l2_pol) : 0u;
                 mask &= mask - 1u;
@@ -7872,7 +7871,7 @@ k_m5_expert_down_mxfp4_col_dedup_d128(
             const float s2 = ue8m0_to_f32((uint8_t)(sc >> 16));
             const float s3 = ue8m0_to_f32((uint8_t)(sc >> 24));
             #pragma unroll
-            for (unsigned t = 0; t < 8; ++t) {
+            for (unsigned t = 0u; t < 8u; ++t) {
                 sums[t].x = fmaf(group[t].x, s0, sums[t].x);
                 sums[t].y = fmaf(group[t].y, s1, sums[t].y);
                 sums[t].z = fmaf(group[t].z, s2, sums[t].z);
@@ -7880,12 +7879,13 @@ k_m5_expert_down_mxfp4_col_dedup_d128(
             }
         }
         #pragma unroll
-        for (unsigned t = 0; t < 8; ++t)
+        for (unsigned t = 0u; t < 8u; ++t) {
             if (t < cnt) partial[warp_id][t][lane] = sums[t];
+        }
     }
     __syncthreads();
     #pragma unroll
-    for (unsigned base = 0; base < MaxRoutes; base += 4) {
+    for (unsigned base = 0u; base < MaxRoutes; base += 4u) {
         const unsigned t = base + warp_id;
         if (t >= cnt) break;
         const float4 a = partial[0][t][lane], b = partial[1][t][lane];
@@ -7900,10 +7900,10 @@ k_m5_expert_down_mxfp4_col_dedup_d128(
         } else {
             const uint32_t tok = g_m5_dedup_sorted_tok[off + t];
             float* dst = acc_scratch + (uint64_t)tok * latent_dim + col;
-            atomicAdd(dst + 0, __bfloat162float(__float2bfloat16_rn(v.x)));
-            atomicAdd(dst + 1, __bfloat162float(__float2bfloat16_rn(v.y)));
-            atomicAdd(dst + 2, __bfloat162float(__float2bfloat16_rn(v.z)));
-            atomicAdd(dst + 3, __bfloat162float(__float2bfloat16_rn(v.w)));
+            atomicAdd(dst + 0u, __bfloat162float(__float2bfloat16_rn(v.x)));
+            atomicAdd(dst + 1u, __bfloat162float(__float2bfloat16_rn(v.y)));
+            atomicAdd(dst + 2u, __bfloat162float(__float2bfloat16_rn(v.z)));
+            atomicAdd(dst + 3u, __bfloat162float(__float2bfloat16_rn(v.w)));
         }
     }
 }
@@ -8673,7 +8673,12 @@ bool launch_m5_routed_experts(
 
         if (can_t4_exact && up_smem_t4 <= M5_DEDUP_SMEM_CAP) {
             float* acc = ordered && can_col_d128 ? nullptr : acc_scratch;
-            if (!acc && top_k == 10u && experts.n_experts <= M5_N_EXP) {
+            static const bool cub_route_en = [] {
+                const char* v = std::getenv("SPARKLES_M5_CUB_ROUTE");
+                return !v || !*v || (std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 &&
+                                     std::strcmp(v, "FALSE") != 0 && std::strcmp(v, "off") != 0);
+            }();
+            if (cub_route_en && !acc && top_k == 10u && experts.n_experts <= M5_N_EXP) {
                 const auto kernel = T <= 3u ? k_m5_ordered_routes<1> :
                                     T <= 6u ? k_m5_ordered_routes<2> : k_m5_ordered_routes<3>;
                 m5_launch_pdl(kernel, dim3(1u), dim3(((max_tiles + 31u) / 32u) * 32u), 0, stream,

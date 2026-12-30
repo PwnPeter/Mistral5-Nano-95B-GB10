@@ -59,9 +59,47 @@ static int test_m5_df_body() {
         body_norm<NormSource::Final><<<rows-1,256>>>(value, nullptr, delta, base, b, gamma, rb);
         CHECK(cudaDeviceSynchronize() == cudaSuccess && same(ra, rb, (rows - 1) * H),
               "last RMSNorm skips anchor and packs predicted rows");
+        if (rows == 8) {
+            auto* dp = mem.make<DraftParams>(1);
+            CHECK(dp, "joint head metadata");
+            dp->mtp_hidden = value;
+            for (bool tree : {false, true}) {
+                dp->tree = tree;
+                body_norm<NormSource::Final><<<rows-1,256>>>(value, nullptr, delta, base, b, gamma, rb, dp);
+                CHECK(cudaDeviceSynchronize() == cudaSuccess, "joint final norm");
+                for (unsigned i = 0; i < rows-1; ++i)
+                    CHECK(same(rb+i*H, i == (tree ? 4u : 0u) ? value : ra+i*H, H),
+                          "only the MTP row bypasses DF2 normalization");
+            }
+        }
+        // Wave 11 dmtp-seed: FinalSkip1 skips both anchor (row 0) and MTP-1 seed (row 1).
+        sparkles::m5::launch_rmsnorm_bf16(a + 2 * H, gamma, ra, rows - 2, H, 1.e-6f, nullptr);
+        body_norm<NormSource::FinalSkip1><<<rows-2,256>>>(value, nullptr, delta, base, b, gamma, rb);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess && same(ra, rb, (rows - 2) * H),
+              "dmtp-seed FinalSkip1 RMSNorm skips rows 0..1 and packs rows 2..rows-1");
         swiglu<<<dim3(I / 256, Block),256>>>(gate, ra);
         swiglu8<<<dim3(I / 1024, rows),128>>>(gate, rb);
         CHECK(cudaDeviceSynchronize() == cudaSuccess && same(ra, rb, rows * I), "vectorized SwiGLU");
+    }
+
+    // Wave 11 dmtp-inject: row 1 loads T1_mtp embedding instead of Mask token.
+    {
+        auto* dp = mem.make<DraftParams>(1);
+        auto* t1_dev = mem.make<int32_t>(1);
+        CHECK(dp && t1_dev, "dmtp-inject fixture buffers");
+        *t1_dev = 77;
+        fill(table + 77 * H, H, 2.5e-4f);
+        dp->t1_mtp_dev = t1_dev;
+        dp->dmtp_inject = true;
+        embeddings<<<Block,256>>>(table, anchor, a, dp);
+        sparkles::m5::launch_rmsnorm_bf16(a, gamma, ra, Block, H, 1.e-6f, nullptr);
+        body_norm<NormSource::Embedding><<<Block,256>>>(table, anchor, nullptr, nullptr, b, gamma, rb, dp);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess &&
+              same(a, table + (*anchor) * H, H) &&
+              same(a + H, table + 77 * H, H) &&
+              same(a + 2 * H, table + Mask * H, H) &&
+              same(a, b, Block * H) && same(ra, rb, Block * H),
+              "dmtp-inject embedding & fused first RMSNorm mismatch");
     }
 
     // Compare the folded consumers with explicit FP32 -> BF16 reductions.
@@ -188,6 +226,6 @@ static int test_m5_df_body() {
     CHECK(check_stripes(std::integral_constant<unsigned, I>{}, Four{}, Four{}) == 0, "down schedule");
     CHECK(check_stripes(std::integral_constant<unsigned, H>{}, Four{}, Two{}) == 0, "delta schedule");
     CHECK(check_stripes(std::integral_constant<unsigned, H>{}, Three{}, Four{}) == 0, "QKV and O schedule");
-    std::printf("[PASS] DFlash-2 fused proposal body matches scalar kernels and HMMA prefixes\n");
+    std::printf("[PASS] DFlash-2 fused proposal body, folded split-K & dmtp-seed/inject kernels match scalar references\n");
     return 0;
 }

@@ -41,6 +41,8 @@ bool parse_m5_backend_args(const std::vector<std::string>& args,
                            std::string& err) {
     bool explicit_df_depth = false;
     bool explicit_df_tree  = false;
+    bool explicit_dmtp     = false;
+    bool force_mtp_only    = false;
     for (size_t i = 0u; i < args.size(); ++i) {
         const std::string& a = args[i];
         auto need_val = [&](const char* flag, std::string& out) -> bool {
@@ -81,11 +83,36 @@ bool parse_m5_backend_args(const std::vector<std::string>& args,
         } else if (a == "--dflash2-tree") {
             opts.dflash2_tree = true;
             explicit_df_tree  = true;
-        } else if (a == "--no-dflash2-tree") {
+        } else if (a == "--no-dflash2-tree" || a == "--dflash2-linear") {
             opts.dflash2_tree = false;
             explicit_df_tree  = true;
         } else if (a == "--dflash2-profile") {
             opts.dflash2_profile = true;
+        } else if (a == "--drafter-mode") {
+            std::string v;
+            if (!need_val("--drafter-mode", v)) return false;
+            if (v == "auto") {
+                /* default: dmtp when --dflash2 loaded, mtp otherwise */
+            } else if (v == "dmtp" || v == "dmtp-tree" || v == "tree") {
+                opts.dmtp_mode = M5_DMTP_TREE;
+                explicit_dmtp  = true;
+            } else if (v == "dmtp-seed" || v == "seed") {
+                opts.dmtp_mode = M5_DMTP_SEED;
+                explicit_dmtp  = true;
+            } else if (v == "dmtp-inject" || v == "inject") {
+                opts.dmtp_mode = M5_DMTP_INJECT;
+                explicit_dmtp  = true;
+            } else if (v == "dflash2") {
+                opts.dmtp_mode = M5_DMTP_OFF;
+                explicit_dmtp  = true;
+            } else if (v == "mtp") {
+                force_mtp_only = true;
+                opts.dmtp_mode = M5_DMTP_OFF;
+                explicit_dmtp  = true;
+            } else {
+                err = "invalid --drafter-mode '" + v + "' (expected auto|dmtp|dmtp-seed|dmtp-inject|dflash2|mtp)";
+                return false;
+            }
         } else if (a == "--dflash2-draft-len") {
             explicit_df_depth = true;
             std::string v;
@@ -122,7 +149,15 @@ bool parse_m5_backend_args(const std::vector<std::string>& args,
             return false;
         }
     }
+    if (force_mtp_only) {
+        opts.dflash2_dir.clear();
+        opts.dflash2_tree = false;
+        opts.dflash2_draft_len = 0u;
+        opts.dflash2_profile = false;
+    }
     if (!m5_df::apply_depth_override(opts, explicit_df_depth, err)) return false;
+    opts.dmtp_mode_explicit = explicit_dmtp;
+    if (!m5_df::apply_dmtp_override(opts, explicit_dmtp, err)) return false;
     // Wave 8: In server mode, default adaptive B==1 DFlash-2 to hybrid Tree8/Linear8 burst
     // (proven 98.9 tok/s / 3.96 tok/cyc on code, 100% lossless) whenever resident Q2 head is active.
     if (!explicit_df_tree && !opts.dflash2_dir.empty() && opts.dflash2_draft_len == 0u && opts.use_lm_head_q2) {
@@ -166,6 +201,7 @@ public:
         /* Wave 2 MTP + Suffix speculative decoding */
         const bool has_mtp = m5_engine_has_mtp(eng_);
         caps_.has_speculation      = has_mtp;
+        caps_.has_any_slot_spec    = has_mtp;
         caps_.has_mtp              = has_mtp;
         caps_.has_block_spec       = m5_engine_has_dflash2(eng_);
         caps_.mtp_uses_dflash2     = caps_.has_block_spec;
@@ -212,6 +248,15 @@ public:
             const auto stats = m5_engine_dflash2_stats(eng_);
             fields.push_back(HealthField::make_string("dflash2_head", stats.head));
             fields.push_back(HealthField::make_string("dflash2_tap", stats.tap));
+            fields.push_back(HealthField::make_string("dflash2_dmtp_mode", stats.dmtp_mode));
+            fields.push_back(HealthField::make_u64("dflash2_dmtp_cycles", stats.dmtp_cycles));
+            fields.push_back(HealthField::make_u64("dflash2_dmtp_t1_agree", stats.dmtp_t1_agree));
+            fields.push_back(HealthField::make_u64("dflash2_dmtp_t1_mtp_wins", stats.dmtp_t1_mtp_wins));
+            fields.push_back(HealthField::make_u64("dflash2_dmtp_t1_df2_wins", stats.dmtp_t1_df2_wins));
+            fields.push_back(HealthField::make_u64("dflash2_arbiter_code_mtp_cycles", stats.arbiter_code_mtp_cycles));
+            fields.push_back(HealthField::make_u64("dflash2_arbiter_low_yield_mtp_cycles", stats.arbiter_low_yield_mtp_cycles));
+            fields.push_back(HealthField::make_u64("dflash2_arbiter_probe_cycles", stats.arbiter_probe_cycles));
+            fields.push_back(HealthField::make_u64("dflash2_prefill_c4_bypass_chunks", stats.prefill_c4_bypass_chunks));
             fields.push_back(HealthField::make_u64("dflash2_tree_cycles", stats.tree_cycles));
             fields.push_back(HealthField::make_u64("dflash2_tree_alternate", stats.tree_alternate));
             fields.push_back(HealthField::make_bool("dflash2_hybrid_mtp_enabled", stats.hybrid_mtp_enabled));
@@ -267,6 +312,7 @@ public:
     void sync_stream() override { m5_engine_sync_stream(eng_); }
 
     void reset_session(uint32_t sess) override { m5_engine_reset_session(eng_, sess); }
+    void set_active_slots(uint32_t active_slots) override { m5_engine_set_active_slots(eng_, active_slots); }
     uint32_t session_pos(uint32_t sess) const override { return m5_engine_session_pos(eng_, sess); }
     bool set_session_pages(uint32_t sess, const int32_t* pages, uint32_t num_pages) override {
         return m5_engine_set_session_pages(eng_, sess, pages, num_pages);
@@ -381,11 +427,20 @@ public:
                             uint64_t* out_drafted, uint64_t* out_accepted,
                             const SamplingParams* sampling,
                             bool ignore_eos) override {
-        const bool block = allow_block_spec && block_spec_slot_valid(0);
+        return spec_step_slot_ex(0u, cur_tok, max_emit, allow_mtp, allow_block_spec,
+                                 emitted_out, out_drafted, out_accepted, sampling, ignore_eos);
+    }
+
+    bool spec_step_slot_ex(uint32_t sess, int32_t cur_tok, uint32_t max_emit, bool allow_mtp,
+                           bool allow_block_spec, std::vector<int32_t>& emitted_out,
+                           uint64_t* out_drafted, uint64_t* out_accepted,
+                           const SamplingParams* sampling,
+                           bool ignore_eos) override {
+        const bool block = allow_block_spec && block_spec_slot_valid(sess);
         int32_t buf[M5_SUFFIX_BIGJUMP_MAX_K]{};
         uint32_t cnt = 0u;
-        const bool ok = m5_engine_spec_step_slot0_ex(
-            eng_, cur_tok, std::min(max_emit, M5_SUFFIX_BIGJUMP_MAX_K), allow_mtp || block,
+        const bool ok = m5_engine_spec_step_slot_ex(
+            eng_, sess, cur_tok, std::min(max_emit, M5_SUFFIX_BIGJUMP_MAX_K), allow_mtp || block,
             buf, &cnt, out_drafted, out_accepted, sampling, ignore_eos, block);
         if (!ok) return false;
         emitted_out.assign(buf, buf + cnt);
@@ -486,6 +541,7 @@ public:
             "  --dflash2-draft-len <n>  0 adaptive (default), 1..15 fixed (8..15 need Q2 greedy)\n"
             "  --dflash2-tree           Verify one greedy top-two fork in eight rows (adaptive only)\n"
             "  --dflash2-profile      Time GPU proposals with CUDA events\n"
+            "  --drafter-mode <mode>  Drafter policy: auto|dmtp|dmtp-seed|dmtp-inject|dflash2|mtp (default: auto)\n"
             "  --mtp-depth <0..7>     MTP speculative draft depth ceiling (default: 7 adaptive for B==1, <=3 for B>=2; 0 disables)\n"
             "  --no-mtp               Disable Wave 2 MTP speculative draft head\n"
             "  --no-mtp-adaptive      Use fixed MTP depth instead of adaptive depth\n"

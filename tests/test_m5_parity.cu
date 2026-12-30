@@ -1439,6 +1439,31 @@ static int run_dflash2_parity(const char* target, const char* draft, M5DenseQuan
             CHECK(count[i] && count[i] <= cap[i] && m5_engine_session_pos(eng, slots[i]) == items[i].tok_len + count[i],
                   "ragged MTP commit position");
         std::puts("[PASS] Four ragged prefills initialize batched MTP without draft KV");
+
+        // The batch drains to one request on slot 3: solo speculation carries on there and matches AR.
+        const uint32_t s = slots[1];
+        std::vector<int32_t> seq(out + 8, out + 8 + count[1]);
+        uint64_t solo_drafted = 0;
+        while (seq.size() < 96) {
+            int32_t step[16]{};
+            uint32_t n{};
+            CHECK(m5_engine_spec_step_slot_ex(eng, s, seq.back(), 8, true, step, &n, &d, &a, sp, true) &&
+                  n && n <= 8 && a <= d, "solo step on slot 3");
+            solo_drafted += d;
+            seq.insert(seq.end(), step, step + n);
+            CHECK(m5_engine_session_pos(eng, s) == items[1].tok_len + seq.size(), "solo commit on slot 3");
+        }
+        CHECK(solo_drafted > 0, "a drained slot must keep drafting");
+        int32_t cur{};
+        m5_engine_reset_session(eng, s);
+        CHECK(m5_engine_prefill_chunk(eng, s, prompt[1], items[1].tok_len, true, sp, &cur, true) && cur == token[1],
+              "drain AR oracle prefill");
+        for (int32_t want : seq) {
+            int32_t next{};
+            CHECK(m5_engine_decode_slots(eng, 1, &s, &cur, sp, &next) && next == want, "slot 3 solo speculation / AR mismatch");
+            cur = next;
+        }
+        std::printf("[PASS] Drained slot 3 keeps speculating, equal to AR on %zu tokens\n", seq.size());
     }
     // Same native target and prompt, first with MTP and then with every
     // requested linear depth. Bound the very last transaction by remaining

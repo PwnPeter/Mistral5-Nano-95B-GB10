@@ -3,6 +3,7 @@
 // C1 DFlash-2 attention. This cache belongs exclusively to the proposer.
 // Tensor layout in each cache row is [K0..K7, V0..V7], D E4M3 values per head.
 #include "m5_dflash2.h"
+#include "m5_common.cuh"
 #include "core/sm121_primitives.cuh"
 
 #include <cub/block/block_reduce.cuh>
@@ -97,6 +98,7 @@ template<bool Split>
 static __global__ void norm_qk(bf* noise, const bf* qn, const bf* kn, const Context* ctx,
                                bool rope, unsigned query_rows, const float* partial) {
     const unsigned h = blockIdx.y * 8 + threadIdx.x / 32;
+    // A short final layer still needs the entire bidirectional K/V block.
     if (blockIdx.x >= query_rows && h < Q) return;
     constexpr unsigned plane = Block * Stride;
     const unsigned first = blockIdx.x * Stride + h * D + threadIdx.x % 32;
@@ -325,6 +327,9 @@ static __global__ void merge(const float* scratch, bf* out, const Context* ctx,
     #pragma unroll 4
     for (unsigned i = 0; i < active; ++i)
         value = fmaf(weight[i], scratch[(first + i) * D + col], value);
+    // Wave 10 PDL: let dependent w.out projection hoist tile-0 cold NVFP4 weights
+    // while merge drains its final BF16 stores (w.out waits before reading out / writing scratch).
+    sparkles::m5::m5_pdl_launch_dependents();
     // Tile zero always contributes at least one visible key, so the max-shifted
     // denominator is >= 1. Its reciprocal needs no exceptional division path.
     out[blockIdx.x * D + col] = bf(value * sparkles::sm121::fast_rcp_f32(denom));

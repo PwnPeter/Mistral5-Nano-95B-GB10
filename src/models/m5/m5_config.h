@@ -132,6 +132,13 @@ enum M5DenseQuantMode : uint8_t {
     M5_DENSE_NVFP4 = 3u  /* Canonical R5: per-group MSE-optimal NVFP4 block-16 on GDP/MLP/shared, MXFP8/BF16 protected attn/lm_head/indexer/router */
 };
 
+enum M5DmtpMode : uint8_t {
+    M5_DMTP_OFF    = 0u, /* Pure DFlash-2 proposer (no native MTP-1 token-0 seed) */
+    M5_DMTP_SEED   = 1u, /* Tier 1A: Zero-sync MTP-1 T1 seed + DF2 6-row screen & walk */
+    M5_DMTP_TREE   = 2u, /* Tier 1B: Dual-root Tree8 {T1_mtp, T1_df2} when tree active, else dmtp-seed */
+    M5_DMTP_INJECT = 3u  /* Tier 2 (opt-in A/B): Inject embed(T1_mtp) into DF2 block row 1 + 6-row screen */
+};
+
 struct M5ModelConfig {
     M5Variant         variant                 = M5_VARIANT_NANO;
     uint32_t          hidden_size             = M5NanoSpec::H;
@@ -269,6 +276,8 @@ struct M5RuntimeOptions {
     std::string      dflash2_dir;  /* Optional TensorFold BF16 source checkpoint */
     bool             dflash2_tree = false;  /* greedy B=1, eight verifier rows */
     bool             dflash2_profile = false;  /* GPU events around the proposal only */
+    M5DmtpMode       dmtp_mode = M5_DMTP_TREE; /* Default ON when --dflash2 active (opt-out SPARKLES_M5_DMTP=0) */
+    bool             dmtp_mode_explicit = false; /* True when set explicitly via CLI --drafter-mode */
     bool             use_mtp            = true;  /* Enable Wave 2 MTP draft head if present in ckpt */
     uint32_t         mtp_depth          = 3u;    /* 1..7 speculative draft depth ceiling (CLI/server default: 7 adaptive for B==1, <=3 for B>=2) */
     bool             mtp_adaptive       = true;
@@ -368,6 +377,15 @@ struct M5DFlash2Stats {
     uint64_t hybrid_mtp_ns = 0;
     uint64_t deferred_commits = 0;
     uint64_t deferred_flushes = 0;
+    const char* dmtp_mode = "off";
+    uint64_t dmtp_cycles = 0;
+    uint64_t dmtp_t1_agree = 0;
+    uint64_t dmtp_t1_mtp_wins = 0;
+    uint64_t dmtp_t1_df2_wins = 0;
+    uint64_t arbiter_code_mtp_cycles = 0;
+    uint64_t arbiter_low_yield_mtp_cycles = 0;
+    uint64_t arbiter_probe_cycles = 0;
+    uint64_t prefill_c4_bypass_chunks = 0;
 };
 M5DFlash2Stats m5_engine_dflash2_stats(const M5Engine* eng);
 bool m5_engine_last_dflash2_cycle(const M5Engine* eng, uint32_t slot);
@@ -413,6 +431,7 @@ bool     m5_engine_ensure_kv_pages_mapped_list(M5Engine* eng, const int32_t* pag
 
 /* Stream & session management */
 void     m5_engine_sync_stream(M5Engine* eng);
+void     m5_engine_set_active_slots(M5Engine* eng, uint32_t active_slots);
 void     m5_engine_reset_session(M5Engine* eng, uint32_t sess);
 uint32_t m5_engine_session_pos(const M5Engine* eng, uint32_t sess);
 bool     m5_engine_set_session_pages(M5Engine* eng, uint32_t sess,
@@ -527,6 +546,19 @@ bool m5_engine_spec_step_slot0_ex(M5Engine* eng,
                                   uint64_t* out_accepted,
                                   const M5SamplingParams* sampling,
                                   bool ignore_eos, bool allow_dflash2 = true);
+
+/* The same solo step on any slot (the last survivor of a batch rarely sits on slot 0). */
+bool m5_engine_spec_step_slot_ex(M5Engine* eng,
+                                 uint32_t sess,
+                                 int32_t cur_tok,
+                                 uint32_t max_emit,
+                                 bool allow_mtp,
+                                 int32_t* out_tokens,
+                                 uint32_t* out_count,
+                                 uint64_t* out_drafted,
+                                 uint64_t* out_accepted,
+                                 const M5SamplingParams* sampling,
+                                 bool ignore_eos, bool allow_dflash2 = true);
 
 bool m5_engine_spec_step_batch(M5Engine* eng,
                                uint32_t B,

@@ -34,10 +34,19 @@ struct M5DFlash2 {
     bool adaptive_fork = true;
     bool hybrid_mtp = true;
     bool defer_commit = true;
+    bool code_mtp = true;
+    unsigned probe_int = Arbiter::ProbeInit;
+    M5DmtpMode dmtp_mode = M5_DMTP_TREE;
+    bool dmtp_explicit = false;
+    bool gated_dmtp = true;
+    DmtpGate dmtp_gate;
     unsigned screen_rows = V, q2_blocks = 0;
     std::atomic<uint64_t> hybrid_mtp_cycles{0}, hybrid_mtp_emitted{0}, hybrid_switches{0};
     std::atomic<uint64_t> df_cycle_ns{0}, hybrid_mtp_ns{0};
     std::atomic<uint64_t> deferred_commits{0}, deferred_flushes{0};
+    std::atomic<uint64_t> dmtp_cycles{0}, dmtp_t1_agree{0}, dmtp_t1_mtp_wins{0}, dmtp_t1_df2_wins{0};
+    std::atomic<uint64_t> arbiter_code_mtp_cycles{0}, arbiter_low_yield_mtp_cycles{0}, arbiter_probe_cycles{0};
+    std::atomic<uint64_t> prefill_c4_bypass_chunks{0};
     bf* pending_taps = nullptr;
     unsigned pending_cap = 0, pending_slot = UINT32_MAX, pending_pos = 0, pending_count = 0;
     std::atomic<uint64_t> root_outside_screen{0};
@@ -52,7 +61,9 @@ struct M5DFlash2 {
     size_t stride;
     DraftParams* params;
     DraftParams* host_params = nullptr;
-    cudaGraphExec_t graphs[3][3]{};
+    bool joint_head = false;
+    cudaGraphExec_t graphs[3][std::size(HeadSpecs)]{};
+    unsigned captured_graphs = 0u;
     cudaEvent_t proposal_start = nullptr, proposal_end = nullptr;
     std::atomic<uint64_t> timed_proposals{0}, proposal_gpu_ns{0};
     std::atomic<uint64_t> cycles{0}, graph_replays{0};
@@ -71,19 +82,22 @@ struct M5DFlash2 {
 namespace {
 // Fixed addresses across all slots. Only the small DraftParams record, copied
 // on the engine stream before replay, contains request-dependent values.
-constexpr unsigned HeadRows[] = {4, 7, MaxDepth};
-bool enqueue(const M5Engine* eng, M5DFlash2& df, unsigned head_rows, unsigned splits, cudaStream_t st) {
+bool enqueue(const M5Engine* eng, M5DFlash2& df, unsigned head_rows, unsigned splits,
+             cudaStream_t st, bool skip_row0 = false) {
     // All branches use the same seven shallow predictions through the selector
     // projection. A tree visits four distinct rows, even with seven candidates.
-    const unsigned predicts = std::max(head_rows, 7u);
+    // When skip_row0 is active (dmtp-seed/inject), row 0 is already supplied by
+    // native MTP-1 so we only screen head_rows in {3, 6, 14} starting at block row 2.
+    const unsigned total_pred = head_rows + (skip_row0 ? 1u : 0u);
+    const unsigned predicts = std::max(total_pred, 7u);
     using namespace m5_df::detail;
     const bool fused = df.fused_body;
     static_assert(H % (8 * 128) == 0 && I % (8 * 128) == 0);
     if (fused)
         body_norm<NormSource::Embedding><<<Block,256,0,st>>>(eng->embed_tokens, &df.params->anchor,
-            nullptr, nullptr, df.x, df.layer[0].in_norm, df.normed);
+            nullptr, nullptr, df.x, df.layer[0].in_norm, df.normed, df.params);
     else
-        embeddings<<<Block,256,0,st>>>(eng->embed_tokens, &df.params->anchor, df.x);
+        embeddings<<<Block,256,0,st>>>(eng->embed_tokens, &df.params->anchor, df.x, df.params);
     auto prepare = [&](const bf* norm, const Conv& conv, unsigned rows) {
         if (!fused) launch_rmsnorm_bf16(df.x, norm, df.normed, rows, H, 1.e-6f, st);
         if (fused && conv.projection.project_partials<4, 2>(df.normed, rows, st, df.scratch)) {
@@ -103,9 +117,12 @@ bool enqueue(const M5Engine* eng, M5DFlash2& df, unsigned head_rows, unsigned sp
         else if (next_norm)
             body_norm<NormSource::Post><<<rows,256,0,st>>>(df.output, nullptr, df.delta, conv.base,
                                                           df.x, next_norm, df.normed);
+        else if (skip_row0)
+            body_norm<NormSource::FinalSkip1><<<head_rows,256,0,st>>>(df.output, nullptr, df.delta, conv.base,
+                                                                      df.x, df.final_norm, df.normed);
         else
             body_norm<NormSource::Final><<<predicts,256,0,st>>>(df.output, nullptr, df.delta, conv.base,
-                                                               df.x, df.final_norm, df.normed);
+                                                               df.x, df.final_norm, df.normed, df.params);
     };
     for (unsigned l = 0; l < L; ++l) {
         const auto& w = df.layer[l];
@@ -132,15 +149,18 @@ bool enqueue(const M5Engine* eng, M5DFlash2& df, unsigned head_rows, unsigned sp
         w.down.run(df.product, df.output, rows, st, df.scratch);
         finish(w.mlp, l + 1 == L ? nullptr : df.layer[l + 1].in_norm, rows);
     }
-    if (!fused) launch_rmsnorm_bf16(df.x + H, df.final_norm, df.normed, predicts, H, 1.e-6f, st);
+    const unsigned sel_rows = skip_row0 ? head_rows : predicts;
+    const unsigned sel_off  = skip_row0 ? 1u : 0u;
+    if (!fused)
+        launch_rmsnorm_bf16(df.x + (1u + sel_off) * H, df.final_norm, df.normed, sel_rows, H, 1.e-6f, st);
     M5LinearWeight view{};
     view.data = df.projection;
     view.rows = Rank;
     view.cols = H;
     // Stay on the scratch-free BF16 kernel during capture.
-    for (unsigned i = 0; i < predicts; i += 7)
-        launch_linear_bf16(df.normed + i * H, view, df.selector + i * Rank,
-                           std::min(predicts - i, 7u), false, st);
+    for (unsigned i = 0; i < sel_rows; i += 7)
+        launch_linear_bf16(df.normed + i * H, view, df.selector + (i + sel_off) * Rank,
+                           std::min(sel_rows - i, 7u), false, st);
     // By the head projection, the last merge has consumed all split-K
     // partials. Reuse that arena for the NVFP4 path, including k=15.
     static_assert(AttnScratchFloats >= MaxDepth * V);
@@ -174,9 +194,11 @@ bool enqueue(const M5Engine* eng, M5DFlash2& df, unsigned head_rows, unsigned sp
     const auto& head = eng->lm_head;
     const dim3 rescore(Top / 8, head_rows);
     if (head.format == M5_WEIGHT_MXFP8)
-        refine<true><<<rescore,256,0,st>>>(df.normed, head.data, head.scale, ids, scores);
+        sparkles::m5::m5_launch_pdl(refine<true>, rescore, dim3(256), 0, st,
+                                    df.normed, head.data, head.scale, ids, scores);
     else
-        refine<false><<<rescore,256,0,st>>>(df.normed, head.data, nullptr, ids, scores);
+        sparkles::m5::m5_launch_pdl(refine<false>, rescore, dim3(256), 0, st,
+                                    df.normed, head.data, static_cast<const uint8_t*>(nullptr), ids, scores);
     select_path<<<1,Rank,0,st>>>(ids, scores, df.selector, df.pred, df.succ, df.params);
     return cudaPeekAtLastError() == cudaSuccess;
 }
@@ -185,19 +207,32 @@ bool capture_graphs(M5Engine* eng, M5DFlash2& df) {
     cudaStream_t st{};
     if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) return false;
     bool ok = true;
+    df.captured_graphs = 0u;
+    const unsigned fixed_d = eng->opts.dflash2_draft_len;
+    const bool has_dmtp = (df.dmtp_mode != M5_DMTP_OFF);
     for (unsigned i = 0; ok && i < 3; ++i) {
         const unsigned splits = fp8_attn_splits(i == 0 ? 0 : i == 1 ? 4096 : 8193);
-        for (unsigned head = 0; ok && head < 3; ++head) {
+        for (unsigned head = 0; ok && head < std::size(HeadSpecs); ++head) {
+            if (HeadSpecs[head].skip_first && !has_dmtp) continue;
+            // Adaptive history with MTP tops out at seven. Standalone and fixed-depth callers can request fifteen.
+            if (eng->mtp && !fixed_d && HeadSpecs[head].rows > 7u) continue;
+            if (fixed_d) {
+                const unsigned base = head_index(fixed_d, false, false, false);
+                const unsigned sep  = head_index(fixed_d, false, true, false);
+                if (head != base && !(has_dmtp && fixed_d >= 2u && head == sep)) continue;
+            }
             if (cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
                 ok = false;
                 break;
             }
-            const bool queued = enqueue(eng, df, HeadRows[head], splits, st);
+            const bool queued = enqueue(eng, df, HeadSpecs[head].rows, splits, st,
+                                        HeadSpecs[head].skip_first);
             cudaGraph_t graph{};
             ok = cudaStreamEndCapture(st, &graph) == cudaSuccess && queued && graph &&
                  cudaGraphInstantiate(&df.graphs[i][head], graph, 0) == cudaSuccess &&
                  cudaGraphUpload(df.graphs[i][head], st) == cudaSuccess;
             if (graph) cudaGraphDestroy(graph);
+            if (ok) ++df.captured_graphs;
         }
     }
     if (cudaStreamSynchronize(st) != cudaSuccess) ok = false;
@@ -249,6 +284,7 @@ bool m5_df_load(M5Engine* eng, std::string& err) {
 bool m5_df::load_proposer(M5Engine* eng, std::string& err, BodyConfig body) {
     auto df = std::make_unique<M5DFlash2>();
     df->fused_body = body.fused;
+    eng->df_max_active = df2_max_batch_env();
     const char* fork_env = std::getenv("SPARKLES_M5_DF2_ADAPTIVE_FORK");
     df->adaptive_fork = !fork_env || !*fork_env ||
         (std::strcmp(fork_env, "0") != 0 && std::strcmp(fork_env, "false") != 0 &&
@@ -262,6 +298,33 @@ bool m5_df::load_proposer(M5Engine* eng, std::string& err, BodyConfig body) {
     df->defer_commit = !defer_env || !*defer_env ||
         (std::strcmp(defer_env, "0") != 0 && std::strcmp(defer_env, "false") != 0 &&
          std::strcmp(defer_env, "FALSE") != 0 && std::strcmp(defer_env, "off") != 0);
+    df->code_mtp  = code_mtp_env_enabled();
+    df->probe_int = probe_interval_env();
+    df->dmtp_mode = eng->opts.dmtp_mode;
+    // Diagnostic: 0 pays for the MTP root on every cycle, as in W11.
+    const char* dmtp_gate_env = std::getenv("SPARKLES_M5_DMTP_GATE");
+    df->gated_dmtp = !dmtp_gate_env || std::strcmp(dmtp_gate_env, "0") != 0;
+    const char* dmtp_env = std::getenv("SPARKLES_M5_DMTP");
+    const char* dmtp_inj_env = std::getenv("SPARKLES_M5_DMTP_INJECT");
+    if (!eng->opts.dmtp_mode_explicit) {
+        // Allow SPARKLES_M5_DMTP / SPARKLES_M5_DMTP_INJECT to work even when engine is created
+        // directly through m5_engine_create() (e.g. unit tests / C API), without clobbering
+        // an explicit CLI --drafter-mode selection.
+        M5RuntimeOptions tmp_opts = eng->opts;
+        std::string dmtp_err;
+        if (apply_dmtp_override(tmp_opts, false, dmtp_err)) {
+            if (dmtp_env || dmtp_inj_env) {
+                df->dmtp_mode = tmp_opts.dmtp_mode;
+                const bool explicit_env = (dmtp_env && *dmtp_env && std::strcmp(dmtp_env, "auto") != 0) ||
+                                          (dmtp_inj_env && *dmtp_inj_env);
+                eng->opts.dmtp_mode_explicit = explicit_env;
+            }
+        } else {
+            err = dmtp_err;
+            return false;
+        }
+    }
+    df->dmtp_explicit = eng->opts.dmtp_mode_explicit;
     const char* mode = std::getenv("SPARKLES_M5_DF2_TAP");
     if (!parse_tap(mode ? mode : "", df->tap)) {
         err = "SPARKLES_M5_DF2_TAP expects next_pre, next_post, final_pre or final_post";
@@ -285,6 +348,10 @@ bool m5_df::load_proposer(M5Engine* eng, std::string& err, BodyConfig body) {
     const bool use_q2 = resident && choice != "nvfp4";
     if (use_q2) {
         df->q2_blocks = detail::fused_q2_blocks();
+        if (!df->q2_blocks) {
+            err = "could not query the CUDA SM count for DFlash-2";
+            return false;
+        }
         const char* value = std::getenv("SPARKLES_M5_DF2_Q2_VOCAB");
         const std::string width = value ? value : "";
         if (width.empty() || width == "262144") df->screen_rows = 262144;
@@ -295,6 +362,14 @@ bool m5_df::load_proposer(M5Engine* eng, std::string& err, BodyConfig body) {
             return false;
         }
     }
+    // A shared head needs the full Q2 table and both normalized readouts.
+    const char* mtp_q2 = std::getenv("SPARKLES_M5_MTP_Q2_DRAFT");
+    df->joint_head = use_q2 && body.fused && df->screen_rows == V && detail::use_fused_q2_top32() &&
+                     df->dmtp_mode != M5_DMTP_OFF && df->dmtp_mode != M5_DMTP_INJECT &&
+                     !std::getenv("SPARKLES_M5_MTP_Q2_DRAFT_D0_VOCAB") &&
+                     !std::getenv("SPARKLES_M5_MTP_Q2_DRAFT_RESCORE") &&
+                     !std::getenv("SPARKLES_M5_MTP_Q2_DRAFT_RESCORE_D0") &&
+                     (!mtp_q2 || std::strcmp(mtp_q2, "0") != 0);
     const auto& dir = eng->opts.dflash2_dir;
     std::ifstream config(dir + "/config.json");
     if (!config || !readout_layers(eng->cfg, df->readouts)) {
@@ -413,6 +488,7 @@ bool m5_df::load_proposer(M5Engine* eng, std::string& err, BodyConfig body) {
     df->scratch = eng->alloc_gpu<float>(AttnScratchFloats);
     ok = ok && df->params && df->scratch;
     df->ranges.resize(eng->opts.max_batch);
+    for (auto& h : df->ranges) h.arbiter.configure(df->code_mtp, df->probe_int);
     df->stride = (L - 1) * Window + size_t(eng->opts.max_ctx);
     if (!ok || !df->cache.reserve(df->stride * eng->opts.max_batch * KvRowBytes, 2u << 20)) {
         err = "cannot allocate DFlash-2 workspace or KV cache";
@@ -428,10 +504,12 @@ bool m5_df::load_proposer(M5Engine* eng, std::string& err, BodyConfig body) {
         return false;
     }
     eng->df = df.release();
+    const unsigned n_graphs = eng->opts.use_cuda_graph ? eng->df->captured_graphs : 0u;
     std::fprintf(stderr, "[m5] DFlash-2 NVFP4 proposer, FP8 KV, %s %u-row screen, top-32 native rescore, "
-                         "tap %s, depth %u (0 adaptive), graphs %u\n",
+                         "tap %s, dmtp %s, joint head %s, depth %u (0 adaptive), graphs %u\n",
                  use_q2 ? "Q2" : "NVFP4", eng->df->screen_rows, tap_name(eng->df->tap),
-                 eng->opts.dflash2_draft_len, eng->opts.use_cuda_graph ? 9u : 0u);
+                 dmtp_mode_name(eng->df->dmtp_mode), eng->df->joint_head ? "on" : "off",
+                 eng->opts.dflash2_draft_len, n_graphs);
     return true;
 }
 
@@ -446,7 +524,10 @@ void m5_df_reset(M5Engine* eng, unsigned slot) {
         eng->df->pending_slot = UINT32_MAX;
         eng->df->pending_count = 0u;
     }
-    if (slot < eng->df->ranges.size()) eng->df->ranges[slot] = {};
+    if (slot < eng->df->ranges.size()) {
+        eng->df->ranges[slot] = {};
+        eng->df->ranges[slot].arbiter.configure(eng->df->code_mtp, eng->df->probe_int);
+    }
 }
 
 size_t m5_df_mapped(const M5Engine* eng) {
@@ -455,6 +536,7 @@ size_t m5_df_mapped(const M5Engine* eng) {
 
 unsigned m5_df_depth(const M5Engine* eng, unsigned slot, unsigned pos) {
     if (!eng->df || slot >= eng->df->ranges.size()) return 0;
+    if (eng->active_serving_slots_hinted && eng->active_serving_slots > eng->df_max_active) return 0;
     const auto& r = eng->df->ranges[slot];
     if (!r.ready(pos)) return 0;
     return eng->opts.dflash2_draft_len ? eng->opts.dflash2_draft_len : r.depth;
@@ -505,8 +587,17 @@ m5_df::Arbiter* m5_df_arbiter(M5Engine* eng, uint32_t slot) {
     return df && df->hybrid_mtp && slot < df->ranges.size() ? &df->ranges[slot].arbiter : nullptr;
 }
 
+// Only trees verify both roots side by side, so only they can price the MTP pass.
+m5_df::DmtpGate* m5_df_dmtp_gate(M5Engine* eng) {
+    auto* df = eng ? eng->df : nullptr;
+    return df && df->gated_dmtp && !df->dmtp_explicit &&
+           eng->opts.dflash2_tree && !eng->opts.dflash2_draft_len
+        ? &df->dmtp_gate : nullptr;
+}
+
 void m5_df_prompt(M5Engine* eng, uint32_t slot, const int32_t* tokens, uint32_t count) {
     if (!eng || !eng->df || eng->cfg.vocab_size != V) return;
+    eng->df->dmtp_gate.new_context();
     if (auto* a = m5_df_arbiter(eng, slot)) a->prompt(tokens, count);
 }
 
@@ -553,12 +644,48 @@ void m5_df_observe_tokens(M5Engine* eng, uint32_t slot, const int32_t* tokens, u
     eng->df->ranges[slot].observe_tokens(tokens, count);
 }
 
+M5DmtpMode m5_df_dmtp_mode(const M5Engine* eng) {
+    return eng && eng->df ? eng->df->dmtp_mode : M5_DMTP_OFF;
+}
+
+bool m5_df_joint_head(const M5Engine* eng) {
+    return eng && eng->df && eng->df->joint_head;
+}
+
+bool m5_df_dmtp_explicit(const M5Engine* eng) {
+    return eng && eng->df && eng->df->dmtp_explicit;
+}
+
+void m5_df_note_dmtp_cycle(M5Engine* eng, bool agree, bool mtp_won, bool df2_won) {
+    if (!eng || !eng->df) return;
+    eng->df->dmtp_cycles.fetch_add(1, std::memory_order_relaxed);
+    if (agree) eng->df->dmtp_t1_agree.fetch_add(1, std::memory_order_relaxed);
+    if (mtp_won) eng->df->dmtp_t1_mtp_wins.fetch_add(1, std::memory_order_relaxed);
+    if (df2_won) eng->df->dmtp_t1_df2_wins.fetch_add(1, std::memory_order_relaxed);
+}
+
+void m5_df_note_arbiter_regime(M5Engine* eng, m5_df::Regime regime) {
+    if (!eng || !eng->df) return;
+    if (regime == m5_df::Regime::MtpHighPredict)
+        eng->df->arbiter_code_mtp_cycles.fetch_add(1, std::memory_order_relaxed);
+    else if (regime == m5_df::Regime::MtpLowYield)
+        eng->df->arbiter_low_yield_mtp_cycles.fetch_add(1, std::memory_order_relaxed);
+    else if (regime == m5_df::Regime::ProbeDFlash)
+        eng->df->arbiter_probe_cycles.fetch_add(1, std::memory_order_relaxed);
+}
+
+void m5_df_note_prefill_bypass(M5Engine* eng) {
+    if (!eng || !eng->df) return;
+    eng->df->prefill_c4_bypass_chunks.fetch_add(1, std::memory_order_relaxed);
+}
+
 M5DFlash2Stats m5_engine_dflash2_stats(const M5Engine* eng) {
     M5DFlash2Stats stats;
     if (!eng || !eng->df) return stats;
     const auto& df = *eng->df;
     stats.head = df.head.valid() ? "nvfp4" : "q2";
     stats.tap = tap_name(df.tap);
+    stats.dmtp_mode = dmtp_mode_name(df.dmtp_mode);
     stats.screen_rows = df.screen_rows;
     stats.root_outside_screen = df.root_outside_screen.load(std::memory_order_relaxed);
     stats.tree_cycles = df.tree_cycles.load(std::memory_order_relaxed);
@@ -571,6 +698,14 @@ M5DFlash2Stats m5_engine_dflash2_stats(const M5Engine* eng) {
     stats.hybrid_mtp_ns = df.hybrid_mtp_ns.load(std::memory_order_relaxed);
     stats.deferred_commits = df.deferred_commits.load(std::memory_order_relaxed);
     stats.deferred_flushes = df.deferred_flushes.load(std::memory_order_relaxed);
+    stats.dmtp_cycles = df.dmtp_cycles.load(std::memory_order_relaxed);
+    stats.dmtp_t1_agree = df.dmtp_t1_agree.load(std::memory_order_relaxed);
+    stats.dmtp_t1_mtp_wins = df.dmtp_t1_mtp_wins.load(std::memory_order_relaxed);
+    stats.dmtp_t1_df2_wins = df.dmtp_t1_df2_wins.load(std::memory_order_relaxed);
+    stats.arbiter_code_mtp_cycles = df.arbiter_code_mtp_cycles.load(std::memory_order_relaxed);
+    stats.arbiter_low_yield_mtp_cycles = df.arbiter_low_yield_mtp_cycles.load(std::memory_order_relaxed);
+    stats.arbiter_probe_cycles = df.arbiter_probe_cycles.load(std::memory_order_relaxed);
+    stats.prefill_c4_bypass_chunks = df.prefill_c4_bypass_chunks.load(std::memory_order_relaxed);
     stats.cycles = df.cycles.load(std::memory_order_relaxed);
     stats.timed_proposals = df.timed_proposals.load(std::memory_order_relaxed);
     stats.proposal_gpu_ns = df.proposal_gpu_ns.load(std::memory_order_relaxed);
@@ -692,15 +827,22 @@ bool m5_df_commit(M5Engine* eng, unsigned slot, unsigned pos, unsigned row, unsi
     return true;
 }
 
-bool m5_df_draft(M5Engine* eng, unsigned slot, unsigned pos, int32_t anchor, unsigned kd,
-                 int32_t* seq, float temperature, const float* uniforms,
-                 float* q, float* inv_z, int32_t* argmax, bool tree) {
+bool m5_df_draft_dmtp(M5Engine* eng, unsigned slot, unsigned pos, int32_t anchor, unsigned kd,
+                      int32_t* seq, float temperature, const float* uniforms,
+                      float* q, float* inv_z, int32_t* argmax, bool tree,
+                      const int32_t* d_t1_mtp, M5DmtpMode dmtp_mode, const bf* mtp_hidden) {
+    if (mtp_hidden && (!m5_df_joint_head(eng) || q || d_t1_mtp || kd < 2 || kd > 7 ||
+                       dmtp_mode == M5_DMTP_OFF || dmtp_mode == M5_DMTP_INJECT)) return false;
     if (tree && (q || kd != 7)) return false;
     if (!kd || kd > MaxDepth || !seq || unsigned(anchor) >= V || !m5_df_depth(eng, slot, pos) ||
         (q && (kd > 7 || !inv_z || !argmax || !uniforms))) return false;
     if (!m5_df_flush_pending(eng, slot)) return false;
     auto& df = *eng->df;
     const auto st = eng->stream;
+    const bool seeded = (d_t1_mtp || mtp_hidden) && dmtp_mode != M5_DMTP_OFF;
+    const bool use_dmtp_seed   = seeded && !tree && kd >= 2u;
+    const bool use_dmtp_tree   = seeded && tree;
+    const bool use_dmtp_inject = (use_dmtp_seed && dmtp_mode == M5_DMTP_INJECT);
     // A solo transaction always resolves its verifier before another draft.
     // The pinned parameter record cannot be overwritten by a concurrent slot.
     DraftParams& p = *df.host_params;
@@ -712,22 +854,40 @@ bool m5_df_draft(M5Engine* eng, unsigned slot, unsigned pos, int32_t anchor, uns
     p.adaptive_fork = tree && df.adaptive_fork;
     p.seq = seq;
     p.q = q;
+    p.t1_mtp_dev = (use_dmtp_seed || use_dmtp_tree) ? d_t1_mtp : nullptr;
+    p.mtp_hidden = mtp_hidden;
+    p.dmtp_seed = use_dmtp_seed;
+    p.dmtp_tree = use_dmtp_tree;
+    p.dmtp_inject = use_dmtp_inject;
+    p.dmtp_skip_row0 = use_dmtp_seed && !mtp_hidden;
     if (q) {
         p.temperature = temperature;
         p.inv_z = inv_z;
         p.argmax = argmax;
         std::copy_n(uniforms, kd, p.u);
-        if (cudaMemsetAsync(q, 0, size_t(kd) * V * sizeof(float), st) != cudaSuccess) return false;
+        // When dmtp_seed is active, row 0 of q was already populated by native MTP-1;
+        // preserve q[0..V-1] and zero only rows 1..kd-1!
+        const size_t q_start = use_dmtp_seed ? size_t(V) : 0u;
+        const size_t q_rows  = use_dmtp_seed ? size_t(kd - 1u) : size_t(kd);
+        if (q_rows > 0u &&
+            cudaMemsetAsync(q + q_start, 0, q_rows * V * sizeof(float), st) != cudaSuccess) return false;
     }
     if (cudaMemcpyAsync(df.params, &p, sizeof(p), cudaMemcpyHostToDevice, st) != cudaSuccess) return false;
     const unsigned splits = fp8_attn_splits(pos - p.ctx.begin);
-    const unsigned head = tree || kd <= 4 ? 0 : kd <= 7 ? 1 : 2;
+    const unsigned head = head_index(kd, tree, use_dmtp_seed, mtp_hidden != nullptr);
     const auto graph = df.graphs[splits == 8 ? 0 : splits == 32 ? 1 : 2][head];
     if (df.proposal_start && cudaEventRecord(df.proposal_start, st) != cudaSuccess) return false;
     if (graph) {
         if (cudaGraphLaunch(graph, st) != cudaSuccess) return false;
         df.graph_replays.fetch_add(1, std::memory_order_relaxed);
-    } else if (!enqueue(eng, df, HeadRows[head], splits, st)) return false;
+    } else if (!enqueue(eng, df, HeadSpecs[head].rows, splits, st, HeadSpecs[head].skip_first)) return false;
     if (df.proposal_end && cudaEventRecord(df.proposal_end, st) != cudaSuccess) return false;
     return cudaPeekAtLastError() == cudaSuccess;
+}
+
+bool m5_df_draft(M5Engine* eng, unsigned slot, unsigned pos, int32_t anchor, unsigned kd,
+                 int32_t* seq, float temperature, const float* uniforms,
+                 float* q, float* inv_z, int32_t* argmax, bool tree) {
+    return m5_df_draft_dmtp(eng, slot, pos, anchor, kd, seq, temperature, uniforms,
+                            q, inv_z, argmax, tree, nullptr, M5_DMTP_OFF);
 }

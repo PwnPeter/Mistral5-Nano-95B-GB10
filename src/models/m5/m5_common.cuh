@@ -270,7 +270,7 @@ __device__ __forceinline__ void m5_ld_evict_first_256b(
 #endif
 }
 
-/* Wave 9: L2-resident (normal retention, NO L2::evict_first) 128b/256b weight loads for
+/* Wave 10: L2-resident (normal retention, NO L2::evict_first) 128b/256b weight loads for
  * L2-paired verification CTAs (WIDTH=6/8) where partner CTAs share identical weight tiles in L2. */
 __device__ __forceinline__ uint4 m5_ld_l2_normal_128b(const void* ptr)
 {

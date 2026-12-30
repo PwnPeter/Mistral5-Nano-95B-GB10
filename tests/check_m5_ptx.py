@@ -124,15 +124,25 @@ def check_linked(directory, arch, cuobjdump):
 def check_pdl(directory, cuobjdump):
     """Inspect CUDA 13.0 SM121a instruction order. This does not execute a graph."""
     families = {
-        "core": (r"k_nano_qkv_mxfp8ILj[468]E|k_linear_mxfp8_tm_smemILi[468]ELi8ELi2ELb[01]ELb[01]ELb1E", 12),
-        "prefill": (r"k_m5_mxfp8_omma_tma_128t_128x128x64I", 7),
-        "attn": (r"k_nope_mqa_verify_pair_ldm_d256ILb1ELb0E", 1),
-        "moe": (r"k_m5_ordered_routesILj[123]E", 3),
+        "core": (directory / "models" / "m5" / "kernels_core.o",
+                 r"k_nano_qkv_mxfp8ILi[468]E|k_linear_mxfp8_tm_smemILi[468]ELi8ELi2ELb[01]ELb[01]E", 12, True),
+        "core_r1": (directory / "models" / "m5" / "kernels_core.o",
+                    r"k_linear_mxfp8_tm_smemILi[3468]ELi8ELi1ELb[01]ELb[01]E", 12, True),
+        "prefill": (directory / "models" / "m5" / "kernels_prefill.o",
+                    r"k_m5_mxfp8_omma_tma_128t_128x128x64I", 7, True),
+        "attn": (directory / "models" / "m5" / "kernels_attn.o",
+                 r"k_nope_mqa_verify_pair_ldm_d256ILb1ELb0E", 1, True),
+        "moe": (directory / "models" / "m5" / "kernels_moe.o",
+                r"k_m5_ordered_routesILj[123]E", 3, True),
+        "dflash2_proj": (directory / "models" / "m5" / "m5_dflash2.o",
+                         r"project_splitkILj(?:8|16)ELj[34]ELj[24]E", 6, False),
+        "dflash2_conv": (directory / "models" / "m5" / "m5_dflash2.o",
+                         r"conv_pre8_split4E", 1, True),
     }
     opcode = re.compile(r"\b(ACQBULK|PREEXIT|LDG\.E[.\w]*|LDGSTS[.\w]*|STG\.E[.\w]*|UTMALDG\.2D|DEPBAR\.LE)\b")
-    for family, (pattern, expected) in families.items():
-        binary = directory / "models" / "m5" / f"kernels_{family}.o"
+    for family, (binary, pattern, expected, exact) in families.items():
         found = {}
+        forbidden_full = []
         # Stream cuobjdump output. Only keep the selected memory instructions.
         with subprocess.Popen([cuobjdump, "--dump-sass", str(binary)], stdout=subprocess.PIPE,
                               text=True) as proc:
@@ -140,6 +150,8 @@ def check_pdl(directory, cuobjdump):
             for line in proc.stdout:
                 if "Function : " in line:
                     name = line.partition("Function : ")[2].strip()
+                    if family == "core" and re.search(r"k_linear_mxfp8_tm_smem.*ELb[01]ELb[01]ELb1E", name):
+                        forbidden_full.append(name)
                     selected = found.setdefault(name, []) if re.search(pattern, name) else None
                 elif selected is not None:
                     op = opcode.search(line)
@@ -147,20 +159,35 @@ def check_pdl(directory, cuobjdump):
                         selected.append(op[0])
             if proc.wait():
                 raise SystemExit(f"cuobjdump failed for {binary}")
-        if len(found) != expected:
-            raise SystemExit(f"{binary} expected {expected} pipeline variants, found {len(found)}")
+        if forbidden_full:
+            raise SystemExit(f"{binary} unexpectedly instantiated excluded FULL=true tile kernels: {forbidden_full}")
+        if (exact and len(found) != expected) or (not exact and len(found) < expected):
+            raise SystemExit(f"{binary} expected {'exactly ' if exact else '>='}{expected} {family} variants, found {len(found)}")
         for name, ops in found.items():
             def require(condition, why):
                 if not condition:
                     raise SystemExit(f"{binary} {name} {why}")
 
+            if family == "dflash2_conv":
+                require("PREEXIT" in ops, "missing PDL launch_dependents")
+                sig = ops.index("PREEXIT")
+                require(any(op.startswith("STG.") for op in ops[sig + 1:]),
+                        "folded conv_pre8_split4 signal did not precede output stores")
+                continue
+
             require("ACQBULK" in ops, "missing dependency wait")
             wait = ops.index("ACQBULK")
             before, after = ops[:wait], ops[wait + 1:]
             if family == "core":
-                require(sum(".256" in op for op in before) == 2, "expected two early weight loads")
+                require(sum(".256" in op for op in before) == 2, "expected two early weight loads before ACQBULK")
                 require(not any(".128" in op for op in before) and after[:1] == ["LDG.E.128"],
                         "activation vector is missing or precedes the wait")
+                require("PREEXIT" in after, "missing PDL launch_dependents")
+            elif family == "core_r1":
+                require(sum(".256" in op for op in before) >= 1, "expected early ROWS_PER_W=1 weight load before ACQBULK")
+                require(not any(".128" in op for op in before) and any(".128" in op for op in after),
+                        "activation vector is missing or precedes the wait")
+                require("PREEXIT" in after, "missing PDL launch_dependents")
             elif family == "prefill":
                 # Predicated cache-hinted and normal forms of the same W transfer.
                 require(before == ["UTMALDG.2D"] * 2 and after[:1] == ["UTMALDG.2D"],
@@ -174,6 +201,11 @@ def check_pdl(directory, cuobjdump):
                 copies = [i for i, op in enumerate(ops) if op.startswith("LDGSTS.")]
                 require(copies and min(copies) > max(i for i, op in enumerate(ops) if op == "ACQBULK")
                         and ops.count("DEPBAR.LE") >= 3, "missing sparse K/V copy pipeline or waits")
+            elif family == "dflash2_proj":
+                require(any(".256" in op for op in before), "expected hoisted tile-0 NVFP4 weight load before ACQBULK")
+                require(not any(op.startswith("LDGSTS.") for op in before) and
+                        any(op.startswith("LDGSTS.") for op in after),
+                        "activation LDGSTS preceded ACQBULK or is missing")
             else:
                 require(not before and after[:2] == ["LDG.E", "LDG.E"], "unexpected router loads")
         print(f"PASS {family} instruction order in {len(found)} SM121a variants")

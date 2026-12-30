@@ -91,17 +91,18 @@ bool         m5_mtp_ingest_ar_decode_slots(M5Engine* eng, M5MtpModule* mtp, uint
                                            const int32_t* input_tokens);
 
 /* Run transactional single-slot speculative step (MTP-1..7 + optional Suffix fallback). */
-bool         m5_mtp_run_spec_step_slot0(M5Engine* eng,
-                                        M5MtpModule* mtp,
-                                        int32_t cur_tok,
-                                        uint32_t max_emit,
-                                        bool allow_mtp,
-                                        int32_t* out_tokens,
-                                        uint32_t* out_count,
-                                        uint64_t* out_drafted,
-                                        uint64_t* out_accepted,
-                                        const M5SamplingParams* sampling,
-                                        bool ignore_eos = false, bool allow_dflash2 = true);
+bool         m5_mtp_run_spec_step_slot(M5Engine* eng,
+                                       M5MtpModule* mtp,
+                                       uint32_t sess,
+                                       int32_t cur_tok,
+                                       uint32_t max_emit,
+                                       bool allow_mtp,
+                                       int32_t* out_tokens,
+                                       uint32_t* out_count,
+                                       uint64_t* out_drafted,
+                                       uint64_t* out_accepted,
+                                       const M5SamplingParams* sampling,
+                                       bool ignore_eos = false, bool allow_dflash2 = true);
 
 /* Run transactional batched speculative step across B slots. */
 bool         m5_mtp_run_spec_step_batch(M5Engine* eng,

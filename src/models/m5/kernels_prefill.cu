@@ -1357,8 +1357,9 @@ __global__ void __launch_bounds__(128, 2) k_m5_mxfp8_omma_tma_128t_128x128x64(
 
     const float    inv_clamp = (FUSE_RELU2 && relu2_clamp > 0.0f) ? fast_rcp_f32(relu2_clamp) : 0.0f;
     const uint64_t y_ef_pol  = ST_CS ? l2_evict_first_policy() : 0ull;
-    // The consumer can fetch its first immutable W tile during this
-    // epilogue. Its activation TMA and scale reads follow m5_pdl_wait.
+    /* Wave 10: For PACK_RELU2 (mlp_up/shared_up -> prepacked mlp_down/shared_down), signal the
+     * downstream TMA GEMM as epilogue begins so it overlaps k=0 immutable tmapW TMA loads while
+     * our stores finish (tmapX is strictly loaded AFTER m5_pdl_wait -> 100% data-race free). */
     if constexpr (PACK_RELU2) m5_pdl_signal(pdl_flags);
     const bool     vec256_ok = ((M & 15u) == 0u) && ((((uintptr_t)Y) & 31u) == 0u);
     if constexpr (PACK_RELU2) {
@@ -10334,7 +10335,8 @@ bool try_launch_linear_bf16_prefill_tc(
                                        st.encode_tma_2d_u8_64x128(tmW, W.data, W.rows, W.cols, !use_h1) &&
                                        st.encode_tma_2d_u8_64x128(tmX, d_x_e4m3, T, W.cols, true);
             if (pack_relu2_out && (!tma_ok || !st.packed_relu2_tma_ready)) return false;
-            // The producer can also be the packed wide read or ReLU2 epilogue.
+            /* Wave 10: Enable SM121a PDL chaining even for prepacked_x (88+ prefill GEMMs!)
+             * so k=0 weight TMA overlaps wide_write_pack / pack_relu2_out / rmsnorm tails. */
             const bool     chain_pdl = use_pdl && tma_ok;
             const bool     do_disc   = !prepacked_x && tma_ok && (T >= 512u) && (x_q_bytes >= (1ull << 20));
             uint32_t*      const d_bn_done = do_disc ? d_bn_done_buf : nullptr;

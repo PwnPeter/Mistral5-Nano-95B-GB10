@@ -259,6 +259,7 @@ void print_usage(const char* prog) {
         "  --dflash2-draft-len <n>  0 adaptive (default), 1..15 fixed (8..15 need Q2 greedy)\n"
         "  --dflash2-tree           Verify one greedy top-two fork in eight rows (adaptive only)\n"
         "  --dflash2-profile        Time GPU proposals with CUDA events\n"
+        "  --drafter-mode <mode>    Drafter policy: auto|dmtp|dmtp-seed|dmtp-inject|dflash2|mtp (default: auto)\n"
         "  --no-mtp                  Disable MTP speculative decoding\n"
         "  --no-mtp-adaptive         Use fixed MTP depth instead of adaptive p_hat controller\n"
         "  --no-lm-head-q2           Disable exact 2-stage Q2 greedy lm_head screening (env SPARKLES_M5_LM_HEAD_Q2=0)\n"
@@ -303,6 +304,8 @@ int main(int argc, char** argv) {
     bool steer_prefill = false;
 
     bool explicit_df_depth = false;
+    bool explicit_dmtp     = false;
+    bool force_mtp_only    = false;
     M5RuntimeOptions opts{};
     opts.max_batch     = 1u;
     opts.max_ctx       = 8192u;
@@ -404,6 +407,30 @@ int main(int argc, char** argv) {
             opts.dflash2_tree = true;
         } else if (a == "--dflash2-profile") {
             opts.dflash2_profile = true;
+        } else if (a == "--drafter-mode") {
+            if (!need_arg(val)) return 2;
+            if (val == "auto") {
+                /* default */
+            } else if (val == "dmtp" || val == "dmtp-tree" || val == "tree") {
+                opts.dmtp_mode = M5_DMTP_TREE;
+                explicit_dmtp  = true;
+            } else if (val == "dmtp-seed" || val == "seed") {
+                opts.dmtp_mode = M5_DMTP_SEED;
+                explicit_dmtp  = true;
+            } else if (val == "dmtp-inject" || val == "inject") {
+                opts.dmtp_mode = M5_DMTP_INJECT;
+                explicit_dmtp  = true;
+            } else if (val == "dflash2") {
+                opts.dmtp_mode = M5_DMTP_OFF;
+                explicit_dmtp  = true;
+            } else if (val == "mtp") {
+                force_mtp_only = true;
+                opts.dmtp_mode = M5_DMTP_OFF;
+                explicit_dmtp  = true;
+            } else {
+                std::fprintf(stderr, "Invalid --drafter-mode: %s (expected auto|dmtp|dmtp-seed|dmtp-inject|dflash2|mtp)\n", val.c_str());
+                return 2;
+            }
         } else if (a == "--dflash2-draft-len") {
             explicit_df_depth = true;
             if (!need_arg(val) || !m5_df::parse_depth(val, opts.dflash2_draft_len)) {
@@ -474,8 +501,16 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (force_mtp_only) {
+        opts.dflash2_dir.clear();
+        opts.dflash2_tree = false;
+        opts.dflash2_draft_len = 0u;
+        opts.dflash2_profile = false;
+    }
+    opts.dmtp_mode_explicit = explicit_dmtp;
     std::string option_error;
     if (!m5_df::apply_depth_override(opts, explicit_df_depth, option_error) ||
+        !m5_df::apply_dmtp_override(opts, explicit_dmtp, option_error) ||
         !m5_df::validate_options(opts, option_error)) {
         std::fprintf(stderr, "%s\n", option_error.c_str());
         return 2;

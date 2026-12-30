@@ -2897,9 +2897,13 @@ struct SparklesScheduler::Impl {
     bool can_run_decoupled_spec_decode(uint32_t n_decoding) const {
         if (n_decoding == 0u || !caps.has_speculation) return false;
         if (n_decoding == 1u) {
-            if (slots[0].state == SlotState::DECODING && slots[0].req &&
-                !slots[0].req->handle->cancelled.load(std::memory_order_acquire)) {
-                const Slot& sl = slots[0];
+            const uint32_t solo_slots = caps.has_any_slot_spec ? max_batch : 1u;
+            for (uint32_t s = 0u; s < solo_slots; ++s) {
+                const Slot& sl = slots[s];
+                if (sl.state != SlotState::DECODING || !sl.req ||
+                    sl.req->handle->cancelled.load(std::memory_order_acquire)) {
+                    continue;
+                }
                 const ActiveRequest& ar = *sl.req;
                 const bool can_spec = !ar.constrained_session && (sl.mtp_valid || sl.df_valid || caps.has_suffix_spec);
                 if (can_spec && ar.generated_count < ar.spec.max_tokens && sl.pos + 1u < max_ctx &&
@@ -2987,9 +2991,22 @@ struct SparklesScheduler::Impl {
         return false;
     }
 
+    /* Count active (PREFILLING + DECODING) slots so multi-slot backends can bypass
+     * single-slot-only prefill tap commits during C4/C8 serving. */
+    uint32_t count_active_slots() const {
+        uint32_t n = 0u;
+        for (uint32_t s = 0u; s < max_batch; ++s) {
+            if (slots[s].state == SlotState::PREFILLING || slots[s].state == SlotState::DECODING) {
+                ++n;
+            }
+        }
+        return n;
+    }
+
     /* Run ONE chunked prefill slice for slot sl (with adaptive solo vs backlog-aware mixed quantum) */
     bool run_prefill_slice(Slot& sl, uint32_t active_decodes) {
         if (!sl.req || sl.state != SlotState::PREFILLING) return false;
+        backend->set_active_slots(count_active_slots());
         ActiveRequest& ar = *sl.req;
 
         if (ar.handle->cancelled.load(std::memory_order_acquire)) {
@@ -3463,6 +3480,7 @@ struct SparklesScheduler::Impl {
             apply_slot_vocab_mask(sl, we.comp_tok);
         }
 
+        backend->set_active_slots(count_active_slots());
         backend->set_decode_think_phase(false, -1);
         if (!backend->prefill_ragged_chunks(W, items.data(), first_toks.data())) {
             backend->sync_stream();
@@ -3692,6 +3710,7 @@ struct SparklesScheduler::Impl {
             apply_slot_vocab_mask(sl, true);
         }
 
+        backend->set_active_slots(count_active_slots());
         backend->set_decode_think_phase(false, -1);
         if (!backend->prefill_ragged_chunks(W_tot, items.data(), out_toks.data())) {
             backend->sync_stream();
@@ -3785,6 +3804,11 @@ struct SparklesScheduler::Impl {
 
         const uint32_t B = (uint32_t)active_slots.size();
 
+        // A single decoder may still share the GPU with prefills, or be
+        // draining after the other slots finished since the last prefill.
+        if (caps.mtp_uses_dflash2 && B == 1u)
+            backend->set_active_slots(any_prefilling ? count_active_slots() : B);
+
         /* Isolated logprob decode path: any slot requesting per-token generation logprobs runs
          * single-slot decode_slot_logprob (never speculatively drafted or batched). */
         int32_t lp_decode_slot = -1;
@@ -3855,12 +3879,13 @@ struct SparklesScheduler::Impl {
             return true;
         }
 
-        /* Fast Path A: Single-user lossless speculative decode on slot 0 (MTP / block spec / SuffixIndex).
+        /* Fast Path A: Single-user lossless speculative decode (MTP / block spec / SuffixIndex) on slot 0,
+         * or on any slot when the backend supports it (e.g. the last survivor of a C4/C8 batch).
          * Supports BOTH greedy (T <= 0) AND exact stochastic rejection sampling (T > 0)! */
-        if (B == 1u && active_slots[0] == 0u &&
+        if (B == 1u && (active_slots[0] == 0u || caps.has_any_slot_spec) &&
             ((!any_prefilling && !any_waiting) || allow_slot0_spec) &&
             caps.has_speculation) {
-            Slot& sl = slots[0];
+            Slot& sl = slots[active_slots[0]];
             ActiveRequest& ar = *sl.req;
             const bool can_spec = !ar.constrained_session && (sl.mtp_valid || sl.df_valid || caps.has_suffix_spec);
             const uint32_t think_rem = thinking_tokens_remaining(ar);
@@ -3873,10 +3898,9 @@ struct SparklesScheduler::Impl {
                     const uint32_t pos_before = sl.pos;
                     std::vector<int32_t> emitted;
                     uint64_t step_drafted = 0ull, step_accepted = 0ull;
-                    const uint32_t s0 = 0u;
                     const bool used_block_spec  = (sl.df_valid && caps.has_block_spec);
                     const bool used_suffix_spec = (!used_block_spec && caps.has_suffix_spec &&
-                                                   backend->suffix_batch_has_match(1u, &s0));
+                                                   backend->suffix_batch_has_match(1u, &sl.slot_id));
                     const bool ran_df           = used_block_spec || used_suffix_spec;
                     const bool used_solo_mtp    = (!ran_df && sl.mtp_valid && caps.has_mtp);
                     apply_slot_steering(sl);
@@ -3887,8 +3911,8 @@ struct SparklesScheduler::Impl {
                             ? cfg.think_close_id
                             : -1;
                     backend->set_decode_think_phase(step_in_think, spec_stop_tok);
-                    if (!backend->spec_step_slot0_ex(
-                            ar.cur_token, rem_emit, sl.mtp_valid, sl.df_valid, emitted,
+                    if (!backend->spec_step_slot_ex(
+                            sl.slot_id, ar.cur_token, rem_emit, sl.mtp_valid, sl.df_valid, emitted,
                             &step_drafted, &step_accepted, &ar.sampling, ar.spec.ignore_eos)) {
                         backend->sync_stream();
                         finish_slot_request(sl, "error", false);
@@ -3901,16 +3925,16 @@ struct SparklesScheduler::Impl {
                         const uint32_t trunc_len = find_think_close_trunc_len(
                             ar, emitted.data(), (uint32_t)emitted.size());
                         if (trunc_len < emitted.size() &&
-                            backend->rewind_slot_to_pos(0u, pos_before + trunc_len)) {
+                            backend->rewind_slot_to_pos(sl.slot_id, pos_before + trunc_len)) {
                             const uint64_t dropped = (uint64_t)(emitted.size() - trunc_len);
                             emitted.resize(trunc_len);
                             step_accepted = (step_accepted > dropped) ? (step_accepted - dropped) : 0ull;
                         }
                     }
-                    const uint32_t new_pos = backend->session_pos(0u);
+                    const uint32_t new_pos = backend->session_pos(sl.slot_id);
                     if (ran_df) {
                         sl.mtp_valid = sl.mtp_valid && caps.has_batch_mtp &&
-                                       (new_pos > 0u) && (backend->mtp_slot_pos(0u) == new_pos - 1u);
+                                       (new_pos > 0u) && (backend->mtp_slot_pos(sl.slot_id) == new_pos - 1u);
                     }
                     const uint32_t consumed = (new_pos > pos_before) ? (new_pos - pos_before) : 0u;
                     /* Record exact consumed input tokens [cur_token, emitted[0..consumed-2]] into live_tokens */

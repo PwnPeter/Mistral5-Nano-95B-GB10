@@ -2726,7 +2726,8 @@ __global__ void __launch_bounds__(WARPS * 32) k_idx_wk_w_bf16_tm(
     uint32_t T, uint32_t rows_k, uint32_t rows_w, uint32_t cols)
 {
     if constexpr (TILED) {
-        // The two x neighbors read the same BF16 weight tile.
+        // Wave 10: Partner token halves share blockIdx.x (dim3(2, row_tiles)) so both halves
+        // co-schedule back-to-back and reuse BF16 W_k/W_w lines in GB10's 24 MiB L2.
         const uint32_t first = blockIdx.x * NT;
         X   += size_t(first) * cols;
         Y_k += size_t(first) * rows_k;
@@ -3277,7 +3278,7 @@ __global__ void __launch_bounds__(WARPS * 32) k_linear_mxfp8_t1(
  *   - 256-bit POL2 weight loads (no L2::256B overfetch), cached scales, REG <= 64 (48 for R=1), 0 spills!
  *   - Caller guarantees T % NT == 0, rows % ROWS_PER_W == 0, cols % 32 == 0, 32B-aligned W & 16B-aligned X,
  *     and m5_tm_smem_idx32_ok(rows, cols, T) (32-bit element indexing). */
-template <int WIDTH, int WARPS, int ROWS_PER_W, bool IS_LM_HEAD, bool FUSE_RELU2, bool FULL>
+template <int WIDTH, int WARPS, int ROWS_PER_W, bool IS_LM_HEAD, bool FUSE_RELU2>
 __device__ __forceinline__ void linear_mxfp8_tm_tile(
     uint32_t tile, uint32_t group,
     const __nv_bfloat16* __restrict__ X,
@@ -3288,12 +3289,14 @@ __device__ __forceinline__ void linear_mxfp8_tm_tile(
     bool accumulate,
     float relu2_clamp)
 {
-    // Two neighboring blocks share a weight tile through L2. Give
-    // Linear6 two complete triples, avoiding a second matrix traversal.
-    // A complete Nano tile covers 16 weight rows and 1,024 K elements.
-    static_assert(!FULL || ((WIDTH == 4 || WIDTH == 6 || WIDTH == 8) &&
-                            WARPS == 8 && ROWS_PER_W == 2));
+    // Wave 10/12: Paired WIDTH=6/8 CTAs share identical weight tiles in GB10's 24 MiB L2,
+    // so use normal L2 retention (m5_ld_l2_normal_256b) instead of L2::evict_first.
+    // Overlap immutable 256-bit weight loads with upstream PDL epilogue & X staging for BOTH
+    // ROWS_PER_W=2 (WIDTH in {4,6,8}) and ROWS_PER_W=1 (WIDTH>=3: gdp_out/fc1_latent/fc2_latent)
+    // WITHOUT FULL=true template specialization; keep bounds guards & delay W_scale until after
+    // X staging so every variant stays <= 64 registers with 0 spills!
     constexpr bool PAIRED = WIDTH == 6 || WIDTH == 8;
+    constexpr bool EARLY_W = (WIDTH >= 4 && ROWS_PER_W == 2) || (ROWS_PER_W == 1 && WIDTH >= 3);
     constexpr int NT = PAIRED ? WIDTH / 2 : WIDTH;
     constexpr uint32_t K_TILE_BLKS = 32u;
     constexpr uint32_t STRIDE      = 36u; /* 32 + 4 pad floats = 144B -> 0 LDS.128 bank conflicts */
@@ -3303,7 +3306,7 @@ __device__ __forceinline__ void linear_mxfp8_tm_tile(
     const uint32_t lane    = threadIdx.x & 31u;
     const uint32_t row0    = (tile * (uint32_t)WARPS + warp_id) * (uint32_t)ROWS_PER_W;
     const uint32_t t0      = group * (uint32_t)NT;
-    const bool     active  = FULL || (row0 + (uint32_t)ROWS_PER_W <= rows && t0 + (uint32_t)NT <= T);
+    const bool     active  = (row0 + (uint32_t)ROWS_PER_W <= rows && t0 + (uint32_t)NT <= T);
 
     const uint32_t n_blocks = cols >> 5;
     const uint32_t vec_cols = cols >> 3;
@@ -3331,28 +3334,27 @@ __device__ __forceinline__ void linear_mxfp8_tm_tile(
     const uint32_t tk = threadIdx.x / THREADS_PER_TOK;
     const uint32_t lt = threadIdx.x & (THREADS_PER_TOK - 1u);
 
-    if constexpr (!FULL) m5_pdl_wait();
+    if constexpr (!EARLY_W) m5_pdl_wait();
 
     for (uint32_t blk0 = 0u; blk0 < n_blocks; blk0 += K_TILE_BLKS) {
-        // Issue both 256-bit weight loads before staging X. Only immutable W
-        // and its scales are independent of the preceding grid. Keep the
-        // first coherent activation load after the fenced PDL wait.
+        const uint32_t tile_blks = (n_blocks - blk0 < K_TILE_BLKS) ? (n_blocks - blk0) : K_TILE_BLKS;
+        // Issue immutable 256-bit weight loads BEFORE ACQBULK (blk0 == 0) and BEFORE staging
+        // s_x + __syncthreads(), overlapping DRAM fetch with upstream PDL epilogue & X staging.
+        // Keep coherent X loads strictly after ACQBULK and delay W_scale until after X staging
+        // so the four-row tile stays at 64 registers with 0 spills.
         uint4 early_a[ROWS_PER_W], early_b[ROWS_PER_W];
-        float early_sc[ROWS_PER_W];
-        if constexpr (FULL) {
-            #pragma unroll
-            for (int r = 0; r < ROWS_PER_W; ++r) {
-                const uint32_t idx = w_idx0 + (uint32_t)r * cols + ((blk0 + lane) << 5);
-                load_weight(idx, early_a[r], early_b[r]);
-                early_sc[r] = ue8m0_to_f32(W_scale[idx >> 5]);
+        if constexpr (EARLY_W) {
+            if (active && lane < tile_blks) {
+                #pragma unroll
+                for (int r = 0; r < ROWS_PER_W; ++r) {
+                    const uint32_t idx = w_idx0 + (uint32_t)r * cols + ((blk0 + lane) << 5);
+                    load_weight(idx, early_a[r], early_b[r]);
+                }
             }
             if (blk0 == 0u) m5_pdl_wait_fenced((uint32_t)(cols == 0xFFFFFFFFu));
         }
-        const uint32_t tile_blks = FULL ? K_TILE_BLKS : min(n_blocks - blk0, K_TILE_BLKS);
         const uint32_t blk_u4    = tile_blks << 2;
-        // Six-row pairs use three 64-thread groups. The fourth helps
-        // compute weights, but must never stage a fourth activation.
-        if (tk < (uint32_t)NT && (FULL || t0 + (uint32_t)NT <= T)) {
+        if (tk < (uint32_t)NT && t0 + (uint32_t)NT <= T) {
             for (uint32_t u = lt; u < blk_u4; u += THREADS_PER_TOK) {
                 const uint32_t b = u >> 2;
                 const uint32_t q = u & 3u;
@@ -3374,18 +3376,15 @@ __device__ __forceinline__ void linear_mxfp8_tm_tile(
             for (int r = 0; r < ROWS_PER_W; ++r) {
                 const uint32_t w_idx = w_idx0 + (uint32_t)r * cols + (blk << 5);
                 uint4 wa, wb;
-                float sc;
-                if constexpr (FULL) {
+                if constexpr (EARLY_W) {
                     wa = early_a[r];
                     wb = early_b[r];
-                    sc = early_sc[r];
                 } else {
                     load_weight(w_idx, wa, wb);
-                    sc = ue8m0_to_f32(W_scale[w_idx >> 5]);
                 }
-                // Do not keep a whole 3 x 32 activation panel live across
-                // the two rows. A compiler fence costs no CTA barrier.
-                if constexpr (FULL && WIDTH == 6) {
+                // Delaying scales until after X staging keeps the four-row tile at 64 registers.
+                const float sc = ue8m0_to_f32(W_scale[w_idx >> 5]);
+                if constexpr (WIDTH == 6 && ROWS_PER_W == 2) {
                     if (r != 0) asm volatile("" ::: "memory");
                 }
                 if constexpr (NT == 4) {
@@ -3433,7 +3432,6 @@ __device__ __forceinline__ void linear_mxfp8_tm_tile(
                 }
             }
         }
-        // No warp will overwrite the final shared panel.
         if (blk0 + K_TILE_BLKS < n_blocks) __syncthreads();
     }
 
@@ -3454,7 +3452,7 @@ __device__ __forceinline__ void linear_mxfp8_tm_tile(
     }
 }
 
-template <int WIDTH, int WARPS, int ROWS_PER_W, bool IS_LM_HEAD, bool FUSE_RELU2 = false, bool FULL = false>
+template <int WIDTH, int WARPS, int ROWS_PER_W, bool IS_LM_HEAD, bool FUSE_RELU2 = false>
 __global__ void __launch_bounds__(WARPS * 32, (ROWS_PER_W == 1 && WIDTH == 2 ? 5 : 4)) k_linear_mxfp8_tm_smem(
     const __nv_bfloat16* __restrict__ X,
     const uint8_t* __restrict__ W,
@@ -3464,42 +3462,40 @@ __global__ void __launch_bounds__(WARPS * 32, (ROWS_PER_W == 1 && WIDTH == 2 ? 5
     bool accumulate,
     float relu2_clamp = 0.0f)
 {
-    constexpr bool group_first = FULL || WIDTH == 6 || WIDTH == 8;
-    linear_mxfp8_tm_tile<WIDTH, WARPS, ROWS_PER_W, IS_LM_HEAD, FUSE_RELU2, FULL>(
-        group_first ? blockIdx.y : blockIdx.x, group_first ? blockIdx.x : blockIdx.y,
+    constexpr bool PAIRED = WIDTH == 6 || WIDTH == 8;
+    linear_mxfp8_tm_tile<WIDTH, WARPS, ROWS_PER_W, IS_LM_HEAD, FUSE_RELU2>(
+        PAIRED ? blockIdx.y : blockIdx.x, PAIRED ? blockIdx.x : blockIdx.y,
         X, W, W_scale, Y_raw, T, rows, cols, accumulate, relu2_clamp);
 }
 
-// The three native weights and destination buffers need no concatenation.
-// A token group covers 288 tiles (256 Q, 16 K, 16 V). Width two uses
-// twice as many half-size tiles to keep register pressure bounded.
-// Keep adjacent groups on the same weight tile for six/eight-row verification.
+// Wave 10/12: Grouped Nano Q/K/V MXFP8 grid with guarded pre-ACQBULK weight hoisting
+// (eliminates 16 launches + 16 tiny K/V tail waves per decode/verify pass; single-tile widths 1..4
+// stream with L2::evict_first while paired widths 6/8 retain shared QKV weights in GB10's 24 MiB L2).
 struct NanoProjection {
     const uint8_t* w;
     const uint8_t* scale;
     __nv_bfloat16* out;
 };
 
-template<unsigned N>
+template<int WIDTH>
 __global__ void __launch_bounds__(256, 4) k_nano_qkv_mxfp8(
     const __nv_bfloat16* x, NanoProjection q, NanoProjection k, NanoProjection v,
     uint32_t rows, uint32_t cols)
 {
-    constexpr unsigned R = N == 2 ? 1 : 2;
-    constexpr unsigned nq = 4096 / (8 * R), nk = 256 / (8 * R);
+    constexpr unsigned R = (WIDTH == 2) ? 1u : 2u;
+    constexpr unsigned nq = 4096u / (8u * R), nk = 256u / (8u * R);
     const unsigned y = blockIdx.y;
-    const NanoProjection p = y < nq ? q : y < nq + nk ? k : v;
+    const NanoProjection p = y < nq ? q : (y < nq + nk ? k : v);
     const unsigned tile = y < nq ? y : (y - nq) % nk;
-    const unsigned features = y < nq ? 4096 : 256;
-    if constexpr (N == 1) {
+    const unsigned features = y < nq ? 4096u : 256u;
+    if constexpr (WIDTH == 1) {
         linear_mxfp8_t1_tile<8, 2, false, false>(
             tile, x, p.w, p.scale, p.out, features, cols, false, 0.f);
     } else {
-        linear_mxfp8_tm_tile<N, 8, R, false, false, (N >= 4)>(
+        linear_mxfp8_tm_tile<WIDTH, 8, R, false, false>(
             tile, blockIdx.x, x, p.w, p.scale, p.out, rows, features, cols, false, 0.f);
     }
 }
-
 
 template <int T_TILE, bool IS_LM_HEAD, bool FUSE_RELU2 = false>
 __global__ void __launch_bounds__(128) k_linear_mxfp8_tm(
@@ -4708,9 +4704,10 @@ inline void launch_mxfp8_hmma_batched(
     const bool aligned_k128 = ((cols & 127u) == 0u) && ((((uintptr_t)W) & 31u) == 0u)
                            && ((((uintptr_t)W_scale) & 3u) == 0u);
     if constexpr (!IS_LM_HEAD) {
-        /* Tiny-M MXFP8 projections (e.g. k_proj/v_proj 256x3072 = 0.81 MB):
-         * M_TILE=16, WARPS_K=4 + N_TILE=8 (gy=(T+7)/8) with L2-cached W saturates all 48 SMs (64 CTAs vs 8 CTAs!). */
-        if (rows <= 512u && ((cols & 255u) == 0u)) {
+        /* Tiny/narrow-M MXFP8 projections (k_proj/v_proj 256x3072 AND all 28 fc1_latent 768x3072):
+         * M_TILE=16, WARPS_K=4 with L2-cached W saturates all 48 GB10 SMs (48 CTAs vs 24 CTAs
+         * for fc1_latent at T=8/12/16, eliminating 50% idle SMs on 100K C4 & C8!). */
+        if (rows <= 768u && ((cols & 255u) == 0u)) {
             const uint32_t gx = (rows + 15u) / 16u;
             if (rows <= 256u || T <= 8u) {
                 const uint32_t gy = (T + 7u) / 8u;
@@ -4723,11 +4720,11 @@ inline void launch_mxfp8_hmma_batched(
             }
             return;
         }
-        /* Medium-M MXFP8 projections (e.g. shared_up 4096x3072, q_proj 4096x3072, shared_down 3072x4096,
-         * o_proj 3072x4096, gdp_out 3072x1536): 256-bit (2,2) K_CTA=256 avoids wave quantization at M=4096
-         * and boosts shared_down T=16 by +20%! Allowed for IS_LM_HEAD=true too (LM head has rows >> 4608). */
+        /* Medium-M MXFP8 projections (shared_up 4096x3072, q_proj 4096x3072, shared_down 3072x4096,
+         * o_proj 3072x4096, gdp_out 3072x1536, AND all 28 fc2_latent 3072x768): 256-bit (2,2) K_CTA=256
+         * with pre-ACQBULK PDL hoisting avoids wave quantization and accelerates 100K C4 & C8! */
     }
-    if (rows <= 4608u && aligned_k128 && ((cols & 255u) == 0u) && (rows >= 3072u && cols >= 1536u)) {
+    if (rows <= 4608u && aligned_k128 && ((cols & 255u) == 0u) && (rows >= 3072u && cols >= 768u)) {
         const uint32_t gx = (rows + 31u) / 32u;
         if (T <= 8u) {
             m5_launch_pdl(k_linear_mxfp8_hmma_k128<8, 2, 2, IS_LM_HEAD, false, FUSE_RELU2>, dim3(gx, 1u), block, 0, stream,
@@ -9299,73 +9296,50 @@ bool m5_set_tree_pair_tiles(bool enabled) {
     return std::exchange(m5_tree_pair_tiles(), enabled);
 }
 
-static bool& m5_full_tm_tiles() {
-    static thread_local bool enabled = [] {
-        const char* v = std::getenv("SPARKLES_M5_FULL_TM_TILES");
-        return !v || !*v || (std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 &&
-                             std::strcmp(v, "FALSE") != 0 && std::strcmp(v, "off") != 0);
-    }();
-    return enabled;
-}
-
-bool m5_set_full_tm_tiles(bool enabled) {
-    return std::exchange(m5_full_tm_tiles(), enabled);
-}
-
-// Caller already checked vector alignment, two-row dispatch and 32-bit
-// indexing. A single group of four covers MTP. Two adjacent groups cover
-// the linear/tree verifier in the same weight order as the general kernel.
-template <bool FP32, bool FUSE_RELU2 = false>
-static bool try_launch_full_mxfp8(const __nv_bfloat16* X, const M5LinearWeight& W,
-                                  void* Y, uint32_t T, bool accumulate, float clamp,
-                                  cudaStream_t stream) {
-    if ((T != 4u && T != 6u && T != 8u) || W.rows % 16u || W.cols % 1024u || W.rows / 16u > 65535u ||
-        (T > 4u && (!m5_tree_verify || !m5_tree_pair_tiles())) || !m5_full_tm_tiles()) return false;
-    auto* kernel = T == 4u ? k_linear_mxfp8_tm_smem<4, 8, 2, FP32, FUSE_RELU2, true>
-                 : T == 6u ? k_linear_mxfp8_tm_smem<6, 8, 2, FP32, FUSE_RELU2, true>
-                           : k_linear_mxfp8_tm_smem<8, 8, 2, FP32, FUSE_RELU2, true>;
-    m5_launch_pdl(kernel, dim3(T == 4u ? 1u : 2u, W.rows / 16u), dim3(256u), 0, stream,
-                  X, static_cast<const uint8_t*>(W.data), W.scale, Y, T, W.rows, W.cols, accumulate, clamp);
-    return true;
-}
-
 bool try_launch_nano_qkv_mxfp8(const __nv_bfloat16* x,
                                 const M5LinearWeight& q, const M5LinearWeight& k, const M5LinearWeight& v,
                                 __nv_bfloat16* yq, __nv_bfloat16* yk, __nv_bfloat16* yv,
                                 uint32_t T, cudaStream_t stream)
 {
     static const bool enabled = [] {
-        const char* v = std::getenv("SPARKLES_M5_GROUP_QKV");
-        return !v || std::strcmp(v, "0") != 0;
+        const char* env = std::getenv("SPARKLES_M5_GROUP_QKV");
+        return !env || std::strcmp(env, "0") != 0;
     }();
-    if (!enabled || !T || T > 8 || !x || !yq || !yk || !yv ||
-        ((uintptr_t)x & 15u) || !m5_full_tm_tiles() ||
-        (T > 4 && (!m5_tree_verify || !m5_tree_pair_tiles()))) return false;
+    if (!enabled || !T || T > 8u || !x || !yq || !yk || !yv ||
+        ((uintptr_t)x & 15u) ||
+        (T > 4u && (!m5_tree_verify || !m5_tree_pair_tiles()))) return false;
     auto valid = [](const M5LinearWeight& w, unsigned rows) {
         return w.format == M5_WEIGHT_MXFP8 && w.data && w.scale &&
                w.rows == rows && w.cols == M5NanoSpec::H && !((uintptr_t)w.data & 31u);
     };
-    if (!valid(q, 4096) || !valid(k, 256) || !valid(v, 256)) return false;
+    if (!valid(q, 4096u) || !valid(k, 256u) || !valid(v, 256u)) return false;
     auto launch = [&](unsigned t, unsigned count) {
         const NanoProjection a{static_cast<const uint8_t*>(q.data), q.scale, yq + t * q.rows};
         const NanoProjection b{static_cast<const uint8_t*>(k.data), k.scale, yk + t * k.rows};
         const NanoProjection c{static_cast<const uint8_t*>(v.data), v.scale, yv + t * v.rows};
-        const unsigned n = count <= 4 ? count : count / 2;
-        const auto kernel = count == 8 ? k_nano_qkv_mxfp8<8> : count == 6 ? k_nano_qkv_mxfp8<6>
-                          : n == 4 ? k_nano_qkv_mxfp8<4> : n == 3 ? k_nano_qkv_mxfp8<3>
-                          : n == 2 ? k_nano_qkv_mxfp8<2> : k_nano_qkv_mxfp8<1>;
-        m5_launch_pdl(kernel, dim3(count / n, n == 2 ? 576 : 288), dim3(256), 0, stream,
+        const unsigned groups = (count > 4u) ? 2u : 1u;
+        const unsigned tiles  = (count == 2u) ? 576u : 288u;
+        const auto kernel = (count == 8u) ? k_nano_qkv_mxfp8<8>
+                          : (count == 6u) ? k_nano_qkv_mxfp8<6>
+                          : (count == 4u) ? k_nano_qkv_mxfp8<4>
+                          : (count == 3u) ? k_nano_qkv_mxfp8<3>
+                          : (count == 2u) ? k_nano_qkv_mxfp8<2>
+                                          : k_nano_qkv_mxfp8<1>;
+        m5_launch_pdl(kernel, dim3(groups, tiles), dim3(256u), 0, stream,
                       x + t * q.cols, a, b, c, count, q.cols);
     };
-    if (T == 5 || T == 7) {
-        launch(0, 4);
-        launch(4, T - 4);
+    if (T == 5u || T == 7u) {
+        launch(0u, 4u);
+        launch(4u, T - 4u);
     } else {
-        launch(0, T);
+        launch(0u, T);
     }
     return true;
 }
 
+// The usual grid.y=2 traverses a complete weight matrix between consumers.
+// Interleave each pair so its second access can still hit L2, including for
+// matrices much larger than L2. Both CTAs use the same NT=4 dot products.
 static bool m5_single_read_t8_enabled() {
     static const bool enabled = [] {
         const char* v = std::getenv("SPARKLES_M5_SINGLE_READ_T8");
@@ -9552,8 +9526,6 @@ inline void launch_linear_bf16_impl(
                 const bool use_r2 = (W.rows & 1u) == 0u && W.rows >= 3072u && W.cols >= 3072u;
                 const uint32_t grid_x_4 = (W.rows + 3u) / 4u;
                 const bool aligned_tm = aligned_mxfp8 && m5_tm_smem_idx32_ok(W.rows, W.cols, T); /* 32-bit index guard */
-                if (aligned_tm && use_r2 && try_launch_full_mxfp8<false, FUSE_RELU2>(
-                        X, W, Y, T, accumulate, relu2_clamp, stream)) return;
                 if (tree && aligned_tm && try_launch_tree_mxfp8<false, FUSE_RELU2>(
                         X, W, Y, T, use_r2, accumulate, relu2_clamp, stream)) return;
                 if (aligned_tm && (T & 3u) == 0u && use_r2) {
@@ -9908,8 +9880,6 @@ bool try_launch_linear_fp32_out(
                 const bool use_r2 = (W.rows & 1u) == 0u && W.rows >= 3072u && W.cols >= 3072u;
                 const uint32_t grid_x_4 = (W.rows + 3u) / 4u;
                 const bool aligned_tm = aligned_mxfp8 && m5_tm_smem_idx32_ok(W.rows, W.cols, T); /* 32-bit index guard */
-                if (aligned_tm && use_r2 && try_launch_full_mxfp8<true>(
-                        X, W, Y_f32, T, false, 0.f, stream)) return true;
                 if (tree && aligned_tm && try_launch_tree_mxfp8<true>(
                         X, W, Y_f32, T, use_r2, false, 0.f, stream)) return true;
                 if (aligned_tm && (T & 3u) == 0u && use_r2) {

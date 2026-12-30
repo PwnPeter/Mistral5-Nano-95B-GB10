@@ -12086,26 +12086,36 @@ k_nope_mqa_verify_pair_ldm_d256(
             }
             cp_async_commit();
         };
-        auto stage_pair = [&](uint32_t bank) {
+        auto prefetch_v = [&](uint32_t bank) {
+            const int32_t pp_l = s_pp[bank][lr];
+            if (pp_l >= 0) {
+                const uint64_t us = (uint64_t)(uint32_t)pp_l;
+                if (both_sparse) {
+                    v0_r = m5_pdl_ld_u4_evict_pipe(&v_pool_u4[us * 16ull + (lc8 << 1) + 0u], l2_ev_kv);
+                    v1_r = m5_pdl_ld_u4_evict_pipe(&v_pool_u4[us * 16ull + (lc8 << 1) + 1u], l2_ev_kv);
+                } else {
+                    v0_r = m5_pdl_ld_u4_pipe(&v_pool_u4[us * 16ull + (lc8 << 1) + 0u]);
+                    v1_r = m5_pdl_ld_u4_pipe(&v_pool_u4[us * 16ull + (lc8 << 1) + 1u]);
+                }
+            } else {
+                v0_r = make_uint4(0u, 0u, 0u, 0u);
+                v1_r = make_uint4(0u, 0u, 0u, 0u);
+            }
+        };
+        auto stage_k_and_scales = [&](uint32_t bank) {
             const int32_t pp_l = s_pp[bank][lr];
             if (pp_l >= 0) {
                 const uint64_t us = (uint64_t)(uint32_t)pp_l;
                 if (both_sparse) {
                     s_kv[lr][sw0] = m5_pdl_ld_u4_evict_pipe(&k_pool_u4[us * 16ull + (lc8 << 1) + 0u], l2_ev_kv);
                     s_kv[lr][sw1] = m5_pdl_ld_u4_evict_pipe(&k_pool_u4[us * 16ull + (lc8 << 1) + 1u], l2_ev_kv);
-                    v0_r = m5_pdl_ld_u4_evict_pipe(&v_pool_u4[us * 16ull + (lc8 << 1) + 0u], l2_ev_kv);
-                    v1_r = m5_pdl_ld_u4_evict_pipe(&v_pool_u4[us * 16ull + (lc8 << 1) + 1u], l2_ev_kv);
                 } else {
                     s_kv[lr][sw0] = m5_pdl_ld_u4_pipe(&k_pool_u4[us * 16ull + (lc8 << 1) + 0u]);
                     s_kv[lr][sw1] = m5_pdl_ld_u4_pipe(&k_pool_u4[us * 16ull + (lc8 << 1) + 1u]);
-                    v0_r = m5_pdl_ld_u4_pipe(&v_pool_u4[us * 16ull + (lc8 << 1) + 0u]);
-                    v1_r = m5_pdl_ld_u4_pipe(&v_pool_u4[us * 16ull + (lc8 << 1) + 1u]);
                 }
             } else {
                 s_kv[lr][sw0] = make_uint4(0u, 0u, 0u, 0u);
                 s_kv[lr][sw1] = make_uint4(0u, 0u, 0u, 0u);
-                v0_r = make_uint4(0u, 0u, 0u, 0u);
-                v1_r = make_uint4(0u, 0u, 0u, 0u);
             }
             if (tid < 32u) {
                 const int32_t pps = s_pp[bank][scr];
@@ -12122,9 +12132,12 @@ k_nope_mqa_verify_pair_ldm_d256(
         if (s_tile_cnt[0] > 0u) {
             if constexpr (single) {
                 stage_async(0, false);
+                // Resolve the next sparse IDs and physical pages while K is in flight.
+                fill_tile_meta(1u);
                 cp_async_wait_all();
             } else {
-                stage_pair(0);
+                prefetch_v(0);
+                stage_k_and_scales(0);
             }
             __syncthreads();
         }
@@ -12209,14 +12222,22 @@ k_nope_mqa_verify_pair_ldm_d256(
                 __syncthreads();
                 s_kv[lr][sw0] = v0_r;
                 s_kv[lr][sw1] = v1_r;
+                fill_tile_meta(nstg);
             }
-            fill_tile_meta(nstg);
             // Publish V and the next page IDs, and retire all K readers
             // before starting the next K copy during the current PV MMA.
             if constexpr (single) cp_async_wait_all();
             __syncthreads();
-            if constexpr (single) {
-                if (s_tile_cnt[nstg]) stage_async(nstg, false);
+            if (s_tile_cnt[nstg]) {
+                if constexpr (single) {
+                    stage_async(nstg, false);
+                    // QK has retired this metadata bank. PV still owns its V scales.
+                    fill_tile_meta(stg);
+                } else {
+                    // The shared panel holds V until PV finishes. Reuse its
+                    // now-free registers to fetch the following tile.
+                    prefetch_v(nstg);
+                }
             }
 
             if (w_act) {
@@ -12277,7 +12298,7 @@ k_nope_mqa_verify_pair_ldm_d256(
                     cp_async_wait_all();
                 } else {
                     __syncthreads();
-                    stage_pair(nstg);
+                    stage_k_and_scales(nstg);
                 }
                 // V cannot be overwritten until all warps have consumed it.
                 __syncthreads();

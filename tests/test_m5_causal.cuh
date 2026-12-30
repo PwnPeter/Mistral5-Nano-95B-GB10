@@ -130,6 +130,30 @@ static int compare(bool time_projection = false) {
             CHECK(vs.upload(), "restore scales");
         }
     }
+    {
+        // Relocate an identical sparse list to the last 4096 positions of a
+        // 100K context. Only referenced pages have a physical allocation.
+        constexpr unsigned shift = 96000, late_pages = shift/16 + pages;
+        Buffer<int32_t> late(late_pages);
+        std::fill(late.host.begin(), late.host.end(), -1);
+        std::copy(pt.host.begin(), pt.host.end(), late.host.begin()+shift/16);
+        CHECK(late.upload(), "sparse 100K page table");
+        constexpr int valid[T] = {1, 15, 16, 17, 31, 32, 33, int(top)};
+        for (unsigned off : {0u, shift}) {
+            for (unsigned t = 0; t < T; ++t) {
+                lengths.host[t] = off + N - T + t;
+                counts.host[t] = valid[t];
+                for (unsigned j = 0; j < top; ++j)
+                    tk.host[t*top+j] = j < unsigned(valid[t]) ? int(off + j + 1024) : -1;
+            }
+            CHECK(lengths.upload() && counts.upload() && tk.upload(), "sparse page metadata");
+            launch_nope_mqa_decode_batch(q.p, k.p, v.p, ks.p, vs.p, off ? late.p : pt.p, slots.p, lengths.p,
+                tk.p, counts.p, off ? out.p : ref.p, T, off ? late_pages : pages, H, D, 16, top, 1.f/16, true, st);
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess, "sparse page lookahead");
+        }
+        CHECK(out.read() && ref.read() && !std::memcmp(ref.host.data(), out.host.data(), out.bytes()),
+              "100K sparse page remap changed attention");
+    }
     std::puts("[PASS] FP8 D256 MQA and SDSA, widths 1..8, masked V, reversed pages, 16 context lengths");
 
     {
@@ -252,6 +276,99 @@ static int compare(bool time_projection = false) {
             }
         }
         std::puts("[PASS] Native Nano QKV graphs, widths 1..8, separate Q/K/V strides and guards");
+    }
+
+    {
+        // Wave 12: Verify bit-exact parity of guarded EARLY_W (ROWS_PER_W=2, 3072x3072 and
+        // ROWS_PER_W=1, gdp_out 3072x1536 / fc1_latent 768x3072 / fc2_latent 3072x768)
+        // across T in {3,4,6,8} (without FULL=true), plus batched HMMA MXFP8 parity for
+        // fc1_latent/fc2_latent at T=8..24.
+        constexpr unsigned MAX_T = 24, H_DIM = 3072;
+        Buffer<bf> x(MAX_T * H_DIM), out_a(MAX_T * H_DIM), out_b(MAX_T * H_DIM);
+        Buffer<float> f32_a(T * H_DIM), f32_b(T * H_DIM);
+        Buffer<uint8_t> wdata(H_DIM * H_DIM), wscale(H_DIM * H_DIM / 32);
+        for (auto& v : wdata.host) {
+            v = random() & 255;
+            if ((v & 127) == 127) v = 0;
+        }
+        for (auto& v : wscale.host) v = 117u + random() % 8;
+        CHECK(fill(x) && wdata.upload() && wscale.upload(), "W12 MXFP8 linear inputs");
+
+        struct Shape { unsigned rows, cols; bool relu2; };
+        const Shape shapes[] = {
+            {3072u, 3072u, false},
+            {3072u, 3072u, true},
+            {3072u, 1536u, false}, // gdp_out (ROWS_PER_W=1 EARLY_W)
+            {768u,  3072u, false}, // fc1_latent (ROWS_PER_W=1 EARLY_W + HMMA rows<=768)
+            {3072u, 768u,  false}, // fc2_latent (ROWS_PER_W=1 EARLY_W + HMMA k128 cols>=768)
+        };
+        for (const auto& s : shapes) {
+            M5LinearWeight wm{M5_WEIGHT_MXFP8, s.rows, s.cols, wdata.p, wscale.p};
+            for (unsigned r = 0; r < T; ++r) {
+                if (s.relu2) launch_linear_bf16_relu2(x.p + r * s.cols, wm, out_a.p + r * s.rows, 1, 16.f, st);
+                else         launch_linear_bf16(x.p + r * s.cols, wm, out_a.p + r * s.rows, 1, false, st);
+            }
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess && out_a.read(), "W12 T=1 MXFP8 reference");
+            for (unsigned n : {3u, 4u, 6u, 8u}) {
+                native_w4_test_helper::TreeDispatch tiles(n > 4 ? 2 : 0);
+                if (s.relu2) launch_linear_bf16_relu2(x.p, wm, out_b.p, n, 16.f, st);
+                else         launch_linear_bf16(x.p, wm, out_b.p, n, false, st);
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess && out_b.read() &&
+                      !std::memcmp(out_a.host.data(), out_b.host.data(), size_t(n) * s.rows * sizeof(bf)),
+                      "W12 EARLY_W MXFP8 causal parity mismatch");
+            }
+            if (s.rows == 3072u && s.cols == 3072u && !s.relu2) {
+                for (unsigned r = 0; r < T; ++r) {
+                    CHECK(try_launch_linear_fp32_out(x.p + r * s.cols, wm, f32_a.p + r * s.rows, 1u, st), "W12 FP32 T=1 ref");
+                }
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess && f32_a.read(), "W12 FP32 T=1 read");
+                for (unsigned n : {4u, 6u, 8u}) {
+                    native_w4_test_helper::TreeDispatch tiles(n > 4 ? 2 : 0);
+                    CHECK(try_launch_linear_fp32_out(x.p, wm, f32_b.p, n, st), "W12 FP32 EARLY_W");
+                    CHECK(cudaStreamSynchronize(st) == cudaSuccess && f32_b.read() &&
+                          !std::memcmp(f32_a.host.data(), f32_b.host.data(), size_t(n) * s.rows * sizeof(float)),
+                          "W12 EARLY_W FP32 output parity mismatch");
+                }
+            }
+        }
+        {
+            M5CausalScope batch(false);
+            for (const auto& s : {Shape{768u, 3072u, false}, Shape{3072u, 768u, false}}) {
+                M5LinearWeight wm{M5_WEIGHT_MXFP8, s.rows, s.cols, wdata.p, wscale.p};
+                for (unsigned r = 0; r < MAX_T; ++r)
+                    launch_linear_bf16(x.p + r * s.cols, wm, out_a.p + r * s.rows, 1, false, st);
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess && out_a.read(), "W12 HMMA T=1 ref");
+                for (unsigned n : {8u, 12u, 16u, 24u}) {
+                    // Capture inside a CUDA Graph so launch_linear_bf16 dispatches directly to
+                    // launch_mxfp8_hmma_batched (48-CTA fc1_latent & 256-bit k128 fc2_latent).
+                    cudaGraph_t graph{};
+                    cudaGraphExec_t exec{};
+                    CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess,
+                          "W12 HMMA begin capture");
+                    launch_linear_bf16(x.p, wm, out_b.p, n, false, st);
+                    size_t nodes = 0;
+                    CHECK(cudaStreamEndCapture(st, &graph) == cudaSuccess &&
+                          cudaGraphGetNodes(graph, nullptr, &nodes) == cudaSuccess && nodes == 1u &&
+                          cudaGraphInstantiate(&exec, graph, 0) == cudaSuccess &&
+                          cudaMemsetAsync(out_b.p, 0, size_t(n) * s.rows * sizeof(bf), st) == cudaSuccess &&
+                          cudaGraphLaunch(exec, st) == cudaSuccess &&
+                          cudaStreamSynchronize(st) == cudaSuccess && out_b.read(),
+                          "W12 HMMA graphed replay");
+                    cudaGraphExecDestroy(exec);
+                    cudaGraphDestroy(graph);
+                    double dot = 0.0, na = 0.0, nb = 0.0;
+                    const size_t cnt = size_t(n) * s.rows;
+                    for (size_t i = 0; i < cnt; ++i) {
+                        const double a = float(out_a.host[i]), b = float(out_b.host[i]);
+                        CHECK(std::isfinite(b), "W12 HMMA non-finite output");
+                        dot += a * b; na += a * a; nb += b * b;
+                    }
+                    const double cos_sim = dot / (std::sqrt(na * nb) + 1e-12);
+                    CHECK(cos_sim >= 0.9999, "W12 HMMA fc1/fc2 latent cosine mismatch");
+                }
+            }
+        }
+        std::puts("[PASS] Wave 12 guarded EARLY_W (R=2 + R=1) MXFP8 0-ULP parity (T=3..8) & HMMA fc1/fc2 latent parity (T=8..24)");
     }
 
     {

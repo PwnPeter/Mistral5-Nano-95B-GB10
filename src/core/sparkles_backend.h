@@ -61,6 +61,7 @@ struct BackendCapabilities {
 
     /* Speculative decoding capability hints for SparklesScheduler */
     bool                 has_speculation      = false; /* Single-user slot-0 speculative fast path */
+    bool                 has_any_slot_spec    = false; /* spec_step_slot_ex() runs that fast path on any slot */
     bool                 has_block_spec       = false; /* Block/parallel drafter (e.g. DFlash2) */
     bool                 has_batch_block_spec = false;
     uint32_t             batch_block_spec_cap = 0u;
@@ -114,6 +115,7 @@ public:
 
     /* ---- 3. Slot & Paged-KV Management ---- */
     virtual void     reset_session(uint32_t sess) = 0;
+    virtual void     set_active_slots(uint32_t /*active_slots*/) {}
     virtual uint32_t session_pos(uint32_t sess) const = 0;
     virtual bool     set_session_pages(uint32_t sess, const int32_t* pages, uint32_t num_pages) = 0;
     virtual bool     copy_kv_page(int32_t dst_page, int32_t src_page) = 0;
@@ -299,6 +301,21 @@ public:
         (void)ignore_eos;
         return spec_step_slot0(cur_tok, max_emit, allow_mtp, allow_block_spec,
                                emitted_out, out_drafted, out_accepted, sampling);
+    }
+
+    /* Same step on an arbitrary slot; override it and set caps().has_any_slot_spec to serve sess != 0. */
+    virtual bool spec_step_slot_ex(uint32_t sess,
+                                   int32_t cur_tok,
+                                   uint32_t max_emit,
+                                   bool allow_mtp,
+                                   bool allow_block_spec,
+                                   std::vector<int32_t>& emitted_out,
+                                   uint64_t* out_drafted = nullptr,
+                                   uint64_t* out_accepted = nullptr,
+                                   const SamplingParams* sampling = nullptr,
+                                   bool ignore_eos = false) {
+        return sess == 0u && spec_step_slot0_ex(cur_tok, max_emit, allow_mtp, allow_block_spec,
+                                                emitted_out, out_drafted, out_accepted, sampling, ignore_eos);
     }
 
     virtual bool spec_step_batch(BatchSpecMode mode,

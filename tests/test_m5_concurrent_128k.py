@@ -569,7 +569,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--max-ctx", type=int, default=262144, help="Server --max-ctx (default: 262144)")
     ap.add_argument("--target-tokens", type=int, default=128000, help="Target prompt tokens per slot (default: 128000)")
     ap.add_argument("--max-uma-gib", type=float, default=112.0, help="Peak UMA/GPU ceiling in GiB (default: 112.0)")
-    ap.add_argument("--extra-args", default="--no-vision", help="Extra backend CLI flags (quoted string)")
+    ap.add_argument("--extra-args", default="", help="Extra backend CLI flags (quoted string; vision active by default)")
     ap.add_argument("--ready-timeout", type=float, default=240.0, help="Server /health timeout in seconds")
     ap.add_argument("--request-timeout", type=float, default=600.0, help="Per-request HTTP timeout in seconds")
     ap.add_argument("--self-test", action="store_true", help="Run pure-CPU unit self-test and exit")

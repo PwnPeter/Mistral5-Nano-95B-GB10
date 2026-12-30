@@ -35,22 +35,19 @@ static inline float w7_randf(uint64_t& s, float scale) {
     return (static_cast<float>(w7_rng(s) & 0xFFFFu) / 32768.0f - 1.0f) * scale;
 }
 
-// Compare the previous paired T=8 schedule against the full-tile schedule.
-// At T=6 compare 4+2 with 3+3. Each graph must match independent T=1 calls
-// before it can enter the timing loop. Capture fixes the dispatch choice.
+// Compare unpaired 4+tail against paired L2-normal T=6/T=8 tiles (FULL=true intentionally excluded).
+// Each graph must match independent T=1 calls before entering the timing loop.
 static int check_wave9_mxfp8_tiles(cudaStream_t st, const M5LinearWeight& w, const bf* x,
                                    bf* y, const std::vector<uint16_t>& ref,
                                    unsigned copies, bool bench) {
     struct Dispatch {
         bool tree = m5_tree_verify;
-        bool pair, full;
-        Dispatch(unsigned t, bool candidate)
-            : pair(m5_set_tree_pair_tiles(t != 6u || candidate)),
-              full(m5_set_full_tm_tiles(candidate)) { m5_tree_verify = true; }
+        bool pair;
+        explicit Dispatch(bool paired)
+            : pair(m5_set_tree_pair_tiles(paired)) { m5_tree_verify = true; }
         ~Dispatch() {
             m5_tree_verify = tree;
             m5_set_tree_pair_tiles(pair);
-            m5_set_full_tm_tiles(full);
         }
     };
     const size_t bytes = size_t(w.rows) * w.cols;
@@ -59,7 +56,7 @@ static int check_wave9_mxfp8_tiles(cudaStream_t st, const M5LinearWeight& w, con
     for (unsigned t : {4u, 6u, 8u}) {
         cudaGraphExec_t exec[2]{};
         for (int mode = 0; mode < 2; ++mode) {
-            Dispatch dispatch(t, mode != 0);
+            Dispatch dispatch(mode != 0);
             cudaGraph_t graph{};
             CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess,
                   "begin MXFP8 tile capture");
@@ -91,7 +88,7 @@ static int check_wave9_mxfp8_tiles(cudaStream_t st, const M5LinearWeight& w, con
             const size_t words = size_t(t) * w.rows * (kind == 2 ? 2 : 1);
             std::vector<uint16_t> result[2];
             for (int mode = 0; mode < 2; ++mode) {
-                Dispatch dispatch(t, mode != 0);
+                Dispatch dispatch(mode != 0);
                 result[mode].resize(words);
                 if (kind == 0) {
                     CHECK(cudaMemcpyAsync(y, ref.data(), span * 2, cudaMemcpyHostToDevice, st) == cudaSuccess,
@@ -124,7 +121,7 @@ static int check_wave9_mxfp8_tiles(cudaStream_t st, const M5LinearWeight& w, con
                 if (i >= 5) times[mode].push_back(ms * 1000.f / copies);
             }
             for (auto& arm : times) std::sort(arm.begin(), arm.end());
-            std::printf("[BENCH-W9] MXFP8 %ux%u T=%u copies=%u control=%.3f test=%.3f us\n",
+            std::printf("[BENCH-W9] MXFP8 %ux%u T=%u copies=%u control=%.3f paired=%.3f us\n",
                         w.rows, w.cols, t, copies, times[0][5], times[1][5]);
             cudaEventDestroy(a); cudaEventDestroy(b);
         }
@@ -371,8 +368,6 @@ static int check_single_read_moe_t58(bool bench) {
     uint8_t *d_w1 = nullptr, *d_w1s = nullptr, *d_w2 = nullptr, *d_w2s = nullptr, *d_w2c = nullptr, *d_w2cs = nullptr;
     int32_t *d_ids = nullptr; float *d_wts = nullptr, *d_acc = nullptr;
     CHECK(cudaMalloc(&d_x, h_x.size() * 2) == cudaSuccess &&
-          // The production route dispatcher requires valid accumulation storage,
-          // including when it later selects the ordered rank buffer.
           cudaMalloc(&d_acc, maxT * H * sizeof(float)) == cudaSuccess &&
           cudaMalloc(&d_mid, maxT * TOPK * D * 2) == cudaSuccess &&
           cudaMalloc(&d_ref, maxT * H * 2) == cudaSuccess &&
@@ -465,7 +460,6 @@ static int check_fused_q2_top32(bool bench, uint32_t V) {
     namespace q2 = sparkles::sm121::lm_head_q2::detail;
     cudaStream_t st{};
     CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess, "w7 q2 stream");
-
     const uint32_t H = m5_df::H; // 3072
     const uint32_t n_tiles = V / 16u;
     const uint32_t n_k = H / 32u;
@@ -546,17 +540,17 @@ static int check_fused_q2_top32(bool bench, uint32_t V) {
             }
         }
 
-        // Re-run the three-row regression with an uneven number of
-        // lists and with both ends of the supported producer range.
-        if (rows == 3) {
+        // Re-run both 3-row (1-tile) and 6-row (dmtp-seed 2-bank SMEM) regressions with an uneven
+        // number of lists and both ends of the supported producer range.
+        if (rows == 3u || rows == 6u) {
             for (unsigned blocks : {1u, 95u, 96u, m5_df::detail::MaxQ2Blocks}) {
                 CHECK(m5_df::detail::launch_fused_q2_top32(d_codes, d_meta, d_xfp16, d_xscale,
-                      rows, V, d_fus_v, d_fus_i, st, blocks), "Q2 three-row regression launch");
+                      rows, V, d_fus_v, d_fus_i, st, blocks), "Q2 boundary regression launch");
                 CHECK(cudaStreamSynchronize(st) == cudaSuccess &&
                       cudaMemcpy(fus_i.data(), d_fus_i, fus_i.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
                       cudaMemcpy(fus_v.data(), d_fus_v, fus_v.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
                       ref_i == fus_i && !std::memcmp(ref_v.data(), fus_v.data(), ref_v.size() * sizeof(float)),
-                      "three-row Q2 group or merge boundary changed a winning score or ID");
+                      "Q2 group or merge boundary changed a winning score or ID");
             }
         }
 
@@ -593,7 +587,9 @@ static int check_fused_q2_top32(bool bench, uint32_t V) {
 }
 
 static int check_hybrid_arbiter_and_fork() {
-    // 4A. Wave 8 History Hybrid MTP <-> DFlash-2 immediate [THINK]/[/THINK] arbiter & strict k=3/k=7
+    // 4A. Wave 11 ArbiterV2: [THINK]/[/THINK] instant switch, low-yield probation,
+    // high-predictability code gate without hot-burst eviction, 2-cycle low-yield fast-escape,
+    // 32->64->128 probe backoff + 3% hysteresis, and 3-tier {3,5,7} depth adaptation.
     m5_df::History h{};
     h.commit(0u, 32u);
     const int32_t begin_think = m5_df::History::TekkenBeginThink;
@@ -609,13 +605,33 @@ static int check_hybrid_arbiter_and_fork() {
         CHECK(!h.should_use_mtp(), "arbiter switched before 8-sample probation!");
     }
     h.arbiter.observe(true, 1u, true);
-    CHECK(h.should_use_mtp(), "arbiter failed probation switch after 8 low-yield DF2 cycles!");
-    for (int i = 0; i < 3; ++i) h.observe_mtp_cycle(3u);
-    CHECK(!h.should_use_mtp(), "arbiter failed early return to DFlash after 3 full MTP-3 bursts!");
+    CHECK(h.should_use_mtp() && h.arbiter.regime == m5_df::Regime::MtpLowYield,
+          "arbiter failed probation switch after 8 low-yield DF2 cycles!");
+    // Wave 11 fix: hot MTP bursts (emitted=4) must NEVER evict MTP!
+    for (int i = 0; i < 6; ++i) h.observe_mtp_cycle(3u);
+    CHECK(h.should_use_mtp(), "ArbiterV2 must NOT evict MTP during hot bursts!");
+    // High-predictability code entry + 2-cycle low-yield fast escape:
+    h.arbiter.reset_for_dflash(false);
+    for (int i = 0; i < 6; ++i) h.arbiter.observe_timed(true, 7u, 7u, 8u, 70.0f, true, false);
+    CHECK(h.should_use_mtp() && h.arbiter.regime == m5_df::Regime::MtpHighPredict,
+          "ArbiterV2 failed MtpHighPredict entry on sustained high acceptance!");
+    h.arbiter.observe_timed(false, 3u, 1u, 2u, 30.0f, true, false);
+    CHECK(h.should_use_mtp(), "single low-yield MTP cycle must not escape MtpHighPredict");
+    h.arbiter.observe_timed(false, 3u, 1u, 2u, 30.0f, true, false);
+    CHECK(!h.should_use_mtp() && h.arbiter.regime == m5_df::Regime::DFlash,
+          "2 consecutive low-yield MTP cycles must fast-escape back to DFlash!");
+    // DMTP-Tree8 root/fork resolution: dual-root when disagree, deeper fork j in {1,2} when agree.
+    {
+        auto dr = m5_df::DmtpTreePlan::resolve(1234, 5678, true, 0.9f, 0.1f, 0.2f);
+        CHECK(dr.dual_root && dr.fork == 0u, "DmtpTreePlan dual-root mismatch");
+        auto ag = m5_df::DmtpTreePlan::resolve(1234, 1234, true, 0.9f, 0.1f, 0.2f);
+        CHECK(!ag.dual_root && ag.fork == 2u, "DmtpTreePlan agreement deeper fork mismatch");
+    }
     for (int i = 0; i < 12; ++i) {
         h.observe(h.depth, 1u);
-        CHECK(h.depth == 3u || h.depth == 7u, "adaptive depth selected disallowed Linear6!");
+        CHECK(h.depth == 3u || h.depth == 5u || h.depth == 7u, "adaptive depth out of {3,5,7}!");
     }
+    CHECK(h.depth == 3u, "low acceptance should settle at d=3!");
     h.observe_tokens(&begin_think, 1u);
     h.commit(0u, 16u);
     CHECK(!h.arbiter.thinking && !h.should_use_mtp(), "commit(0, ...) failed to reset thinking!");
