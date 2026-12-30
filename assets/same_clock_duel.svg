@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="880" height="316" viewBox="0 0 880 316">
+  <title>Same-Clock 2.0 GHz Head-to-Head vs SmallTide v0.4.4</title>
+  <rect x="0.5" y="0.5" width="879" height="315" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <text x="28" y="34" font-size="15.5" font-weight="600" fill="#f0f6fc">Same-Clock 2.0 GHz Head-to-Head vs SmallTide v0.4.4</text>
+    <text x="28" y="54" font-size="12" fill="#8b949e">Live measured on 1&#215; DGX Spark GB10 (1,989 MHz cap) with identical weights &#183; 6/6 EXACT_512 PASS</text>
+
+    <rect x="28" y="68" width="10" height="10" rx="2" fill="#10b981"/>
+    <text x="44" y="77" font-size="11.5" fill="#c9d1d9">This Engine (Official FP8)</text>
+    <rect x="206" y="68" width="10" height="10" rx="2" fill="#38bdf8"/>
+    <text x="222" y="77" font-size="11.5" fill="#c9d1d9">This Engine (Strict BF16)</text>
+    <rect x="382" y="68" width="10" height="10" rx="2" fill="#586575"/>
+    <text x="398" y="77" font-size="11.5" fill="#8b949e">SmallTide v0.4.4 (same 2.0 GHz)</text>
+
+    <line x1="440" y1="98" x2="440" y2="274" stroke="#21262d" stroke-width="1"/>
+
+    <!-- Left panel: Cold Prompt 100K (scale: 0..7000 -> x=148..328, width=180) -->
+    <text x="28" y="108" font-size="10.5" font-weight="600" letter-spacing="0.6" fill="#8b949e">COLD PROMPT 100K (tok/s)</text>
+    <line x1="238" y1="118" x2="238" y2="262" stroke="#1b2028" stroke-width="1"/>
+    <line x1="148" y1="118" x2="148" y2="262" stroke="#30363d" stroke-width="1"/>
+
+    <g font-size="12" text-anchor="end">
+      <text x="138" y="138" font-weight="600" fill="#f0f6fc">This Engine FP8</text>
+      <text x="138" y="168" fill="#8b949e">SmallTide FP8</text>
+      <text x="138" y="212" font-weight="600" fill="#f0f6fc">This Engine BF16</text>
+      <text x="138" y="242" fill="#8b949e">SmallTide BF16</text>
+    </g>
+
+    <rect x="148" y="124" width="171.5" height="20" rx="4" fill="#10b981"/>
+    <rect x="148" y="154" width="81.5" height="20" rx="4" fill="#586575"/>
+    <rect x="148" y="198" width="137.8" height="20" rx="4" fill="#38bdf8"/>
+    <rect x="148" y="228" width="73.2" height="20" rx="4" fill="#586575"/>
+
+    <g font-size="12" font-weight="500">
+      <text x="328" y="138" fill="#f0f6fc"><tspan font-weight="700">6,668</tspan><tspan dx="6" fill="#3fb950">2.10&#215;</tspan></text>
+      <text x="238" y="168" fill="#8b949e">3,171</text>
+      <text x="294" y="212" fill="#f0f6fc"><tspan font-weight="700">5,359</tspan><tspan dx="6" fill="#38bdf8">1.88&#215;</tspan></text>
+      <text x="230" y="242" fill="#8b949e">2,848</text>
+    </g>
+
+    <g font-size="10.5" fill="#6e7681" text-anchor="middle">
+      <text x="148" y="276">0</text>
+      <text x="238" y="276">3,500</text>
+      <text x="328" y="276">7,000</text>
+    </g>
+
+    <!-- Right panel: Decode 8 Users (scale: 0..260 -> x=578..758, width=180) -->
+    <text x="466" y="108" font-size="10.5" font-weight="600" letter-spacing="0.6" fill="#8b949e">DECODE 8 USERS (tok/s)</text>
+    <line x1="668" y1="118" x2="668" y2="262" stroke="#1b2028" stroke-width="1"/>
+    <line x1="578" y1="118" x2="578" y2="262" stroke="#30363d" stroke-width="1"/>
+
+    <g font-size="12" text-anchor="end">
+      <text x="568" y="138" font-weight="600" fill="#f0f6fc">This Engine FP8</text>
+      <text x="568" y="168" fill="#8b949e">SmallTide FP8</text>
+      <text x="568" y="212" font-weight="600" fill="#f0f6fc">This Engine BF16</text>
+      <text x="568" y="242" fill="#8b949e">SmallTide BF16</text>
+    </g>
+
+    <rect x="578" y="124" width="166.5" height="20" rx="4" fill="#10b981"/>
+    <rect x="578" y="154" width="147.5" height="20" rx="4" fill="#586575"/>
+    <rect x="578" y="198" width="130.1" height="20" rx="4" fill="#38bdf8"/>
+    <rect x="578" y="228" width="124.8" height="20" rx="4" fill="#586575"/>
+
+    <g font-size="12" font-weight="500">
+      <text x="753" y="138" fill="#f0f6fc"><tspan font-weight="700">240.5</tspan><tspan dx="6" fill="#3fb950">+12.9%</tspan></text>
+      <text x="734" y="168" fill="#8b949e">213.1</text>
+      <text x="716" y="212" fill="#f0f6fc"><tspan font-weight="700">187.9</tspan><tspan dx="6" fill="#38bdf8">+4.3%</tspan></text>
+      <text x="711" y="242" fill="#8b949e">180.2</text>
+    </g>
+
+    <g font-size="10.5" fill="#6e7681" text-anchor="middle">
+      <text x="578" y="276">0</text>
+      <text x="668" y="276">130</text>
+      <text x="758" y="276">260</text>
+    </g>
+
+    <text x="28" y="300" font-size="11" fill="#6e7681">Pixtral Vision: 0.54 s vs 1.27 s (FP8, 2.35&#215;) &#183; 0.62 s vs 1.36 s (BF16, 2.19&#215;) &#183; 100K 4-user needles: 4/4 vs 2/4 (FP8) &amp; 4/4 vs 3/4 (BF16)</text>
+  </g>
+</svg>
