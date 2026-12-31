@@ -30,6 +30,20 @@ Upstream & Third-Party Credits
 
 - Upstream Engine: devteapot/Sparkles (MIT License, Copyright (c) 2026
   Sparkles Contributors — https://github.com/devteapot/Sparkles).
+- Selected SM 12.1a Kernel Techniques (MIT License, Copyright (c) 2026 Ryan Kojima):
+  raspy135/SmallTide (https://github.com/raspy135/SmallTide, commit 75dfced) —
+  lossless 12-bit BF16 pico12 v2 weight codec & WMMA GEMV (src/models/m5/m5_pico12.cuh),
+  neuron-major coalesced MXFP4 MoE W2 down-projection with adaptive L2::evict_first /
+  L2::128B streaming (src/models/m5/kernels_moe.cu), and 16-warp 48-CTA cooperative
+  fused conv+GDP prefill kernel (src/models/m5/kernels_gdp.cu). Full MIT license
+  notices are preserved in the corresponding source files.
+- Selected Speculative Decoding Techniques (Apache License, Version 2.0):
+  PlusTen-AI/Mistral-5-Nano-TP1-2 (https://github.com/PlusTen-AI/Mistral-5-Nano-TP1-2,
+  commit 847ab48) — warp-32 dfl_conf32 confidence softmax and dfl_len expected-tok/ms
+  depth/spine heuristics (src/models/m5/m5_df_kernels.cuh, m5_dflash2.h, m5_dflash2.cu),
+  SE-gated statistical arbiter probe extension (src/models/m5/m5_dflash2.h), and
+  per-slot shared-round copy drafting (src/models/m5/m5_mtp.cu). Licensed under the
+  Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
 - Model Weights (not included): mistralai/NemoChonk-Nano-95B-A7B-Preview is
   distributed separately under Mistral AI's model license.
 - Optional DFlash-2 Drafter Weights (not included):

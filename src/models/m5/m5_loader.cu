@@ -1296,6 +1296,59 @@ bool m5_nvfp4_quant_attn_enabled() {
     return (env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0);
 }
 
+/* Give every eligible native BF16 trunk projection a lossless 12-bit copy (pico12 v2) that decode and verify read
+ * instead of the raw matrix; T > 16 prefill keeps the raw one. On by default in --dense-mode bf16 and --dense-mode fp8
+ * (for remaining native BF16 projections like fc1_latent/fc2_latent/idx_q_proj); SPARKLES_M5_BF16_PICO12=0 opts out.
+ * A matrix that does not compress, or whose copy does not fit in memory, simply stays raw. */
+void m5_pack_bf16_pico12(M5Engine* eng) {
+    const char* env = std::getenv("SPARKLES_M5_BF16_PICO12");
+    if ((eng->opts.dense_mode != M5_DENSE_BF16 && eng->opts.dense_mode != M5_DENSE_FP8) ||
+        (env && (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 || std::strcmp(env, "FALSE") == 0 ||
+                 std::strcmp(env, "off") == 0))) return;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<M5LinearWeight*> todo;
+    uint32_t max_rows = 0u;
+    for (M5LayerWeights& lw : eng->layers) {
+        for (M5LinearWeight* W : {&lw.gdp_in_proj, &lw.gdp_out_proj, &lw.qkv_proj, &lw.q_proj, &lw.k_proj, &lw.v_proj,
+                                  &lw.o_proj, &lw.idx_q_proj, &lw.mlp_up_proj, &lw.mlp_down_proj, &lw.fc1_latent_proj,
+                                  &lw.fc2_latent_proj, &lw.shared_up_proj, &lw.shared_down_proj}) {
+            if (W->format == M5_WEIGHT_BF16 && W->data && m5_pico12_eligible(W->rows, W->cols)) {
+                todo.push_back(W);
+                max_rows = std::max(max_rows, W->rows);
+            }
+        }
+    }
+    if (todo.empty()) return;
+
+    uint8_t* scratch = nullptr;
+    if (cudaMalloc(&scratch, m5_pico12_scratch_bytes(max_rows)) != cudaSuccess) scratch = nullptr;
+    size_t   raw_bytes = 0u, packed_bytes = 0u, outliers = 0u;
+    uint32_t two_pal = 0u, max_tile = 0u;
+    for (M5LinearWeight* W : todo) {
+        (void)cudaGetLastError(); /* an earlier failure must not be blamed on this matrix */
+        M5Pico12Plan plan;
+        if (!scratch || !m5_pico12_plan(*W, scratch, plan, eng->stream)) continue;
+        uint8_t* mem = eng->alloc_gpu<uint8_t>(plan.bytes);
+        auto     P   = std::make_unique<M5Pico12Weight>();
+        if (!mem || !m5_pico12_pack(*W, plan, scratch, mem, *P, eng->stream)) continue;
+        W->pico12 = P.get();
+        eng->pico12.push_back(std::move(P));
+        raw_bytes    += (size_t)W->rows * W->cols * sizeof(__nv_bfloat16);
+        packed_bytes += plan.bytes;
+        outliers     += plan.n_outliers;
+        two_pal      += plan.two_pal ? 1u : 0u;
+        max_tile      = std::max(max_tile, plan.max_tile);
+    }
+    if (scratch) cudaFree(scratch);
+    std::fprintf(stderr,
+                 "[m5_loader] pico12: packed %zu/%zu BF16 projections losslessly (%u with 2 palettes, %zu outliers, "
+                 "worst tile %u) in %.1f ms: %.0f MiB resident, %.0f MiB less DRAM read per decode step\n",
+                 eng->pico12.size(), todo.size(), two_pal, outliers, max_tile,
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+                 (double)packed_bytes / (1024.0 * 1024.0), (double)(raw_bytes - packed_bytes) / (1024.0 * 1024.0));
+}
+
 constexpr uint32_t kCheckpointMagic     = 0x4D35434Bu; /* "M5CK" */
 constexpr uint32_t kCheckpointVersionV1 = 1u;
 constexpr uint32_t kCheckpointVersion   = 2u;
@@ -3314,6 +3367,7 @@ M5Engine* m5_engine_create(const char* model_dir,
         std::fprintf(stderr, "[m5_engine] NVFP4 dense quantization failed (cuda=%s)\n", cudaGetErrorString(cudaGetLastError()));
         m5_engine_free(eng); return nullptr;
     }
+    m5_pack_bf16_pico12(eng); /* the raw matrices are final only now, after every queue has been flushed */
 
     const auto t_state = std::chrono::steady_clock::now();
 

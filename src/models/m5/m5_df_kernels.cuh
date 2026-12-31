@@ -26,7 +26,7 @@ struct DraftParams {
     unsigned kd;
     float temperature, u[MaxDepth];
     int32_t* seq;
-    float *q, *inv_z;
+    float *q, *inv_z, *qp;
     int32_t* argmax;
     const int32_t* t1_mtp_dev;
     const bf* mtp_hidden;
@@ -1035,7 +1035,10 @@ static __global__ void select_path(const int32_t* ids, const float* unary, const
             const int32_t raw_t1 = p->mtp_hidden ? seed : *p->t1_mtp_dev;
             if (raw_t1 >= 0 && unsigned(raw_t1) < V) {
                 t1_mtp_val = raw_t1;
-                if (dmtp_linear) prev = p->seq[1] = raw_t1;
+                if (dmtp_linear) {
+                    prev = p->seq[1] = raw_t1;
+                    if (p->qp) p->qp[0] = 1.0f;
+                }
             }
         }
     }
@@ -1081,6 +1084,20 @@ static __global__ void select_path(const int32_t* ids, const float* unary, const
                         prev = p->seq[dst] = top_id;
                     }
                 }
+                // PlusTen-AI P3342 dfl_conf32: single-warp 32-candidate softmax at T=1 (0 extra launches).
+                const bool need_conf = (p->qp && (!tree || d < 4u) && d < MaxDepth) ||
+                                       (tree && plan && d < 3u);
+                float conf_mass = 0.0f;
+                float conf_inv_total = 0.0f;
+                if (need_conf) {
+                    const float peak = __shfl_sync(0xffffffffu, high, 0);
+                    conf_mass = isfinite(peak) ? __expf(v - peak) : 0.0f;
+                    const float total = reduce_warp(conf_mass);
+                    conf_inv_total = (total > 0.0f) ? __frcp_rn(total) : 0.0f;
+                    if (!tid && p->qp && (!tree || d < 4u) && d < MaxDepth) {
+                        p->qp[d] = conf_inv_total;
+                    }
+                }
                 if (tree && (d == 0 || (plan && d < 3))) {
                     __syncwarp();
                     const float remaining = tid == best ? -CUDART_INF_F : v;
@@ -1088,14 +1105,11 @@ static __global__ void select_path(const int32_t* ids, const float* unary, const
                     const unsigned runners = __ballot_sync(0xffffffffu, remaining == __shfl_sync(0xffffffffu, second, 0));
                     const unsigned alt = __ffs(runners) - 1;
                     if (plan) {
-                        const float peak = __shfl_sync(0xffffffffu, high, 0);
-                        const float mass = __expf(v - peak);
-                        const float total = reduce_warp(mass);
-                        const float other = __shfl_sync(0xffffffffu, mass, alt);
+                        const float other = __shfl_sync(0xffffffffu, conf_mass, alt);
                         if (!tid) {
                             runner[d] = ids[cand_row * Top + alt];
-                            primary_mass[d] = __frcp_rn(total);
-                            second_mass[d] = other * primary_mass[d];
+                            primary_mass[d] = conf_inv_total;
+                            second_mass[d] = other * conf_inv_total;
                         }
                     } else if (!tid) {
                         if (!dmtp_dual_root) p->seq[1] = ids[alt];

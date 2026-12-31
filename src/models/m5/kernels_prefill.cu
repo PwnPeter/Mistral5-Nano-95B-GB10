@@ -3873,14 +3873,16 @@ static constexpr uint32_t M5_BF16_TMA_SMEM_BYTES = 49216u;
 
 /* Early-TMA 128-thread (2x2 warps -> 64x64 warp tile = 4.0 HMMA/LDSM!) 3-stage BF16 GEMM (BM=128, BN=128, BK=32).
  * Achieves ~103 TF/s on fc1_lat/fc2_lat and speeds up BF16 router logits (~20-30% faster than 256t cp.async!). */
-template <bool OUT_FP32, bool ACCUMULATE, bool ST_CS = false>
+template <bool OUT_FP32, bool ACCUMULATE, bool ST_CS = false, bool FUSE_RELU2 = false>
 __global__ void __launch_bounds__(128, 2) k_m5_bf16_tma_128t_128x128x32(
     const __grid_constant__ CUtensorMap tmapW,
     const __grid_constant__ CUtensorMap tmapX,
     void* __restrict__ Y_raw,
     uint32_t M, uint32_t N, uint32_t K,
-    uint32_t pdl_flags = 0u)
+    uint32_t pdl_flags = 0u,
+    float relu2_clamp = 0.0f)
 {
+    static_assert(!FUSE_RELU2 || (!OUT_FP32 && !ACCUMULATE));
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     const uint32_t m_tiles = gridDim.x;
     const uint32_t n_tiles = gridDim.y;
@@ -4150,6 +4152,7 @@ __global__ void __launch_bounds__(128, 2) k_m5_bf16_tma_128t_128x128x32(
             }
         }
         __syncthreads();
+        const float inv_clamp = (FUSE_RELU2 && relu2_clamp > 0.0f) ? fast_rcp_f32(relu2_clamp) : 0.0f;
         #pragma unroll
         for (uint32_t it = 0u; it < 16u; ++it) {
             const uint32_t idx = tid + it * 128u;
@@ -4159,7 +4162,8 @@ __global__ void __launch_bounds__(128, 2) k_m5_bf16_tma_128t_128x128x32(
             const uint32_t gm  = bm0 + c8 * 8u;
             if (gt < N) {
                 if (((M & 7u) == 0u) && (gm + 8u <= M)) {
-                    const uint4 v = *reinterpret_cast<const uint4*>(&sm.u.s_out[tok][c8 * 8u]);
+                    uint4 v = *reinterpret_cast<const uint4*>(&sm.u.s_out[tok][c8 * 8u]);
+                    if constexpr (FUSE_RELU2) v = m5_bf16x8_fast_clamped_relu2(v, relu2_clamp, inv_clamp);
                     if constexpr (ST_CS) {
                         m5_st_cs_u4(Y_bf16 + (size_t)gt * M + gm, v);
                     } else {
@@ -4168,14 +4172,18 @@ __global__ void __launch_bounds__(128, 2) k_m5_bf16_tma_128t_128x128x32(
                 } else if (gm < M) {
                     #pragma unroll 1
                     for (uint32_t j = 0u; j < 8u && gm + j < M; ++j) {
-                        Y_bf16[(size_t)gt * M + gm + j] = sm.u.s_out[tok][c8 * 8u + j];
+                        __nv_bfloat16 val = sm.u.s_out[tok][c8 * 8u + j];
+                        if constexpr (FUSE_RELU2) {
+                            val = __float2bfloat16_rn(m5_fast_clamped_relu2(__bfloat162float(val), relu2_clamp, inv_clamp));
+                        }
+                        Y_bf16[(size_t)gt * M + gm + j] = val;
                     }
                 }
             }
         }
     }
 #else
-    (void)tmapW; (void)tmapX; (void)Y_raw; (void)M; (void)N; (void)K; (void)pdl_flags;
+    (void)tmapW; (void)tmapX; (void)Y_raw; (void)M; (void)N; (void)K; (void)pdl_flags; (void)relu2_clamp;
 #endif
 }
 
@@ -4184,14 +4192,16 @@ static constexpr uint32_t M5_BF16_TMA64_SMEM_BYTES = 37120u;
 /* Skinny-M Early-TMA 128-thread 3-stage BF16 GEMM (BM=64, BN=128, BK=32, 36.25 KiB SMEM, 2 CTAs/SM):
  * Eliminates wave-tail waste on M=128/512/768 (idx_w, router, MoE down_in) with L2::evict_last on W
  * (0.75-4.5 MiB) and L2::evict_first on streaming X (24 MiB) + M-first CTA order sharing each X slice! */
-template <bool OUT_FP32>
+template <bool OUT_FP32, bool FUSE_RELU2 = false>
 __global__ void __launch_bounds__(128, 2) k_m5_bf16_tma_64x128x32(
     const __grid_constant__ CUtensorMap tmapW,
     const __grid_constant__ CUtensorMap tmapX,
     void* __restrict__ Y_raw,
     uint32_t M, uint32_t N, uint32_t K,
-    uint32_t pdl_flags = 0u)
+    uint32_t pdl_flags = 0u,
+    float relu2_clamp = 0.0f)
 {
+    static_assert(!FUSE_RELU2 || !OUT_FP32);
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     const uint32_t bm0  = blockIdx.x * 64u;
     const uint32_t bn0  = blockIdx.y * 128u;
@@ -4396,6 +4406,7 @@ __global__ void __launch_bounds__(128, 2) k_m5_bf16_tma_64x128x32(
             }
         }
         __syncthreads();
+        const float inv_clamp = (FUSE_RELU2 && relu2_clamp > 0.0f) ? fast_rcp_f32(relu2_clamp) : 0.0f;
         #pragma unroll
         for (uint32_t it = 0u; it < 8u; ++it) {
             const uint32_t idx = tid + it * 128u;
@@ -4405,19 +4416,24 @@ __global__ void __launch_bounds__(128, 2) k_m5_bf16_tma_64x128x32(
             const uint32_t gm  = bm0 + c8 * 8u;
             if (gt < N) {
                 if (((M & 7u) == 0u) && (gm + 8u <= M)) {
-                    *reinterpret_cast<uint4*>(Y_bf16 + (size_t)gt * M + gm) =
-                        *reinterpret_cast<const uint4*>(&sm.u.s_out[tok][c8 * 8u]);
+                    uint4 v = *reinterpret_cast<const uint4*>(&sm.u.s_out[tok][c8 * 8u]);
+                    if constexpr (FUSE_RELU2) v = m5_bf16x8_fast_clamped_relu2(v, relu2_clamp, inv_clamp);
+                    *reinterpret_cast<uint4*>(Y_bf16 + (size_t)gt * M + gm) = v;
                 } else if (gm < M) {
                     #pragma unroll 1
                     for (uint32_t j = 0u; j < 8u && gm + j < M; ++j) {
-                        Y_bf16[(size_t)gt * M + gm + j] = sm.u.s_out[tok][c8 * 8u + j];
+                        __nv_bfloat16 val = sm.u.s_out[tok][c8 * 8u + j];
+                        if constexpr (FUSE_RELU2) {
+                            val = __float2bfloat16_rn(m5_fast_clamped_relu2(__bfloat162float(val), relu2_clamp, inv_clamp));
+                        }
+                        Y_bf16[(size_t)gt * M + gm + j] = val;
                     }
                 }
             }
         }
     }
 #else
-    (void)tmapW; (void)tmapX; (void)Y_raw; (void)M; (void)N; (void)K; (void)pdl_flags;
+    (void)tmapW; (void)tmapX; (void)Y_raw; (void)M; (void)N; (void)K; (void)pdl_flags; (void)relu2_clamp;
 #endif
 }
 
@@ -4425,14 +4441,16 @@ static constexpr uint32_t M5_BF16_TMA64_K64_SMEM_BYTES = 49216u;
 
 /* Skinny-M Early-TMA 128-thread 2-stage BK=64 SWIZZLE_128B BF16 GEMM (BM=64, BN=128, BK=64, 48.06 KiB, 2 CTAs/SM):
  * Doubles TMA line size to 128B and halves K-loop barriers vs BK=32 on router (M=512), fc1_lat (M=768), idx_k (M=128). */
-template <bool OUT_FP32>
+template <bool OUT_FP32, bool FUSE_RELU2 = false>
 __global__ void __launch_bounds__(128, 2) k_m5_bf16_tma_64x128x64(
     const __grid_constant__ CUtensorMap tmapW,
     const __grid_constant__ CUtensorMap tmapX,
     void* __restrict__ Y_raw,
     uint32_t M, uint32_t N, uint32_t K,
-    uint32_t pdl_flags = 0u)
+    uint32_t pdl_flags = 0u,
+    float relu2_clamp = 0.0f)
 {
+    static_assert(!FUSE_RELU2 || !OUT_FP32);
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     const uint32_t bm0  = blockIdx.x * 64u;
     const uint32_t bn0  = blockIdx.y * 128u;
@@ -4607,6 +4625,7 @@ __global__ void __launch_bounds__(128, 2) k_m5_bf16_tma_64x128x64(
             }
         }
         __syncthreads();
+        const float inv_clamp = (FUSE_RELU2 && relu2_clamp > 0.0f) ? fast_rcp_f32(relu2_clamp) : 0.0f;
         #pragma unroll
         for (uint32_t it = 0u; it < 8u; ++it) {
             const uint32_t idx = tid + it * 128u;
@@ -4616,31 +4635,38 @@ __global__ void __launch_bounds__(128, 2) k_m5_bf16_tma_64x128x64(
             const uint32_t gm  = bm0 + c8 * 8u;
             if (gt < N) {
                 if (((M & 7u) == 0u) && (gm + 8u <= M)) {
-                    *reinterpret_cast<uint4*>(Y_bf16 + (size_t)gt * M + gm) =
-                        *reinterpret_cast<const uint4*>(&sm.u.s_out[tok][c8 * 8u]);
+                    uint4 v = *reinterpret_cast<const uint4*>(&sm.u.s_out[tok][c8 * 8u]);
+                    if constexpr (FUSE_RELU2) v = m5_bf16x8_fast_clamped_relu2(v, relu2_clamp, inv_clamp);
+                    *reinterpret_cast<uint4*>(Y_bf16 + (size_t)gt * M + gm) = v;
                 } else if (gm < M) {
                     #pragma unroll 1
                     for (uint32_t j = 0u; j < 8u && gm + j < M; ++j) {
-                        Y_bf16[(size_t)gt * M + gm + j] = sm.u.s_out[tok][c8 * 8u + j];
+                        __nv_bfloat16 val = sm.u.s_out[tok][c8 * 8u + j];
+                        if constexpr (FUSE_RELU2) {
+                            val = __float2bfloat16_rn(m5_fast_clamped_relu2(__bfloat162float(val), relu2_clamp, inv_clamp));
+                        }
+                        Y_bf16[(size_t)gt * M + gm + j] = val;
                     }
                 }
             }
         }
     }
 #else
-    (void)tmapW; (void)tmapX; (void)Y_raw; (void)M; (void)N; (void)K; (void)pdl_flags;
+    (void)tmapW; (void)tmapX; (void)Y_raw; (void)M; (void)N; (void)K; (void)pdl_flags; (void)relu2_clamp;
 #endif
 }
 
 /* Bespoke SM121 BF16 x BF16 -> BF16 (or FP32 for router logits) Tensor Core GEMM.
  * Zero cuBLASLt cold-start! Tile: BM=128, BN=128, BK=32, 3-stage cp.async, 256 threads (48 KiB SMEM, 2 CTAs/SM, 82-91 TF/s). */
-template <bool OUT_FP32, bool ACCUMULATE>
+template <bool OUT_FP32, bool ACCUMULATE, bool FUSE_RELU2 = false>
 __global__ void __launch_bounds__(256, 2) k_m5_bf16_gemm_128x128x32(
     const __nv_bfloat16* __restrict__ W,
     const __nv_bfloat16* __restrict__ X,
     void* __restrict__ Y_raw,
-    uint32_t M, uint32_t N, uint32_t K)
+    uint32_t M, uint32_t N, uint32_t K,
+    float relu2_clamp = 0.0f)
 {
+    static_assert(!FUSE_RELU2 || (!OUT_FP32 && !ACCUMULATE));
     const uint32_t n_tiles = gridDim.y;
     const uint32_t m_tiles = gridDim.x;
     const uint32_t flat    = blockIdx.y * m_tiles + blockIdx.x;
@@ -4868,6 +4894,7 @@ __global__ void __launch_bounds__(256, 2) k_m5_bf16_gemm_128x128x32(
             }
         }
         __syncthreads();
+        const float inv_clamp = (FUSE_RELU2 && relu2_clamp > 0.0f) ? fast_rcp_f32(relu2_clamp) : 0.0f;
         #pragma unroll
         for (uint32_t it = 0u; it < 8u; ++it) {
             const uint32_t idx = tid + it * 256u;
@@ -4877,11 +4904,16 @@ __global__ void __launch_bounds__(256, 2) k_m5_bf16_gemm_128x128x32(
             const uint32_t gm  = bm0 + c8 * 8u;
             if (gt < N) {
                 if (((M & 7u) == 0u) && (gm + 8u <= M)) {
-                    *reinterpret_cast<uint4*>(Y_bf16 + (size_t)gt * M + gm) =
-                        *reinterpret_cast<const uint4*>(&sm.s_out[tok][c8 * 8u]);
+                    uint4 v = *reinterpret_cast<const uint4*>(&sm.s_out[tok][c8 * 8u]);
+                    if constexpr (FUSE_RELU2) v = m5_bf16x8_fast_clamped_relu2(v, relu2_clamp, inv_clamp);
+                    *reinterpret_cast<uint4*>(Y_bf16 + (size_t)gt * M + gm) = v;
                 } else if (gm < M) {
                     for (uint32_t j = 0u; j < 8u && gm + j < M; ++j) {
-                        Y_bf16[(size_t)gt * M + gm + j] = sm.s_out[tok][c8 * 8u + j];
+                        __nv_bfloat16 val = sm.s_out[tok][c8 * 8u + j];
+                        if constexpr (FUSE_RELU2) {
+                            val = __float2bfloat16_rn(m5_fast_clamped_relu2(__bfloat162float(val), relu2_clamp, inv_clamp));
+                        }
+                        Y_bf16[(size_t)gt * M + gm + j] = val;
                     }
                 }
             }
@@ -4891,13 +4923,15 @@ __global__ void __launch_bounds__(256, 2) k_m5_bf16_gemm_128x128x32(
 
 /* Small-M BF16 x BF16 -> BF16/FP32 Tensor Core GEMM (BM=64, BN=64, BK=32, 3-stage cp.async, 128 threads, 24 KiB SMEM -> 3-4 CTAs/SM).
  * Saturates all 48 GB10 SMs on small-M projections (router E=512, idx_w M=64/128) with coalesced float4 FP32 epilogue! */
-template <bool OUT_FP32, bool ACCUMULATE>
+template <bool OUT_FP32, bool ACCUMULATE, bool FUSE_RELU2 = false>
 __global__ void __launch_bounds__(128, 3) k_m5_bf16_gemm_64x64x32(
     const __nv_bfloat16* __restrict__ W,
     const __nv_bfloat16* __restrict__ X,
     void* __restrict__ Y_raw,
-    uint32_t M, uint32_t N, uint32_t K)
+    uint32_t M, uint32_t N, uint32_t K,
+    float relu2_clamp = 0.0f)
 {
+    static_assert(!FUSE_RELU2 || (!OUT_FP32 && !ACCUMULATE));
     const uint32_t n_tiles = gridDim.y;
     const uint32_t m_tiles = gridDim.x;
     const uint32_t flat    = blockIdx.y * m_tiles + blockIdx.x;
@@ -5103,6 +5137,7 @@ __global__ void __launch_bounds__(128, 3) k_m5_bf16_gemm_64x64x32(
             }
         }
         __syncthreads();
+        const float inv_clamp = (FUSE_RELU2 && relu2_clamp > 0.0f) ? fast_rcp_f32(relu2_clamp) : 0.0f;
         #pragma unroll
         for (uint32_t it = 0u; it < 4u; ++it) {
             const uint32_t idx = tid + it * 128u;
@@ -5112,11 +5147,16 @@ __global__ void __launch_bounds__(128, 3) k_m5_bf16_gemm_64x64x32(
             const uint32_t gm  = bm0 + c8 * 8u;
             if (gt < N) {
                 if (((M & 7u) == 0u) && (gm + 8u <= M)) {
-                    *reinterpret_cast<uint4*>(Y_bf16 + (size_t)gt * M + gm) =
-                        *reinterpret_cast<const uint4*>(&sm.s_out[tok][c8 * 8u]);
+                    uint4 v = *reinterpret_cast<const uint4*>(&sm.s_out[tok][c8 * 8u]);
+                    if constexpr (FUSE_RELU2) v = m5_bf16x8_fast_clamped_relu2(v, relu2_clamp, inv_clamp);
+                    *reinterpret_cast<uint4*>(Y_bf16 + (size_t)gt * M + gm) = v;
                 } else if (gm < M) {
                     for (uint32_t j = 0u; j < 8u && gm + j < M; ++j) {
-                        Y_bf16[(size_t)gt * M + gm + j] = sm.s_out[tok][c8 * 8u + j];
+                        __nv_bfloat16 val = sm.s_out[tok][c8 * 8u + j];
+                        if constexpr (FUSE_RELU2) {
+                            val = __float2bfloat16_rn(m5_fast_clamped_relu2(__bfloat162float(val), relu2_clamp, inv_clamp));
+                        }
+                        Y_bf16[(size_t)gt * M + gm + j] = val;
                     }
                 }
             }
@@ -9884,6 +9924,12 @@ struct M5PrefillState {
             cudaFuncSetAttribute(k_m5_bf16_tma_128t_128x128x32<false, true, false>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  M5_BF16_TMA_SMEM_BYTES) == cudaSuccess &&
+            cudaFuncSetAttribute(k_m5_bf16_tma_128t_128x128x32<false, false, false, true>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 M5_BF16_TMA_SMEM_BYTES) == cudaSuccess &&
+            cudaFuncSetAttribute(k_m5_bf16_tma_128t_128x128x32<false, false, true, true>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 M5_BF16_TMA_SMEM_BYTES) == cudaSuccess &&
             cudaFuncSetAttribute(k_m5_bf16_tma_128t_128x128x32<true, false, false>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  M5_BF16_TMA_SMEM_BYTES) == cudaSuccess &&
@@ -9893,7 +9939,13 @@ struct M5PrefillState {
             cudaFuncSetAttribute(k_m5_bf16_tma_64x128x32<true>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  M5_BF16_TMA64_SMEM_BYTES) == cudaSuccess &&
+            cudaFuncSetAttribute(k_m5_bf16_tma_64x128x32<false, true>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 M5_BF16_TMA64_SMEM_BYTES) == cudaSuccess &&
             cudaFuncSetAttribute(k_m5_bf16_tma_64x128x64<false>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 M5_BF16_TMA64_K64_SMEM_BYTES) == cudaSuccess &&
+            cudaFuncSetAttribute(k_m5_bf16_tma_64x128x64<false, true>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  M5_BF16_TMA64_K64_SMEM_BYTES) == cudaSuccess &&
             cudaFuncSetAttribute(k_m5_bf16_tma_64x128x64<true>,
@@ -10646,30 +10698,41 @@ bool try_launch_linear_bf16_prefill_tc(
     }
 
     /* Bespoke zero-cuBLASLt SM121 BF16 Tensor Core GEMM (T >= 64):
-     * - Early-TMA 64x128x32 (128t, 2 CTAs/SM, L2::evict_last W + evict_first X) for skinny M=64..768 at T >= 256
+     * - Early-TMA 64x128x64 (128t, 48.06 KiB, 2 CTAs/SM, L2::evict_last W + evict_first X) for skinny M=64..768 at
+     *   T >= 256; 64x128x32 for M=64..512 when K % 64 == 32
      * - 64x64x32 (3-4 CTAs/SM) for tiny-M (< 128) or short T < 256
-     * - Early-TMA 128x128x32 (128t, 2 CTAs/SM) for larger M > 768 or ACCUMULATE */
+     * - Early-TMA 128x128x32 (128t, 2 CTAs/SM) for larger M or ACCUMULATE
+     * Clamped ReLU^2 is fused into every epilogue except ACCUMULATE. */
     if (T >= 64u && W.format == M5_WEIGHT_BF16 && (W.cols & 31u) == 0u) {
-        if (!accumulate && W.rows >= 64u && W.rows <= 512u && T >= 256u) {
+        const bool k64 = (W.cols & 63u) == 0u;
+        if (!accumulate && W.rows >= 64u && W.rows <= (k64 ? 768u : 512u) && T >= 256u) {
             const dim3 grid((W.rows + 63u) / 64u, (T + 127u) / 128u);
             M5PrefillState& st = get_prefill_state();
             std::lock_guard<std::mutex> lk(st.mu);
             CUtensorMap tmW{}, tmX{};
             const bool use_h = (T >= 1024u);
             if (st.ensure_bf16_tma_locked()) {
-                if ((W.cols & 63u) == 0u &&
+                if (k64 &&
                     st.encode_tma_2d_bf16_64x64(tmW, W.data, W.rows, W.cols) &&
                     st.encode_tma_2d_bf16_64x128(tmX, X, T, W.cols, !use_h)) {
-                    k_m5_bf16_tma_64x128x64<false><<<grid, 128u, M5_BF16_TMA64_K64_SMEM_BYTES, stream>>>(
-                        tmW, tmX, Y, W.rows, T, W.cols);
-                    if (want_relu2) launch_clamped_relu2_inplace(Y, T * W.rows, relu2_clamp, stream);
+                    if (fuse_relu2) {
+                        k_m5_bf16_tma_64x128x64<false, true><<<grid, 128u, M5_BF16_TMA64_K64_SMEM_BYTES, stream>>>(
+                            tmW, tmX, Y, W.rows, T, W.cols, 0u, relu2_clamp);
+                    } else {
+                        k_m5_bf16_tma_64x128x64<false><<<grid, 128u, M5_BF16_TMA64_K64_SMEM_BYTES, stream>>>(
+                            tmW, tmX, Y, W.rows, T, W.cols);
+                    }
                     return true;
                 }
                 if (st.encode_tma_2d_bf16_32x64(tmW, W.data, W.rows, W.cols) &&
                     st.encode_tma_2d_bf16_32x128(tmX, X, T, W.cols, !use_h)) {
-                    k_m5_bf16_tma_64x128x32<false><<<grid, 128u, M5_BF16_TMA64_SMEM_BYTES, stream>>>(
-                        tmW, tmX, Y, W.rows, T, W.cols);
-                    if (want_relu2) launch_clamped_relu2_inplace(Y, T * W.rows, relu2_clamp, stream);
+                    if (fuse_relu2) {
+                        k_m5_bf16_tma_64x128x32<false, true><<<grid, 128u, M5_BF16_TMA64_SMEM_BYTES, stream>>>(
+                            tmW, tmX, Y, W.rows, T, W.cols, 0u, relu2_clamp);
+                    } else {
+                        k_m5_bf16_tma_64x128x32<false><<<grid, 128u, M5_BF16_TMA64_SMEM_BYTES, stream>>>(
+                            tmW, tmX, Y, W.rows, T, W.cols);
+                    }
                     return true;
                 }
             }
@@ -10679,6 +10742,9 @@ bool try_launch_linear_bf16_prefill_tc(
             if (accumulate) {
                 k_m5_bf16_gemm_64x64x32<false, true><<<grid, 128u, 0, stream>>>(
                     reinterpret_cast<const __nv_bfloat16*>(W.data), X, Y, W.rows, T, W.cols);
+            } else if (fuse_relu2) {
+                k_m5_bf16_gemm_64x64x32<false, false, true><<<grid, 128u, 0, stream>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(W.data), X, Y, W.rows, T, W.cols, relu2_clamp);
             } else {
                 k_m5_bf16_gemm_64x64x32<false, false><<<grid, 128u, 0, stream>>>(
                     reinterpret_cast<const __nv_bfloat16*>(W.data), X, Y, W.rows, T, W.cols);
@@ -10695,8 +10761,16 @@ bool try_launch_linear_bf16_prefill_tc(
                     k_m5_bf16_tma_128t_128x128x32<false, true, false><<<grid, 128u, M5_BF16_TMA_SMEM_BYTES, stream>>>(
                         tmW, tmX, Y, W.rows, T, W.cols);
                 } else if (((size_t)W.rows * (size_t)T * sizeof(__nv_bfloat16)) > (20ull << 20)) {
-                    k_m5_bf16_tma_128t_128x128x32<false, false, true><<<grid, 128u, M5_BF16_TMA_SMEM_BYTES, stream>>>(
-                        tmW, tmX, Y, W.rows, T, W.cols);
+                    if (fuse_relu2) {
+                        k_m5_bf16_tma_128t_128x128x32<false, false, true, true><<<grid, 128u, M5_BF16_TMA_SMEM_BYTES, stream>>>(
+                            tmW, tmX, Y, W.rows, T, W.cols, 0u, relu2_clamp);
+                    } else {
+                        k_m5_bf16_tma_128t_128x128x32<false, false, true><<<grid, 128u, M5_BF16_TMA_SMEM_BYTES, stream>>>(
+                            tmW, tmX, Y, W.rows, T, W.cols);
+                    }
+                } else if (fuse_relu2) {
+                    k_m5_bf16_tma_128t_128x128x32<false, false, false, true><<<grid, 128u, M5_BF16_TMA_SMEM_BYTES, stream>>>(
+                        tmW, tmX, Y, W.rows, T, W.cols, 0u, relu2_clamp);
                 } else {
                     k_m5_bf16_tma_128t_128x128x32<false, false, false><<<grid, 128u, M5_BF16_TMA_SMEM_BYTES, stream>>>(
                         tmW, tmX, Y, W.rows, T, W.cols);
@@ -10704,12 +10778,15 @@ bool try_launch_linear_bf16_prefill_tc(
             } else if (accumulate) {
                 k_m5_bf16_gemm_128x128x32<false, true><<<grid, 256u, 0, stream>>>(
                     reinterpret_cast<const __nv_bfloat16*>(W.data), X, Y, W.rows, T, W.cols);
+            } else if (fuse_relu2) {
+                k_m5_bf16_gemm_128x128x32<false, false, true><<<grid, 256u, 0, stream>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(W.data), X, Y, W.rows, T, W.cols, relu2_clamp);
             } else {
                 k_m5_bf16_gemm_128x128x32<false, false><<<grid, 256u, 0, stream>>>(
                     reinterpret_cast<const __nv_bfloat16*>(W.data), X, Y, W.rows, T, W.cols);
             }
         }
-        if (want_relu2) {
+        if (accumulate && want_relu2) {
             launch_clamped_relu2_inplace(Y, T * W.rows, relu2_clamp, stream);
         }
         return true;

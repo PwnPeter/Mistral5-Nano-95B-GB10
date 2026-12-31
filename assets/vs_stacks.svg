@@ -50,8 +50,8 @@
       <text x="248" y="137" font-weight="600" fill="#f0f6fc">This Engine FP8 (Official)</text>
       <text x="248" y="169" fill="#c9d1d9">SmallTide v0.4.4 FP8 (2 GHz)</text>
       <text x="248" y="201" fill="#c9d1d9">Alzeo v1.76.0 Native (2 GHz)</text>
-      <text x="248" y="233" fill="#c9d1d9">SmallTide v0.4.4 BF16 (2 GHz)</text>
-      <text x="248" y="265" font-weight="600" fill="#f0f6fc">This Engine Strict BF16</text>
+      <text x="248" y="233" font-weight="600" fill="#f0f6fc">This Engine Strict BF16</text>
+      <text x="248" y="265" fill="#c9d1d9">SmallTide v0.4.4 BF16 (2 GHz)</text>
 
       <text x="248" y="331" fill="#c9d1d9">MiaAI-Lab FP8 (3 GHz)</text>
       <text x="248" y="363" fill="#c9d1d9">SmallTide v0.4.4 FP8 (3 GHz)</text>
@@ -67,13 +67,13 @@
     </g>
 
     <!-- Section 1 bars -->
-    <rect x="264" y="123" width="259.4" height="19" rx="4" fill="#10b981"/>
+    <rect x="264" y="123" width="234.9" height="19" rx="4" fill="#10b981"/>
     <g fill="#586575">
       <rect x="264" y="155" width="220.9" height="19" rx="4"/>
       <rect x="264" y="187" width="212.5" height="19" rx="4"/>
-      <rect x="264" y="219" width="181.7" height="19" rx="4"/>
     </g>
-    <rect x="264" y="251" width="168.0" height="19" rx="4" fill="#38bdf8"/>
+    <rect x="264" y="219" width="189.0" height="19" rx="4" fill="#38bdf8"/>
+    <rect x="264" y="251" width="181.7" height="19" rx="4" fill="#586575"/>
 
     <!-- Section 2 bars -->
     <g fill="#475261">
@@ -94,11 +94,11 @@
     </g>
 
     <g font-size="12.5" font-weight="500">
-      <text x="533.4" y="137" fill="#f0f6fc"><tspan font-weight="700">74.1 tok/s</tspan><tspan dx="7" fill="#6e7681">&#183;</tspan><tspan dx="7" fill="#3fb950">104.5 code</tspan></text>
+      <text x="508.9" y="137" fill="#f0f6fc"><tspan font-weight="700">67.1 tok/s</tspan><tspan dx="7" fill="#6e7681">&#183;</tspan><tspan dx="7" fill="#3fb950">104.3 code</tspan></text>
       <text x="494.9" y="169" fill="#c9d1d9">63.1 tok/s</text>
       <text x="486.5" y="201" fill="#c9d1d9">60.7 tok/s</text>
-      <text x="455.7" y="233" fill="#c9d1d9">51.9 tok/s</text>
-      <text x="442.0" y="265" fill="#f0f6fc"><tspan font-weight="700">48.0 tok/s</tspan><tspan dx="7" fill="#6e7681">&#183;</tspan><tspan dx="7" fill="#38bdf8">78.5 code</tspan></text>
+      <text x="463.0" y="233" fill="#f0f6fc"><tspan font-weight="700">54.0 tok/s</tspan><tspan dx="7" fill="#6e7681">&#183;</tspan><tspan dx="7" fill="#38bdf8">85.7 code</tspan></text>
+      <text x="455.7" y="265" fill="#c9d1d9">51.9 tok/s</text>
 
       <text x="530.6" y="331" fill="#c9d1d9">73.3 tok/s</text>
       <text x="530.2" y="363" fill="#c9d1d9">73.2 tok/s</text>

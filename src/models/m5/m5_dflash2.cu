@@ -55,6 +55,9 @@ struct M5DFlash2 {
     const bf *context_norm, *final_norm, *projection, *pred, *succ;
     bf *taps, *x, *normed, *prepared, *delta, *qkv, *attended, *gate_up, *product, *output, *selector;
     float *scratch, *scores[2];
+    float *qp = nullptr;
+    float *h_qp = nullptr;
+    bool   qp_valid = false;
     int32_t *ids[2];
     std::vector<History> ranges;
     sparkles::VmmSlab cache;
@@ -74,6 +77,7 @@ struct M5DFlash2 {
         if (proposal_start) cudaEventDestroy(proposal_start);
         if (proposal_end) cudaEventDestroy(proposal_end);
         if (host_params) cudaFreeHost(host_params);
+        if (h_qp) cudaFreeHost(h_qp);
         for (auto& pair : graphs)
             for (auto exec : pair) if (exec) cudaGraphExecDestroy(exec);
     }
@@ -484,9 +488,15 @@ bool m5_df::load_proposer(M5Engine* eng, std::string& err, BodyConfig body) {
         err = "DFlash-2 pinned parameters allocation failed";
         return false;
     }
+    if (cudaMallocHost(&df->h_qp, Block * sizeof(float)) != cudaSuccess) {
+        err = "DFlash-2 pinned confidence buffer allocation failed";
+        return false;
+    }
+    std::fill_n(df->h_qp, Block, 0.0f);
+    df->qp = eng->alloc_gpu<float>(Block);
     df->params = eng->alloc_gpu<DraftParams>(1);
     df->scratch = eng->alloc_gpu<float>(AttnScratchFloats);
-    ok = ok && df->params && df->scratch;
+    ok = ok && df->qp && df->params && df->scratch;
     df->ranges.resize(eng->opts.max_batch);
     for (auto& h : df->ranges) h.arbiter.configure(df->code_mtp, df->probe_int);
     df->stride = (L - 1) * Window + size_t(eng->opts.max_ctx);
@@ -567,13 +577,16 @@ void m5_df_observe(M5Engine* eng, unsigned slot, unsigned proposed, unsigned acc
             df.timed_proposals.fetch_add(1, std::memory_order_relaxed);
         }
     }
+    const float* qp_obs = (df.qp_valid && df.h_qp) ? df.h_qp : nullptr;
+    df.qp_valid = false;
+    const bool bf16_mode = (eng->opts.dense_mode == M5_DENSE_BF16);
     if (tree) {
         df.tree_cycles.fetch_add(1, std::memory_order_relaxed);
         if (alternate) df.tree_alternate.fetch_add(1, std::memory_order_relaxed);
-        df.ranges[slot].observe_tree(accepted, alternate);
+        df.ranges[slot].observe_tree(accepted, alternate, qp_obs);
     } else if (!eng->opts.dflash2_draft_len) {
         if (eng->opts.dflash2_tree) df.ranges[slot].observe_tree_burst_linear(accepted);
-        else df.ranges[slot].observe(proposed, accepted);
+        else df.ranges[slot].observe(proposed, accepted, qp_obs, bf16_mode);
     }
     df.cycles.fetch_add(1, std::memory_order_relaxed);
     for (unsigned i = 0; i < proposed; ++i) {
@@ -854,6 +867,7 @@ bool m5_df_draft_dmtp(M5Engine* eng, unsigned slot, unsigned pos, int32_t anchor
     p.adaptive_fork = tree && df.adaptive_fork;
     p.seq = seq;
     p.q = q;
+    p.qp = (!q && df.qp && df.h_qp) ? df.qp : nullptr;
     p.t1_mtp_dev = (use_dmtp_seed || use_dmtp_tree) ? d_t1_mtp : nullptr;
     p.mtp_hidden = mtp_hidden;
     p.dmtp_seed = use_dmtp_seed;
@@ -882,6 +896,13 @@ bool m5_df_draft_dmtp(M5Engine* eng, unsigned slot, unsigned pos, int32_t anchor
         df.graph_replays.fetch_add(1, std::memory_order_relaxed);
     } else if (!enqueue(eng, df, HeadSpecs[head].rows, splits, st, HeadSpecs[head].skip_first)) return false;
     if (df.proposal_end && cudaEventRecord(df.proposal_end, st) != cudaSuccess) return false;
+    df.qp_valid = false;
+    if (p.qp && df.h_qp) {
+        const unsigned n_qp = tree ? 4u : std::min(kd, unsigned(MaxDepth));
+        if (cudaMemcpyAsync(df.h_qp, df.qp, size_t(n_qp) * sizeof(float),
+                            cudaMemcpyDeviceToHost, st) != cudaSuccess) return false;
+        df.qp_valid = true;
+    }
     return cudaPeekAtLastError() == cudaSuccess;
 }
 

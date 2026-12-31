@@ -375,26 +375,33 @@ enum class Regime : uint8_t {
     ProbeDFlash    = 4u  /* Periodic 2-cycle DFlash/dmtp probe */
 };
 
-// Wave 11 ArbiterV2 — 3-Signal Adaptive Multi-Regime Lossless dmtp/DF2 <-> MTP Arbiter:
-//   1. Reasoning gate: instant switch to MTP on [THINK] (34), instant return to DFlash/dmtp on [/THINK] (35).
+// Wave 11+13 ArbiterV2 + PlusTen-AI P3341 Statistical SE Evidence Gate:
+//   1. Reasoning gate: instant switch to MTP on [THINK] (34), instant return to DFlash/dmtp on [/THINK] (35) (0% tax).
 //   2. High-predictability / Code gate: enters MtpHighPredict on suffix_hot or sustained high acceptance
 //      (df_acc >= 0.86 & full_streak >= 3 after >= 6 samples), and NEVER evicts MTP during hot bursts!
-//   3. Low-yield & Live tok/ms Hysteresis:
+//   3. Low-yield & Live tok/ms Hysteresis + P3341 Heavy-Tail Standard-Error Gate (Apache-2.0, PlusTen-AI):
 //      - Escapes DFlash to MtpLowYield if yield < 2.25 after >= 8 samples.
 //      - Fast entropy escape: 2 consecutive low-yield MTP cycles (emitted <= 2) return to DFlash/dmtp.
-//      - Periodic 2-cycle probe every probe_int (32 -> 64 -> 128 exponential backoff) compares
-//        probe_df_tps vs ema_mtp_tps * 1.03 (3% hysteresis band to eliminate oscillation).
+//      - Periodic probe every probe_int (32 -> 64 -> 128 exponential backoff) runs at least ProbeCycles (2)
+//        rounds; aborts immediately at 2 rounds if behind MTP, switches immediately if ahead by
+//        Hysteresis (3%) + z_to_df * SE, and adaptively extends up to ProbeMaxCycles (6) ONLY while
+//        the probed DFlash looks ahead on noisy/heavy-tailed samples without yet clearing SE.
 struct Arbiter {
-    static constexpr int32_t  Open        = 34;
-    static constexpr int32_t  Close       = 35;
-    static constexpr unsigned MinDwell    = 8u;
-    static constexpr unsigned ProbeCycles = 2u;
-    static constexpr unsigned ProbeInit   = 32u;
-    static constexpr unsigned ProbeMax    = 128u;
-    static constexpr float    Hysteresis  = 1.03f;
-    static constexpr float    TpsAlpha    = 0.20f;
-    static constexpr float    LowYieldTh  = 2.25f;
-    static constexpr float    HighAccTh   = 0.86f;
+    static constexpr int32_t  Open           = 34;
+    static constexpr int32_t  Close          = 35;
+    static constexpr unsigned MinDwell       = 8u;
+    static constexpr unsigned ProbeCycles    = 2u;
+    static constexpr unsigned ProbeMaxCycles = 6u;
+    static constexpr unsigned ProbeInit      = 32u;
+    static constexpr unsigned ProbeMax       = 128u;
+    static constexpr float    Hysteresis     = 1.03f;
+    static constexpr float    TpsAlpha       = 0.20f;
+    static constexpr float    StatDecay      = 31.0f / 32.0f;
+    static constexpr float    StatPriorK0    = 2.0f;
+    static constexpr float    StatSigma0Rel  = 0.04f;
+    static constexpr float    StatZToDf      = 1.5f;
+    static constexpr float    LowYieldTh     = 2.25f;
+    static constexpr float    HighAccTh      = 0.86f;
 
     Regime   regime         = Regime::DFlash;
     Regime   probe_origin   = Regime::MtpHighPredict;
@@ -403,6 +410,7 @@ struct Arbiter {
     unsigned samples        = 0u;
     unsigned dwell          = 0u;
     unsigned probe_rem      = 0u;
+    unsigned probe_done     = 0u;
     unsigned probe_base     = ProbeInit;
     unsigned probe_int      = ProbeInit;
     unsigned full_streak    = 0u;
@@ -412,7 +420,12 @@ struct Arbiter {
     float    ema_df_tps     = 0.0f;
     float    ema_mtp_tps    = 0.0f;
     float    probe_tps_sum  = 0.0f;
+    float    probe_tps2_sum = 0.0f;
     unsigned probe_obs      = 0u;
+    // P3341 decayed second-moment accumulators for SE-gated switching
+    float    mtp_wn         = 0.0f;
+    float    mtp_wt         = 0.0f;
+    float    mtp_wq         = 0.0f;
 
     void configure(bool enable_code_mtp, unsigned base_probe_int) {
         code_mtp_en = enable_code_mtp;
@@ -425,6 +438,9 @@ struct Arbiter {
         const unsigned pbase  = probe_base;
         const float prev_df   = ema_df_tps;
         const float prev_mtp  = ema_mtp_tps;
+        const float prev_wn   = mtp_wn;
+        const float prev_wt   = mtp_wt;
+        const float prev_wq   = mtp_wq;
         *this                 = {};
         code_mtp_en           = keep_code;
         probe_base            = pbase;
@@ -432,6 +448,9 @@ struct Arbiter {
         if (keep_tps) {
             ema_df_tps  = prev_df;
             ema_mtp_tps = prev_mtp;
+            mtp_wn      = prev_wn;
+            mtp_wt      = prev_wt;
+            mtp_wq      = prev_wq;
         }
     }
 
@@ -470,10 +489,18 @@ struct Arbiter {
         auto update_ema = [](float& ema, float v) {
             if (v > 0.0f) ema = (ema <= 0.0f) ? v : (ema + TpsAlpha * (v - ema));
         };
+        auto update_mtp_stats = [&](float v) {
+            if (v > 0.0f) {
+                mtp_wn = mtp_wn * StatDecay + 1.0f;
+                mtp_wt = mtp_wt * StatDecay + v;
+                mtp_wq = mtp_wq * StatDecay + v * v;
+            }
+        };
 
         if (regime == Regime::DFlash) {
             if (!used_df) {
                 update_ema(ema_mtp_tps, tps);
+                update_mtp_stats(tps);
                 if (code_mtp_en && suffix_hot) {
                     regime         = Regime::MtpHighPredict;
                     dwell          = 0u;
@@ -522,6 +549,7 @@ struct Arbiter {
         if (regime == Regime::MtpHighPredict || regime == Regime::MtpLowYield) {
             if (used_df) return;
             update_ema(ema_mtp_tps, tps);
+            update_mtp_stats(tps);
             ++dwell;
             // NEVER evict MTP during hot bursts (emitted >= 4).
             // Fast entropy escape: 2 consecutive low-yield MTP cycles (emitted <= 2).
@@ -531,20 +559,24 @@ struct Arbiter {
                 return;
             }
             if (regime == Regime::MtpLowYield && low_mtp_streak >= 2u && dwell >= MinDwell) {
-                probe_origin  = regime;
-                regime        = Regime::ProbeDFlash;
-                probe_rem     = ProbeCycles;
-                probe_tps_sum = 0.0f;
-                probe_obs     = 0u;
+                probe_origin   = regime;
+                regime         = Regime::ProbeDFlash;
+                probe_rem      = ProbeCycles;
+                probe_done     = 0u;
+                probe_tps_sum  = 0.0f;
+                probe_tps2_sum = 0.0f;
+                probe_obs      = 0u;
                 low_mtp_streak = 0u;
                 return;
             }
             if (dwell >= std::max(MinDwell, probe_int)) {
-                probe_origin  = regime;
-                regime        = Regime::ProbeDFlash;
-                probe_rem     = ProbeCycles;
-                probe_tps_sum = 0.0f;
-                probe_obs     = 0u;
+                probe_origin   = regime;
+                regime         = Regime::ProbeDFlash;
+                probe_rem      = ProbeCycles;
+                probe_done     = 0u;
+                probe_tps_sum  = 0.0f;
+                probe_tps2_sum = 0.0f;
+                probe_obs      = 0u;
             }
             return;
         }
@@ -555,8 +587,10 @@ struct Arbiter {
             const float acc_rate = (proposed > 0u) ? (float(accepted) / float(proposed)) : 0.0f;
             if (proposed > 0u) df_acc += (acc_rate - df_acc) * 0.20f;
             update_ema(ema_df_tps, tps);
+            ++probe_done;
             if (tps > 0.0f) {
-                probe_tps_sum += tps;
+                probe_tps_sum  += tps;
+                probe_tps2_sum += tps * tps;
                 ++probe_obs;
             }
             if (probe_rem > 0u) --probe_rem;
@@ -564,14 +598,37 @@ struct Arbiter {
                 const float probe_df_tps = (probe_obs > 0u) ? (probe_tps_sum / float(probe_obs)) : ema_df_tps;
                 bool keep_dflash = false;
                 if (probe_df_tps > 0.0f && ema_mtp_tps > 0.0f) {
-                    keep_dflash = (probe_df_tps > ema_mtp_tps * Hysteresis);
+                    const float gap = probe_df_tps - ema_mtp_tps * Hysteresis;
+                    // PlusTen-AI P3341 SE gate: compute combined SE of probe_df_tps and ema_mtp_tps.
+                    const float n_df   = float(probe_obs > 0u ? probe_obs : 1u);
+                    const float var0   = (StatSigma0Rel * ema_mtp_tps) * (StatSigma0Rel * ema_mtp_tps);
+                    const float vs_df  = (probe_obs >= 2u)
+                        ? std::max(0.0f, probe_tps2_sum / n_df - probe_df_tps * probe_df_tps)
+                        : 0.0f;
+                    const float var_df = (n_df * vs_df + StatPriorK0 * var0) / (n_df + StatPriorK0) / n_df;
+                    float var_mtp = var0 * 0.25f;
+                    if (mtp_wn >= 1.0f) {
+                        const float m_mtp  = mtp_wt / mtp_wn;
+                        const float vs_mtp = std::max(0.0f, mtp_wq / mtp_wn - m_mtp * m_mtp);
+                        var_mtp = (mtp_wn * vs_mtp + StatPriorK0 * var0) / (mtp_wn + StatPriorK0) / mtp_wn;
+                    }
+                    const float sd = std::sqrt(var_df + var_mtp);
+                    if (gap > StatZToDf * sd) {
+                        keep_dflash = true;
+                    } else if (gap > 0.0f && probe_done < ProbeMaxCycles) {
+                        // Probed DFlash looks ahead but noisy/heavy-tailed: extend 1 round (up to ProbeMaxCycles).
+                        probe_rem = 1u;
+                        return;
+                    } else {
+                        keep_dflash = false;
+                    }
                 } else {
                     keep_dflash = (yield >= LowYieldTh) &&
                                   !(probe_origin == Regime::MtpHighPredict && df_acc >= HighAccTh);
                 }
                 if (keep_dflash) {
                     regime         = Regime::DFlash;
-                    samples        = ProbeCycles;
+                    samples        = probe_done;
                     dwell          = 0u;
                     full_streak    = 0u;
                     low_mtp_streak = 0u;
@@ -669,6 +726,85 @@ private:
     }
 };
 
+// PlusTen-AI Apache-2.0 P3342 (dfl_conf32) + dfl_len.h expected-tokens/ms depth selector
+// and P813 tree.cc marginal side-value guard (kSideScale = 0.37f, kTreeFixMs = 0.75f).
+struct DflLenCost {
+    static constexpr float kSideScale = 0.37f;
+    static constexpr float kTreeFixMs = 0.75f;
+    // Calibrated GB10 full-round ms for d in {3, 5, 7} (FP8 default vs Strict BF16).
+    float ms3 = 29.2f;
+    float ms5 = 32.0f;
+    float ms7 = 34.4f;
+
+    static constexpr DflLenCost for_mode(bool bf16_mode) noexcept {
+        return bf16_mode ? DflLenCost{36.5f, 39.2f, 42.0f} : DflLenCost{29.2f, 32.0f, 34.4f};
+    }
+
+    // Choose optimal snapped depth d in {3, 5, 7} from calibrated conditional survival/conf product.
+    unsigned pick_depth(const float* survival, const float* conf_ema, bool have_conf) const noexcept {
+        float reach = 1.0f;
+        float e[8]{};
+        e[0] = 1.0f;
+        for (unsigned j = 0u; j < 7u; ++j) {
+            const float sj = std::min(1.0f, std::max(0.0f, survival[j]));
+            // Blend realized survival with dfl_conf32 (capped by conditional acceptance rate)
+            // so sudden confidence drops pull depth down quickly while preserving empirical calibration.
+            float eff_j = sj;
+            if (have_conf && conf_ema) {
+                const float cj = std::min(1.0f, std::max(0.0f, conf_ema[j]));
+                eff_j = 0.75f * sj + 0.25f * std::min(cj, std::max(sj, 0.35f));
+            }
+            reach *= eff_j;
+            e[j + 1u] = e[j] + reach;
+        }
+        const float r3 = e[3] / ms3;
+        const float r5 = e[5] / ms5;
+        const float r7 = e[7] / ms7;
+        unsigned best = 3u;
+        float best_r = r3;
+        if (r5 > best_r) { best = 5u; best_r = r5; }
+        if (r7 >= best_r) { best = 7u; }
+        return best;
+    }
+
+    // PlusTen-AI tree.cc marginal check: returns true if a high-confidence 4-token spine
+    // (from dfl_conf32 p0..p3) favors switching immediately from Tree8 (max 4 toks) to Linear8 (max 7 toks).
+    static bool spine_conf_favors_linear(const float* qp4) noexcept {
+        if (!qp4) return false;
+        float prod = 1.0f;
+        for (unsigned i = 0u; i < 4u; ++i) {
+            const float p = qp4[i];
+            if (!(p > 0.0f && p <= 1.0f)) return false;
+            prod *= p;
+        }
+        // When cumulative 4-step spine confidence >= 0.45, expected extra tokens on rows 5..7
+        // strictly outweigh the side-branch recovery mass (kSideScale * (1 - p0)).
+        return prod >= 0.45f;
+    }
+};
+
+// Host reference of PlusTen-AI P3342 dfl_conf32: single-warp 32-candidate softmax at T=1 at argmax.
+inline float dfl_conf32_host(const float* scores, unsigned n = Top) noexcept {
+    if (!scores || n == 0u) return 0.0f;
+    float mx = -INFINITY;
+    for (unsigned i = 0u; i < n; ++i) {
+        if (std::isfinite(scores[i]) && scores[i] > mx) mx = scores[i];
+    }
+    if (!std::isfinite(mx)) return 0.0f;
+    float denom = 0.0f;
+    for (unsigned i = 0u; i < n; ++i) {
+        if (std::isfinite(scores[i])) denom += std::exp(scores[i] - mx);
+    }
+    return denom > 0.0f ? (1.0f / denom) : 0.0f;
+}
+
+// PlusTen-AI P168 decode.copy_shared per-slot eligibility predicate for mixed C4/C8 rounds:
+// only overrides a slot's MTP drafts with its strictly request-isolated suffix copy when the
+// unanimous continuation covers all `need` draft positions with strong structural support.
+inline bool copy_shared_slot_eligible(int count, int need, int match_len, int n_ties) noexcept {
+    return need > 0 && count >= need && (match_len >= 6 || n_ties >= 2);
+}
+
 struct History {
     static constexpr int32_t TekkenBeginThink = 34;
     static constexpr int32_t TekkenEndThink   = 35;
@@ -679,8 +815,10 @@ struct History {
     unsigned depth = 7, streak = 0;
     unsigned tree_full_streak = 0;
     bool     tree_burst_linear = false;
+    bool     have_conf = false;
 
     float survival[7] = {.68f, .50f, .39f, .31f, .24f, .18f, .13f};
+    float conf_ema[7] = {.72f, .60f, .50f, .42f, .35f, .28f, .22f};
     bool ready(unsigned pos) const { return begin < end && end == pos; }
     void commit(unsigned pos, unsigned count) {
         if (pos != end) {
@@ -708,9 +846,9 @@ struct History {
         arbiter.observe(false, 1u + accepted, true);
     }
     bool prefer_tree() const { return !tree_burst_linear; }
-    void observe_tree(unsigned accepted, bool alternate) {
+    void observe_tree(unsigned accepted, bool alternate, const float* qp = nullptr) {
         if (!alternate && accepted >= 4u) {
-            if (++tree_full_streak >= 2u) {
+            if (++tree_full_streak >= 2u || DflLenCost::spine_conf_favors_linear(qp)) {
                 tree_burst_linear = true;
                 tree_full_streak = 0u;
             }
@@ -724,29 +862,43 @@ struct History {
             tree_full_streak = 0u;
         }
     }
-    void observe(unsigned proposed, unsigned accepted) {
+    void observe(unsigned proposed, unsigned accepted, const float* qp = nullptr, bool bf16_mode = false) {
         if (proposed != depth || accepted > proposed) return; // EOS/page/budget tail
         for (unsigned j = 0; j < (accepted < proposed ? 7u : proposed); ++j)
             survival[j] += .125f * (float(j < accepted) - survival[j]);
+        if (qp) {
+            const unsigned n_c = std::min(proposed, 7u);
+            for (unsigned j = 0u; j < n_c; ++j) {
+                const float qj = qp[j];
+                if (qj > 0.0f && qj <= 1.0f) {
+                    conf_ema[j] += 0.20f * (qj - conf_ema[j]);
+                    have_conf = true;
+                }
+            }
+        }
 
-        // Wave 10: 3-tier adaptive depth d in {3, 5, 7} backed by L2-normal paired Linear6/Linear8,
-        // grouped Nano QKV, and unified single-pass sparse indexer, with fast streak>=2 jump to d=7.
+        // Wave 10+13: 3-tier adaptive depth d in {3, 5, 7} using PlusTen-AI dfl_conf32 + dfl_len
+        // expected-tokens/ms over calibrated FP8/BF16 GB10 round costs, with streak>=2 jump to d=7.
+        const DflLenCost cost = DflLenCost::for_mode(bf16_mode);
         const float y3 = 1.f + survival[0] + survival[1] + survival[2];
         const float y5 = y3 + survival[3] + survival[4];
         const float y7 = y5 + survival[5] + survival[6];
-        const float r3 = y3 / 29.2f;
-        const float r5 = y5 / 32.0f;
-        const float r7 = y7 / 34.4f;
-        unsigned best = 3u;
-        float best_rate = r3;
-        if (r5 > best_rate) { best = 5u; best_rate = r5; }
-        if (r7 >= best_rate) { best = 7u; best_rate = r7; }
+        const float r3 = y3 / cost.ms3;
+        const float r5 = y5 / cost.ms5;
+        const float r7 = y7 / cost.ms7;
+        unsigned best = have_conf ? cost.pick_depth(survival, conf_ema, true) : 3u;
+        if (!have_conf) {
+            float best_rate = r3;
+            if (r5 > best_rate) { best = 5u; best_rate = r5; }
+            if (r7 >= best_rate) { best = 7u; best_rate = r7; }
+        }
+        const float best_rate    = (best <= 3u) ? r3 : (best <= 5u ? r5 : r7);
         const float current_rate = (depth <= 3u) ? r3 : (depth <= 5u ? r5 : r7);
         streak = (accepted == proposed) ? (streak + 1u) : 0u;
         if (streak >= 2u && depth < 7u) {
             depth = 7u;
             streak = 0u;
-        } else if (best != depth && best_rate > current_rate * 1.015f) {
+        } else if (best != depth && (have_conf || best_rate > current_rate * 1.015f)) {
             depth = best;
             streak = 0u;
         }

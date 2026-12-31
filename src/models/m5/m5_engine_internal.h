@@ -19,6 +19,7 @@
 #include "m5_config.h"
 #include "m5_kernels.h"
 #include "m5_mtp.h"
+#include "m5_pico12.cuh"
 #include "m5_safetensors.h"
 #include "m5_vision.h"
 #include "core/suffix_draft.h"
@@ -1434,6 +1435,9 @@ struct M5Engine {
     std::vector<GpuAlloc> gpu_allocs;
     size_t                gpu_bytes = 0u;
 
+    /* Descriptors behind M5LinearWeight::pico12 (the packed planes themselves are in gpu_allocs) */
+    std::vector<std::unique_ptr<sparkles::m5::M5Pico12Weight>> pico12;
+
     /* Embeddings, final norm & LM head */
     const __nv_bfloat16*         embed_tokens           = nullptr; /* [V, H] */
     const float*                 residual_readout_logit = nullptr; /* [R] */
@@ -2192,7 +2196,7 @@ void launch_wide_write_add(
     cudaStream_t stream);
 
 /* Exact FP32-output dense linear projection (0-ULP match to launch_linear_bf16 pre-BF16-round
- * for BF16/MXFP8/FP8 weights when T < 8 or capturing CUDA Graph). Returns false if caller
+ * for BF16/MXFP8/FP8 weights when T < 8 (BF16: T < 64) or capturing CUDA Graph). Returns false if caller
  * should fall back to BF16 launch_linear_bf16 (e.g. NVFP4/MXFP4 dense or prefill TC). */
 bool try_launch_linear_fp32_out(
     const __nv_bfloat16* X,

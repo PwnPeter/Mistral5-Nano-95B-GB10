@@ -1255,7 +1255,190 @@ static int run_all_wave21a_tests() {
 #include "test_m5_batched_w6.cuh"
 #include "test_m5_wave7.cuh"
 
+static int test_m5_pico12_gpu_parity() {
+    using namespace sparkles::m5;
+    cudaStream_t st = nullptr;
+    if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) return 1;
+
+    uint64_t rng = 0x517cc1b727220a95ULL;
+    auto next_u32 = [&]() -> uint32_t {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        return static_cast<uint32_t>((rng * 2685821657736338717ULL) >> 32);
+    };
+    auto make_bf16 = [&](uint32_t e0, uint32_t n_exp) -> uint16_t {
+        const uint32_t s = next_u32() & 1u;
+        const uint32_t e = e0 + (next_u32() % n_exp);
+        const uint32_t m = next_u32() & 0x7Fu;
+        return static_cast<uint16_t>((s << 15) | (e << 7) | m);
+    };
+
+    struct Case { uint32_t rows, cols; bool two_pal; };
+    const Case cases[] = {
+        {256u,  3072u, false},
+        {1024u,  768u, true},
+    };
+    for (const Case& cs : cases) {
+        const uint32_t rows = cs.rows, cols = cs.cols;
+        std::vector<uint16_t> h_w((size_t)rows * cols);
+        for (uint32_t r = 0u; r < rows; ++r) {
+            const bool dead_row = cs.two_pal && ((r & 3u) == 3u);
+            for (uint32_t c = 0u; c < cols; ++c) {
+                uint16_t v = make_bf16(dead_row ? 72u : 112u, 14u);
+                if ((next_u32() % 997u) == 0u) v = make_bf16(50u, 70u); /* outlier */
+                else if ((next_u32() % 503u) == 0u) v = static_cast<uint16_t>((next_u32() & 0x807Fu)); /* +-0 / subnormal */
+                h_w[(size_t)r * cols + c] = v;
+            }
+        }
+        std::vector<uint16_t> h_x((size_t)16u * cols);
+        for (auto& v : h_x) v = make_bf16(122u, 6u);
+        std::vector<uint16_t> h_y0((size_t)16u * rows);
+        for (auto& v : h_y0) v = make_bf16(122u, 6u);
+
+        __nv_bfloat16 *d_w = nullptr, *d_x = nullptr, *d_y_pico = nullptr, *d_y_raw = nullptr;
+        float *d_yf_pico = nullptr, *d_yf_raw = nullptr;
+        uint8_t *d_scratch = nullptr, *d_mem = nullptr;
+        const size_t w_bytes = h_w.size() * 2u;
+        bool ok =
+            cudaMalloc(&d_w, w_bytes) == cudaSuccess &&
+            cudaMalloc(&d_x, h_x.size() * 2u) == cudaSuccess &&
+            cudaMalloc(&d_y_pico, h_y0.size() * 2u) == cudaSuccess &&
+            cudaMalloc(&d_y_raw,  h_y0.size() * 2u) == cudaSuccess &&
+            cudaMalloc(&d_yf_pico, (size_t)16u * rows * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_yf_raw,  (size_t)16u * rows * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_scratch, m5_pico12_scratch_bytes(rows)) == cudaSuccess;
+        if (!ok) return 1;
+
+        cudaMemcpyAsync(d_w, h_w.data(), w_bytes, cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(d_x, h_x.data(), h_x.size() * 2u, cudaMemcpyHostToDevice, st);
+
+        M5LinearWeight W{};
+        W.format = M5_WEIGHT_BF16;
+        W.rows = rows; W.cols = cols;
+        W.data = d_w;
+
+        M5Pico12Plan plan;
+        if (!m5_pico12_plan(W, d_scratch, plan, st)) {
+            std::fprintf(stderr, "[pico12 GPU] plan failed for %ux%u\n", rows, cols);
+            return 1;
+        }
+        if (plan.two_pal != cs.two_pal || plan.n_outliers == 0u) {
+            std::fprintf(stderr, "[pico12 GPU] unexpected plan two_pal=%d outliers=%u\n",
+                         (int)plan.two_pal, plan.n_outliers);
+            return 1;
+        }
+        if (cudaMalloc(&d_mem, plan.bytes) != cudaSuccess) return 1;
+        M5Pico12Weight P{};
+        if (!m5_pico12_pack(W, plan, d_scratch, d_mem, P, st)) {
+            std::fprintf(stderr, "[pico12 GPU] pack failed for %ux%u\n", rows, cols);
+            return 1;
+        }
+
+        // 1. Exact 0-bit-loss GPU pack -> D2H -> decode round-trip
+        std::vector<uint8_t> h_mem(plan.bytes);
+        cudaMemcpy(h_mem.data(), d_mem, plan.bytes, cudaMemcpyDeviceToHost);
+        M5Pico12Weight P_host = m5_pico12_bind(h_mem.data(), plan, rows, cols, h_w.data());
+        std::vector<uint16_t> h_back((size_t)rows * cols, 0u);
+        m5_pico12_decode_host(P_host, h_back.data());
+        if (h_back != h_w) {
+            std::fprintf(stderr, "[pico12 GPU] 0-bit-loss round-trip MISMATCH on %ux%u!\n", rows, cols);
+            return 1;
+        }
+
+        // 2. GPU GEMV width invariance (T=1 vs T=4/8/16 bit-exact) + cosine/accuracy vs raw BF16
+        std::vector<uint16_t> ref_t1_row0(rows);
+        for (uint32_t T : {1u, 4u, 8u, 16u}) {
+            for (bool acc : {false, true}) {
+                if (acc) {
+                    cudaMemcpyAsync(d_y_pico, h_y0.data(), (size_t)T * rows * 2u, cudaMemcpyHostToDevice, st);
+                    cudaMemcpyAsync(d_y_raw,  h_y0.data(), (size_t)T * rows * 2u, cudaMemcpyHostToDevice, st);
+                }
+                W.pico12 = &P;
+                launch_linear_bf16(d_x, W, d_y_pico, T, acc, st);
+                W.pico12 = nullptr;
+                launch_linear_bf16(d_x, W, d_y_raw, T, acc, st);
+                cudaStreamSynchronize(st);
+
+                std::vector<uint16_t> yp((size_t)T * rows), yr((size_t)T * rows);
+                cudaMemcpy(yp.data(), d_y_pico, yp.size() * 2u, cudaMemcpyDeviceToHost);
+                cudaMemcpy(yr.data(), d_y_raw,  yr.size() * 2u, cudaMemcpyDeviceToHost);
+
+                if (!acc && T == 1u) ref_t1_row0.assign(yp.begin(), yp.begin() + rows);
+                if (!acc && T > 1u) {
+                    for (uint32_t r = 0u; r < rows; ++r) {
+                        if (yp[r] != ref_t1_row0[r]) {
+                            std::fprintf(stderr, "[pico12 GPU] width-invariance diff at T=%u row=%u\n", T, r);
+                            return 1;
+                        }
+                    }
+                }
+                double dot = 0.0, np = 0.0, nr = 0.0;
+                for (size_t i = 0; i < yp.size(); ++i) {
+                    uint32_t up = (uint32_t)yp[i] << 16, ur = (uint32_t)yr[i] << 16;
+                    float fp, fr;
+                    std::memcpy(&fp, &up, 4); std::memcpy(&fr, &ur, 4);
+                    dot += (double)fp * fr; np += (double)fp * fp; nr += (double)fr * fr;
+                }
+                const double cos = dot / (std::sqrt(np) * std::sqrt(nr) + 1e-30);
+                if (!(cos > 0.99999)) {
+                    std::fprintf(stderr, "[pico12 GPU] cosine=%.8f too low at %ux%u T=%u acc=%d\n",
+                                 cos, rows, cols, T, (int)acc);
+                    return 1;
+                }
+            }
+        }
+
+        // 3. Fused ReLU2 and FP32-output paths
+        W.pico12 = &P;
+        launch_linear_bf16_relu2(d_x, W, d_y_pico, 8u, 7.0f, st);
+        W.pico12 = nullptr;
+        launch_linear_bf16_relu2(d_x, W, d_y_raw, 8u, 7.0f, st);
+        W.pico12 = &P;
+        if (!try_launch_linear_fp32_out(d_x, W, d_yf_pico, 4u, st)) return 1;
+        W.pico12 = nullptr;
+        if (!try_launch_linear_fp32_out(d_x, W, d_yf_raw, 4u, st)) return 1;
+        cudaStreamSynchronize(st);
+
+        std::vector<uint16_t> yr_pico((size_t)8u * rows), yr_raw((size_t)8u * rows);
+        cudaMemcpy(yr_pico.data(), d_y_pico, yr_pico.size() * 2u, cudaMemcpyDeviceToHost);
+        cudaMemcpy(yr_raw.data(),  d_y_raw,  yr_raw.size()  * 2u, cudaMemcpyDeviceToHost);
+        {
+            double rdot = 0.0, rnp = 0.0, rnr = 0.0;
+            for (size_t i = 0; i < yr_pico.size(); ++i) {
+                uint32_t up = (uint32_t)yr_pico[i] << 16, ur = (uint32_t)yr_raw[i] << 16;
+                float fp, fr;
+                std::memcpy(&fp, &up, 4); std::memcpy(&fr, &ur, 4);
+                rdot += (double)fp * fr; rnp += (double)fp * fp; rnr += (double)fr * fr;
+            }
+            if (!(rnp > 0.0 && rdot / (std::sqrt(rnp) * std::sqrt(rnr) + 1e-30) > 0.99999)) {
+                std::fprintf(stderr, "[pico12 GPU] ReLU2 parity failed on %ux%u\n", rows, cols);
+                return 1;
+            }
+        }
+
+        std::vector<float> fp_pico((size_t)4u * rows), fp_raw((size_t)4u * rows);
+        cudaMemcpy(fp_pico.data(), d_yf_pico, fp_pico.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(fp_raw.data(),  d_yf_raw,  fp_raw.size()  * sizeof(float), cudaMemcpyDeviceToHost);
+        double dot = 0.0, np = 0.0, nr = 0.0;
+        for (size_t i = 0; i < fp_pico.size(); ++i) {
+            dot += (double)fp_pico[i] * fp_raw[i];
+            np  += (double)fp_pico[i] * fp_pico[i];
+            nr  += (double)fp_raw[i]  * fp_raw[i];
+        }
+        if (!(dot / (std::sqrt(np) * std::sqrt(nr) + 1e-30) > 0.999999)) {
+            std::fprintf(stderr, "[pico12 GPU] FP32-out parity failed on %ux%u\n", rows, cols);
+            return 1;
+        }
+
+        cudaFree(d_mem); cudaFree(d_scratch); cudaFree(d_yf_raw); cudaFree(d_yf_pico);
+        cudaFree(d_y_raw); cudaFree(d_y_pico); cudaFree(d_x); cudaFree(d_w);
+    }
+    cudaStreamDestroy(st);
+    std::printf("[PASS] pico12 v2 GPU 0-bit-loss round-trip (1/2 palettes + CSR outliers), T=1/4/8/16 width-invariance, ReLU2 & FP32-out parity\n");
+    return 0;
+}
+
 static int run_wave2_kernel_tests() {
+    CHECK(test_m5_pico12_gpu_parity() == 0, "pico12 v2 GPU round-trip & GEMV parity");
     CHECK(causal_test::compare() == 0, "Nano target width invariance");
     CHECK(m5_native_w4_tests() == 0, "native Wave 4 prefill parity");
     CHECK(test_m5_routed_w4() == 0, "Wave 4 routed MXFP4 exact parity");

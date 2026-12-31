@@ -26,15 +26,15 @@
       <text x="138" y="242" fill="#8b949e">SmallTide BF16</text>
     </g>
 
-    <rect x="148" y="124" width="171.5" height="20" rx="4" fill="#10b981"/>
+    <rect x="148" y="124" width="173.4" height="20" rx="4" fill="#10b981"/>
     <rect x="148" y="154" width="81.5" height="20" rx="4" fill="#586575"/>
-    <rect x="148" y="198" width="137.8" height="20" rx="4" fill="#38bdf8"/>
+    <rect x="148" y="198" width="141.4" height="20" rx="4" fill="#38bdf8"/>
     <rect x="148" y="228" width="73.2" height="20" rx="4" fill="#586575"/>
 
     <g font-size="12" font-weight="500">
-      <text x="328" y="138" fill="#f0f6fc"><tspan font-weight="700">6,668</tspan><tspan dx="6" fill="#3fb950">2.10&#215;</tspan></text>
+      <text x="329" y="138" fill="#f0f6fc"><tspan font-weight="700">6,743</tspan><tspan dx="6" fill="#3fb950">2.13&#215;</tspan></text>
       <text x="238" y="168" fill="#8b949e">3,171</text>
-      <text x="294" y="212" fill="#f0f6fc"><tspan font-weight="700">5,359</tspan><tspan dx="6" fill="#38bdf8">1.88&#215;</tspan></text>
+      <text x="297" y="212" fill="#f0f6fc"><tspan font-weight="700">5,497</tspan><tspan dx="6" fill="#38bdf8">1.93&#215;</tspan></text>
       <text x="230" y="242" fill="#8b949e">2,848</text>
     </g>
 
@@ -56,15 +56,15 @@
       <text x="568" y="242" fill="#8b949e">SmallTide BF16</text>
     </g>
 
-    <rect x="578" y="124" width="166.5" height="20" rx="4" fill="#10b981"/>
+    <rect x="578" y="124" width="168.9" height="20" rx="4" fill="#10b981"/>
     <rect x="578" y="154" width="147.5" height="20" rx="4" fill="#586575"/>
-    <rect x="578" y="198" width="130.1" height="20" rx="4" fill="#38bdf8"/>
+    <rect x="578" y="198" width="149.2" height="20" rx="4" fill="#38bdf8"/>
     <rect x="578" y="228" width="124.8" height="20" rx="4" fill="#586575"/>
 
     <g font-size="12" font-weight="500">
-      <text x="753" y="138" fill="#f0f6fc"><tspan font-weight="700">240.5</tspan><tspan dx="6" fill="#3fb950">+12.9%</tspan></text>
+      <text x="755" y="138" fill="#f0f6fc"><tspan font-weight="700">244.0</tspan><tspan dx="6" fill="#3fb950">+14.5%</tspan></text>
       <text x="734" y="168" fill="#8b949e">213.1</text>
-      <text x="716" y="212" fill="#f0f6fc"><tspan font-weight="700">187.9</tspan><tspan dx="6" fill="#38bdf8">+4.3%</tspan></text>
+      <text x="735" y="212" fill="#f0f6fc"><tspan font-weight="700">215.5</tspan><tspan dx="6" fill="#38bdf8">+19.6%</tspan></text>
       <text x="711" y="242" fill="#8b949e">180.2</text>
     </g>
 
@@ -74,6 +74,6 @@
       <text x="758" y="276">260</text>
     </g>
 
-    <text x="28" y="300" font-size="11" fill="#6e7681">Pixtral Vision: 0.54 s vs 1.27 s (FP8, 2.35&#215;) &#183; 0.62 s vs 1.36 s (BF16, 2.19&#215;) &#183; 100K 4-user needles: 4/4 vs 2/4 (FP8) &amp; 4/4 vs 3/4 (BF16)</text>
+    <text x="28" y="300" font-size="11" fill="#6e7681">Pixtral Vision: 0.53 s vs 1.27 s (FP8, 2.40&#215;) &#183; 0.73 s vs 1.36 s (BF16, 1.86&#215;) &#183; 100K 4-user needles: 4/4 vs 2/4 (FP8) &amp; 4/4 vs 3/4 (BF16)</text>
   </g>
 </svg>

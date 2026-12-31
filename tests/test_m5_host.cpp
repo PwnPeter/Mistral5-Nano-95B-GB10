@@ -14,6 +14,7 @@
 #include "m5_mqa_layout.h"
 #include "m5_route_layout.h"
 #include "m5_dflash2.h"
+#include "m5_pico12.cuh"
 #include "m5_safetensors.h"
 #include "m5_tokenizer.h"
 #include "m5_vision.h"
@@ -23,6 +24,7 @@
 #include "sparkles_protocol_adapters.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -32,6 +34,7 @@
 #include <fstream>
 #include <functional>
 #include <numeric>
+#include <random>
 #include <set>
 #include <string>
 #include <thread>
@@ -3296,6 +3299,157 @@ int test_m5_dflash2() {
     return 0;
 }
 
+int test_m5_w2_coalesced() {
+    constexpr unsigned D = M5NanoSpec::LATENT_DIM, I = M5NanoSpec::MOE_I;
+    constexpr float fp4[16] = {0,.5,1,1.5,2,3,4,6, -0.f,-.5,-1,-1.5,-2,-3,-4,-6};
+    std::vector<uint8_t> weights(2 * I * D / 2), scales(2 * (I / 32) * D);
+    uint32_t seed = 41;
+    auto random = [&] { return (seed = seed * 1664525u + 1013904223u) >> 16; };
+    for (auto& x : weights) x = uint8_t(random());
+    for (auto& x : scales) x = uint8_t(124 + random() % 6);
+    for (unsigned dim : {D, 384u, 128u}) {
+        const unsigned tile = dim % 256 == 0 ? 256 : 128;
+        const unsigned grid = dim / tile, lanes = tile / 8, subs = 32 / lanes;
+        CHECK(grid == (dim == 128 ? 1u : 3u), "W2 grid");
+        std::vector<int> seen(dim);
+        for (unsigned bx = 0; bx < grid; ++bx) {
+            for (unsigned lane = 0; lane < lanes; ++lane) {
+                const unsigned c8 = bx * lanes + lane;
+                for (unsigned j = 0; j < 8; ++j) ++seen[c8 * 8 + j];
+                for (unsigned k : {0u, 15u, 31u, 32u, 63u, I - 1}) {
+                    const unsigned wi = (I + k) * (dim / 8) + c8;
+                    const unsigned si = (I / 32 + k / 32) * (dim / 8) + c8;
+                    uint32_t word;
+                    std::memcpy(&word, weights.data() + wi * 4, 4);
+                    for (unsigned j = 0; j < 8; ++j) {
+                        const unsigned d = bx * tile + lane * 8 + j;
+                        const unsigned q = weights[(I + k) * (dim / 2) + d / 2];
+                        CHECK(((word >> (4*j)) & 15) == ((q >> (4*(d%2))) & 15), "W2 low/high nibble");
+                        CHECK(si * 8 + j == (I + k) / 32 * dim + d, "W2 UE8M0 group address");
+                    }
+                }
+            }
+        }
+        CHECK(std::count(seen.begin(), seen.end(), 1) == dim, "one W2 writer per column");
+        for (unsigned nnz : {0u, 1u, 7u, 8u, 13u, 37u, 511u, 4095u, 4096u}) {
+            std::vector<int> hits(nnz);
+            for (unsigned w = 0; w < 8; ++w) {
+                const unsigned begin = nnz * w / 8, end = nnz * (w + 1) / 8;
+                CHECK(end - begin <= (nnz + 7) / 8, "unbalanced W2 warp");
+                for (unsigned sub = 0; sub < subs; ++sub)
+                    for (unsigned i = begin + sub; i < end; i += subs) ++hits[i];
+            }
+            CHECK(std::count(hits.begin(), hits.end(), 1) == nnz, "lost or duplicate compacted K");
+        }
+    }
+
+    // First use bounded dyadic products so even a serial K sum is exact. Then
+    // span 40 exponents to catch route-dependent FP32 reassociation at widths 1..8.
+    std::vector<float> mid(8 * I);
+    for (bool stress : {false, true}) {
+        for (auto& x : mid) {
+            const unsigned v = random();
+            x = v % 5 ? 0.f : std::ldexp(float(1 + v % 8), stress ? int(v % 41) - 20 : -2);
+        }
+        for (unsigned d : {0u, 7u, 127u, 128u, 255u, 256u, 767u}) {
+            auto weight = [&](unsigned k) {
+                const unsigned q = weights[(I + k) * (D / 2) + d / 2];
+                return fp4[(q >> (4 * (d & 1))) & 15];
+            };
+            auto scale = [&](unsigned g) { return std::ldexp(1.f, scales[(I / 32 + g) * D + d] - 127); };
+            for (unsigned t = 0; t < 8; ++t) {
+                float serial = 0, ar[8]{};
+                for (unsigned g = 0; g < I / 32; ++g) {
+                    float dot = 0;
+                    for (unsigned k = g * 32; k < g * 32 + 32; ++k) {
+                        const float x = mid[t * I + k];
+                        dot = std::fma(x, weight(k), dot);
+                        serial = std::fma(x, weight(k) * scale(g), serial);
+                    }
+                    ar[g % 8] = std::fma(dot, scale(g), ar[g % 8]);
+                }
+                const float ref = std::accumulate(ar + 1, ar + 8, ar[0]);
+                if (!stress) CHECK(!std::memcmp(&ref, &serial, 4), "fixed K vs serial FP32");
+                for (unsigned cnt = t + 1; cnt <= 8; ++cnt) {
+                    const unsigned pair = (t / 4) * 4 + (t % 4) / 2 * 2;
+                    float sum = 0;
+                    for (unsigned w = 0; w < 8; ++w) {
+                        float partial = 0;
+                        for (unsigned g = w; g < I / 32; g += 8) {
+                            unsigned mask = 0;
+                            for (unsigned r = pair; r < std::min(cnt, pair + 2); ++r)
+                                for (unsigned l = 0; l < 32; ++l)
+                                    if (mid[r * I + 32 * g + l]) mask |= 1u << l;
+                            float dot = 0;
+                            while (mask) {
+                                const unsigned k = g * 32 + __builtin_ctz(mask);
+                                mask &= mask - 1;
+                                const float x = mid[t * I + k];
+                                if (x) dot = std::fma(x, weight(k), dot);
+                            }
+                            partial = std::fma(dot, scale(g), partial);
+                        }
+                        sum += partial;
+                    }
+                    CHECK(!std::memcmp(&ref, &sum, 4), "W2 route changed across verify widths");
+                }
+            }
+        }
+    }
+    std::puts("[PASS] W2 neuron-major 256/128, balanced sparse masks and fixed-K FP32 parity at widths 1..8");
+    return 0;
+}
+
+int test_m5_gdp_w16() {
+    constexpr unsigned H = M5NanoSpec::GDP_HEADS, K = M5_GDP_K_DIM, V = M5_GDP_V_DIM;
+    constexpr unsigned channels = (3 * V + 4 * K) * H, stride = channels + (V + 4) * H;
+    CHECK(H * 2 == 48 && stride == 18528 && channels == 16896, "Nano GDP launch geometry");
+    std::vector<int> seen(2 * channels), state(H * K * V);
+    for (unsigned h = 0; h < H; ++h) {
+        for (unsigned side = 0; side < 2; ++side) {
+            for (unsigned tid = 0; tid < 512; ++tid) {
+                // Each CTA prepares its own chunk of the pair, including both V halves.
+                const unsigned kq = 3 * V * H + (tid / 128 * H + h) * K + tid % 128;
+                ++seen.at(side * channels + kq);
+                if (tid >= 320) {
+                    const unsigned v = tid - 320;
+                    ++seen.at(side * channels + (v / 64 * H + h) * V + v % 64);
+                }
+                const unsigned warp = tid / 32, lane = tid % 32;
+                const unsigned k = warp % 8 * 16 + lane / 4;
+                const unsigned v = side * 32 + warp / 8 * 16 + lane % 4 * 2;
+                for (unsigned dk : {0u, 8u})
+                    for (unsigned dv : {0u, 1u, 8u, 9u})
+                        ++state.at((h * K + k + dk) * V + v + dv);
+            }
+        }
+    }
+    CHECK(std::count(seen.begin(), seen.end(), 1) == 2 * channels, "GDP K0..2/Q and V0..2 bijection per chunk");
+    CHECK(std::count(state.begin(), state.end(), 1) == H * K * V, "GDP [head,key,value] bijection");
+    for (unsigned T : {1u, 2u, 3u, 16u, 17u, 31u, 32u, 33u, 65u}) {
+        std::vector<uint16_t> proj(T * stride);
+        for (unsigned t = 0; t < T; ++t)
+            for (unsigned c = 0; c < channels; ++c)
+                proj[t * stride + H * V + c] = uint16_t(t * 1337 + c);
+        for (unsigned c = 0; c < channels; ++c) {
+            std::array<uint16_t, 3> ref{17, 91, 23}, got = ref;
+            for (unsigned t = 0; t < T; ++t) {
+                if (t && t % 16 == 0)
+                    for (unsigned i = 0; i < 3; ++i)
+                        CHECK(ref[i] == proj[(t - 3 + i) * stride + H * V + c], "GDP chunk history");
+                ref = {ref[1], ref[2], proj[t * stride + H * V + c]};
+            }
+            for (unsigned i = 0; i < 3; ++i) {
+                const unsigned j = T + i;
+                got[i] = j < 3 ? got[j] : proj[(j - 3) * stride + H * V + c];
+            }
+            CHECK(got == ref, "GDP raw BF16 shift for partial or complete chunk");
+        }
+    }
+    std::puts("[PASS] GDP v32_w16 48 CTAs, conv and FP32 state ownership, history shifts and tails");
+    return 0;
+}
+
 int test_m5_ordered_routes() {
     using sparkles::m5::M5RouteSpan;
     // Cover a single hot expert, repeated top-10 lists, disjoint IDs,
@@ -3917,15 +4071,338 @@ int test_m5_wave12_unified() {
     return 0;
 }
 
+/* ---------------------------------------------------------------------------
+ * pico12 v2: lossless 12-bit BF16 packing (m5_pico12.cuh)
+ * ------------------------------------------------------------------------- */
+
+/* [rows, cols] of random signs and mantissas with exponents drawn from [e0, e0 + n_exp). */
+std::vector<uint16_t> pico12_matrix(uint32_t rows, uint32_t cols, uint32_t e0, uint32_t n_exp, std::mt19937& rng) {
+    std::vector<uint16_t> w((size_t)rows * cols);
+    for (uint16_t& b : w) {
+        const uint32_t r = rng();
+        b = (uint16_t)((r & 0x807Fu) | ((e0 + (r >> 16) % n_exp) << 7));
+    }
+    return w;
+}
+
+/* Packs `w`, checks the plan, the CSR invariants and the bit-for-bit round trip. */
+int pico12_check_pack(const std::vector<uint16_t>& w, uint32_t rows, uint32_t cols, bool want_two_pal,
+                      sparkles::m5::M5Pico12Plan& plan, std::vector<uint8_t>& mem, sparkles::m5::M5Pico12Weight& P) {
+    using namespace sparkles::m5;
+    CHECK(m5_pico12_encode_host(w.data(), rows, cols, plan, mem, P), "pico12 must accept this matrix");
+    CHECK(plan.two_pal == want_two_pal && (P.row_pal != nullptr) == want_two_pal, "unexpected palette count");
+    CHECK(mem.size() == plan.bytes && plan.bytes * 100u < w.size() * 2u * 92u, "packed size gate (< 92% of raw)");
+    CHECK((P.tile_off != nullptr) == (plan.n_outliers > 0u), "a CSR list exists exactly when there are outliers");
+
+    size_t escapes = 0u;
+    for (uint8_t b : std::vector<uint8_t>(P.hi, P.hi + w.size() / 2u)) escapes += ((b & 15u) == 15u) + ((b >> 4) == 15u);
+    CHECK(escapes == plan.n_outliers, "every escape nibble has one CSR entry");
+    for (uint32_t t = 0u; P.tile_off && t < rows / 16u; ++t) {
+        CHECK(P.tile_off[t + 1u] - P.tile_off[t] <= plan.max_tile && plan.max_tile <= 4096u, "per-tile outlier cap");
+        for (uint32_t o = P.tile_off[t]; o < P.tile_off[t + 1u]; ++o) {
+            CHECK(o == P.tile_off[t] || P.out_rc[o - 1u] < P.out_rc[o], "outliers ascend by (row, col) inside a tile");
+        }
+    }
+
+    std::vector<uint16_t> back(w.size(), 0xDEADu);
+    m5_pico12_decode_host(P, back.data());
+    CHECK(back == w, "pico12 round trip must be bit-identical");
+    return 0;
+}
+
+int test_m5_pico12_codec() {
+    using namespace sparkles::m5;
+
+    /* Palette: top 14 nonzero exponents, ties to the smaller one, exponent 0 neither stored nor an outlier. */
+    {
+        uint32_t hist[256] = {};
+        hist[0]   = 1000000u;
+        hist[255] = 5000u; /* Inf/NaN compete like any other exponent */
+        for (uint32_t i = 0u; i < 20u; ++i) hist[100u + i] = 900u - 10u * (i / 2u);
+        M5Pico12ExpMap map;
+        uint32_t       lut[4];
+        const uint32_t n_out = m5_pico12_build_palette(hist, map, lut);
+        CHECK(map.map[0] == 0u && map.map[255] == 1u, "exponent 0 is reserved, the most frequent one comes first");
+        for (uint32_t i = 0u; i < 13u; ++i) CHECK(map.map[100u + i] == i + 2u, "count order, ties to the smaller exponent");
+        uint32_t want_out = 0u;
+        for (uint32_t i = 13u; i < 20u; ++i) {
+            CHECK(map.map[100u + i] == 15u, "the 15th exponent and later escape");
+            want_out += hist[100u + i];
+        }
+        CHECK(n_out == want_out, "outlier count");
+        CHECK((lut[0] & 0xFFu) == 0u && (lut[3] >> 24) == 0u, "nibbles 0 and 15 decode to exponent 0");
+        for (uint32_t nib = 1u; nib <= 14u; ++nib) {
+            CHECK(map.map[(lut[nib >> 2] >> ((nib & 3u) * 8u)) & 0xFFu] == nib, "lut inverts the map");
+        }
+    }
+
+    /* encode1 -> decode4 over all 65,536 codes, every palette slot and every position in the word. */
+    for (uint32_t code = 0u; code < 65536u; ++code) {
+        const uint32_t e = (code >> 7) & 0xFFu;
+        for (uint32_t nib = 0u; nib < 16u; ++nib) {
+            if ((nib == 0u) != (e == 0u) && nib != 15u) continue; /* nibble 0 is exponent 0 and nothing else */
+            uint8_t  map[256] = {};
+            uint32_t lut[4]   = {}, lo;
+            map[e] = (uint8_t)nib;
+            if (nib != 15u) lut[nib >> 2] = e << ((nib & 3u) * 8u);
+            CHECK(m5_pico12_encode1(code, map, lo) == nib, "encode1 nibble");
+            for (uint32_t pos = 0u; pos < 4u; ++pos) {
+                const M5Pico12x4 v = m5_pico12_decode4(lo << (pos * 8u), 0xABCD0000u | nib << (pos * 4u), lut);
+                const uint64_t   got = (uint64_t)v.w23 << 32 | v.w01;
+                CHECK(got == (uint64_t)(nib == 15u ? 0u : code) << (pos * 16u), "decode4 is bit-exact, outliers read as +0.0");
+            }
+        }
+    }
+
+    M5Pico12Plan plan;
+    M5Pico12Weight P;
+    std::vector<uint8_t> mem;
+    std::mt19937 rng(20260713u);
+
+    /* One palette, no outliers: 14 exponents plus signed zeros and subnormals. */
+    {
+        std::vector<uint16_t> w = pico12_matrix(256u, 3072u, 110u, 14u, rng);
+        for (size_t i = 0u; i < w.size(); i += 97u) w[i] &= 0x807Fu;
+        w[1] = 0x0000u; w[2] = 0x8000u; w[3] = 0x0001u; w[4] = 0x807Fu;
+        if (pico12_check_pack(w, 256u, 3072u, false, plan, mem, P)) return 1;
+        CHECK(plan.n_outliers == 0u && plan.bytes == w.size() * 3u / 2u, "exactly 12 bits per weight without outliers");
+    }
+
+    /* One palette with outliers: every BF16 code (both infinities, all NaN payloads, all rare exponents) is present. */
+    {
+        std::vector<uint16_t> w = pico12_matrix(1024u, 3072u, 110u, 14u, rng);
+        for (uint32_t code = 0u; code < 65536u; ++code) w[(size_t)code * 48u + code % 48u] = (uint16_t)code;
+        if (pico12_check_pack(w, 1024u, 3072u, false, plan, mem, P)) return 1;
+        CHECK(plan.n_outliers == (255u - 14u) * 256u, "all 241 exponents outside the palette escape, exponent 0 does not");
+    }
+
+    /* Two palettes: dead rows live 40 binades lower. The row count leaves the last palette word half used. */
+    {
+        const uint32_t rows = 272u, cols = 3072u;
+        std::vector<uint16_t> w = pico12_matrix(rows, cols, 110u, 14u, rng), dead = pico12_matrix(rows, cols, 70u, 14u, rng);
+        for (uint32_t r = 0u; r < rows; ++r) {
+            if (r % 5u == 3u) std::copy_n(&dead[(size_t)r * cols], cols, &w[(size_t)r * cols]);
+        }
+        const uint16_t rare[] = {0x7F80u, 0xFF80u, 0x7FC1u, 0xFFFFu, 0x7F7Fu, 0x0080u, 0x8000u, 0x0001u, 0x807Fu};
+        for (size_t i = 0u; i < 900u; ++i) w[i * 919u] = rare[i % 9u];
+        if (pico12_check_pack(w, rows, cols, true, plan, mem, P)) return 1;
+        CHECK(plan.n_outliers == 600u, "only the 6 rare nonzero exponents escape");
+        for (uint32_t r = 0u; r < rows; ++r) {
+            CHECK(((P.row_pal[r >> 5] >> (r & 31u)) & 1u) == (r % 5u == 3u ? 1u : 0u), "dead rows use palette 1");
+        }
+    }
+
+    /* Kept raw: incompressible bits, one tile over the outlier cap, shapes the kernel does not tile. */
+    {
+        std::vector<uint16_t> w(256u * 3072u);
+        for (uint16_t& b : w) b = (uint16_t)rng();
+        CHECK(!m5_pico12_encode_host(w.data(), 256u, 3072u, plan, mem, P), "random bits do not compress");
+        /* An outlier costs 6 bytes more: one weight in 20 gives 90% of the raw size, one in 15 gives 95%. */
+        for (const uint32_t every : {20u, 15u}) {
+            w = pico12_matrix(256u, 3072u, 110u, 14u, rng);
+            const std::vector<uint16_t> rare = pico12_matrix(256u, 3072u, 40u, 60u, rng);
+            for (size_t i = 0u; i < w.size(); i += every) w[i] = rare[i];
+            CHECK(m5_pico12_encode_host(w.data(), 256u, 3072u, plan, mem, P) == (every == 20u), "the gate sits at 92% of raw");
+        }
+        w = pico12_matrix(1024u, 3072u, 110u, 14u, rng);
+        const std::vector<uint16_t> hot = pico12_matrix(16u, 3072u, 60u, 120u, rng);
+        std::copy(hot.begin(), hot.end(), w.begin() + 512u * 3072u);
+        CHECK(!m5_pico12_encode_host(w.data(), 1024u, 3072u, plan, mem, P), "a tile above 4096 outliers keeps the matrix raw");
+        CHECK(!m5_pico12_eligible(128u, 4096u) && !m5_pico12_eligible(4096u, 256u) && !m5_pico12_eligible(256u, 1024u) &&
+              !m5_pico12_eligible(1032u, 3072u) && !m5_pico12_eligible(4096u, 3104u) && m5_pico12_eligible(3072u, 768u),
+              "eligibility");
+    }
+    CHECK(m5_pico12_kw(768u) == 6u && m5_pico12_kw(1536u) == 8u && m5_pico12_kw(12288u) == 8u, "split-K width from the shape");
+
+    std::puts("[PASS] pico12 v2: palette choice, 65,536-code bit-exact codec, sorted tile CSR, 1/2 palettes, raw fallback");
+    return 0;
+}
+
+/* GEMV over the packed planes with the kernel's own index math, against the raw BF16 matrix. Sums are exact integers
+ * (units of 2^(e0 - 268)), so a lost, duplicated or misplaced weight cannot hide behind FP32 rounding. */
+int test_m5_pico12_gemv_parity() {
+    using namespace sparkles::m5;
+    constexpr uint32_t WE0 = 64u, XE0 = 120u;
+    auto mul = [](uint16_t x, uint16_t w) -> __int128 {
+        const uint32_t ex = (x >> 7) & 0xFFu, ew = (w >> 7) & 0xFFu;
+        if (ex == 0u || ew == 0u) return 0; /* this test only draws +-0.0 there */
+        const __int128 m = (__int128)((x & 0x7Fu) | 0x80u) * ((w & 0x7Fu) | 0x80u) * ((__int128)1 << (ex - XE0 + ew - WE0));
+        return ((x ^ w) & 0x8000u) ? -m : m;
+    };
+    auto bf = [](uint16_t b) { const uint32_t u = (uint32_t)b << 16; float f; std::memcpy(&f, &u, 4u); return f; };
+    /* store_linear_out: FP32 -> (+ Y) -> BF16 -> optional clamped ReLU^2 -> BF16. */
+    auto store = [&](__int128 acc, uint16_t y, bool accumulate, bool relu2) -> uint16_t {
+        float v = std::ldexp((float)acc, (int)(WE0 + XE0) - 268);
+        if (accumulate) v += bf(y);
+        const uint16_t r = f32_to_bf16(v);
+        if (!relu2) return r;
+        if (!(bf(r) > 0.0f)) return 0u;
+        v = bf(f32_to_bf16(16.0f * std::tanh(bf(r) * (1.0f / 16.0f))));
+        return f32_to_bf16(v * v);
+    };
+
+    struct Shape { uint32_t rows, cols; bool two_pal; };
+    std::mt19937 rng(75u);
+    for (const auto& [rows, cols, two_pal] : {Shape{256u, 3072u, false}, Shape{768u, 768u, true}, Shape{768u, 768u, false}, Shape{272u, 2048u, true}}) {
+        /* Outliers in both palettes' rows, several per row so the CSR chains are not trivial. */
+        std::vector<uint16_t> w = pico12_matrix(rows, cols, 104u, 14u, rng);
+        const std::vector<uint16_t> dead = pico12_matrix(rows, cols, 70u, 14u, rng), rare = pico12_matrix(rows, cols, WE0, 60u, rng);
+        for (uint32_t r = 0u; two_pal && r < rows; r += 3u) std::copy_n(&dead[(size_t)r * cols], cols, &w[(size_t)r * cols]);
+        for (size_t i = 5u; i < w.size(); i += 331u) w[i] = rare[i];
+        for (size_t i = 9u; i < w.size(); i += 211u) w[i] &= 0x8000u;
+
+        M5Pico12Plan plan;
+        M5Pico12Weight P;
+        std::vector<uint8_t> mem;
+        if (pico12_check_pack(w, rows, cols, two_pal, plan, mem, P)) return 1;
+        CHECK(plan.n_outliers > rows, "the parity matrix must exercise the CSR epilogue");
+
+        const std::vector<uint16_t> X = pico12_matrix(16u, cols, XE0, 8u, rng), Y0 = pico12_matrix(16u, rows, 120u, 8u, rng);
+        for (const uint32_t T : {1u, 4u, 8u, 16u}) {
+            std::vector<__int128> raw((size_t)T * rows), acc((size_t)T * rows);
+            for (uint32_t n = 0u; n < T; ++n) {
+                for (uint32_t r = 0u; r < rows; ++r) {
+                    for (uint32_t c = 0u; c < cols; ++c) raw[(size_t)n * rows + r] += mul(X[(size_t)n * cols + c], w[(size_t)r * cols + c]);
+                }
+            }
+            /* k_m5_linear_bf16_pico12_wmma_n16_sk: warp / quarter-warp t / MMA step s own 4 columns per row. */
+            const uint32_t kw = m5_pico12_kw(cols);
+            for (uint32_t r = 0u; r < rows; ++r) {
+                const uint32_t* lut = P.lut[P.row_pal ? (P.row_pal[r >> 5] >> (r & 31u)) & 1u : 0u];
+                for (uint32_t warp = 0u; warp < kw; ++warp) {
+                    for (uint32_t k = warp * 128u; k < cols; k += kw * 128u) {
+                        for (uint32_t ts = 0u; ts < 32u; ++ts) {
+                            const uint32_t t = ts >> 3, s = ts & 7u, c = k + t * 32u + s * 4u;
+                            uint32_t lo;
+                            uint16_t hi;
+                            std::memcpy(&lo, P.lo + (size_t)r * cols + k + t * 32u + s * 4u, 4u);
+                            std::memcpy(&hi, P.hi + (size_t)r * (cols >> 1) + (k >> 1) + t * 16u + s * 2u, 2u);
+                            const M5Pico12x4 v = m5_pico12_decode4(lo, hi, *reinterpret_cast<const uint32_t(*)[4]>(lut));
+                            const uint16_t   a[4] = {(uint16_t)v.w01, (uint16_t)(v.w01 >> 16), (uint16_t)v.w23, (uint16_t)(v.w23 >> 16)};
+                            for (uint32_t n = 0u; n < T; ++n) {
+                                for (uint32_t j = 0u; j < 4u; ++j) acc[(size_t)n * rows + r] += mul(X[(size_t)n * cols + c + j], a[j]);
+                            }
+                        }
+                    }
+                }
+                for (uint32_t o = P.tile_off[r / 16u]; o < P.tile_off[r / 16u + 1u]; ++o) {
+                    if ((P.out_rc[o] >> 28) != (r & 15u)) continue;
+                    for (uint32_t n = 0u; n < T; ++n) {
+                        acc[(size_t)n * rows + r] += mul(X[(size_t)n * cols + (P.out_rc[o] & 0x0FFFFFFFu)], P.out_val[o]);
+                    }
+                }
+            }
+            CHECK(acc == raw, "pico12 GEMV must equal the raw BF16 GEMV exactly");
+            for (size_t i = 0u; i < acc.size(); ++i) {
+                for (const auto& [accumulate, relu2] : {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}}) {
+                    CHECK(store(acc[i], Y0[i], accumulate, relu2) == store(raw[i], Y0[i], accumulate, relu2),
+                          "BF16, accumulate and fused ReLU2 outputs must be bit-identical");
+                }
+            }
+        }
+    }
+    std::puts("[PASS] pico12 v2: exact GEMV parity with raw BF16 at T=1/4/8/16 (1 and 2 palettes, CSR outliers, accumulate, ReLU2)");
+    return 0;
+}
+
+int test_m5_w13_plusten_spec() {
+    using m5_df::Arbiter;
+    using m5_df::DflLenCost;
+    using m5_df::History;
+    using m5_df::Regime;
+
+    // 1. PlusTen-AI P3342 dfl_conf32 host reference parity
+    {
+        float scores[m5_df::Top];
+        for (unsigned i = 0u; i < m5_df::Top; ++i) scores[i] = -10.0f;
+        scores[0] = 10.0f;
+        const float sharp = m5_df::dfl_conf32_host(scores);
+        CHECK(sharp > 0.9999f && sharp <= 1.0f, "dfl_conf32 peaks near 1.0 on dominant candidate");
+
+        for (unsigned i = 0u; i < m5_df::Top; ++i) scores[i] = 2.0f;
+        const float unif = m5_df::dfl_conf32_host(scores);
+        CHECK(std::fabs(unif - (1.0f / 32.0f)) < 1e-6f, "dfl_conf32 equals 1/32 on uniform 32 candidates");
+
+        for (unsigned i = 0u; i < m5_df::Top; ++i) scores[i] = -100.0f;
+        scores[3] = 5.0f;
+        scores[7] = 5.0f;
+        const float tie2 = m5_df::dfl_conf32_host(scores);
+        CHECK(std::fabs(tie2 - 0.5f) < 1e-6f, "dfl_conf32 equals 0.5 on two tied leaders");
+    }
+
+    // 2. PlusTen-AI dfl_len expected-tok/ms depth selector (FP8 & BF16) + tree.cc spine confidence gate
+    {
+        const float low_s[7]  = {0.30f, 0.25f, 0.20f, 0.15f, 0.10f, 0.08f, 0.05f};
+        const float low_c[7]  = {0.25f, 0.20f, 0.15f, 0.12f, 0.10f, 0.08f, 0.05f};
+        const float high_s[7] = {0.95f, 0.92f, 0.90f, 0.88f, 0.85f, 0.82f, 0.80f};
+        const float high_c[7] = {0.96f, 0.94f, 0.92f, 0.90f, 0.88f, 0.85f, 0.82f};
+        const auto fp8_cost  = DflLenCost::for_mode(false);
+        const auto bf16_cost = DflLenCost::for_mode(true);
+        CHECK(fp8_cost.pick_depth(low_s, low_c, true) == 3u, "FP8 low confidence selects d=3");
+        CHECK(bf16_cost.pick_depth(low_s, low_c, true) == 3u, "BF16 low confidence selects d=3");
+        CHECK(fp8_cost.pick_depth(high_s, high_c, true) == 7u, "FP8 high confidence selects d=7");
+        CHECK(bf16_cost.pick_depth(high_s, high_c, true) == 7u, "BF16 high confidence selects d=7");
+
+        // High-confidence 4-token spine switches Tree8 -> Linear8 in 1 cycle instead of 2
+        const float hi_qp[4] = {0.92f, 0.88f, 0.85f, 0.84f}; // product ~ 0.578 >= 0.45
+        const float lo_qp[4] = {0.65f, 0.60f, 0.55f, 0.50f}; // product ~ 0.107 < 0.45
+        CHECK(DflLenCost::spine_conf_favors_linear(hi_qp), "high 4-tok spine conf favors linear");
+        CHECK(!DflLenCost::spine_conf_favors_linear(lo_qp), "low 4-tok spine conf keeps tree");
+        History h_hi{};
+        h_hi.observe_tree(4u, false, hi_qp);
+        CHECK(!h_hi.prefer_tree(), "high dfl_conf32 full tree promotes immediately to linear burst");
+        History h_lo{};
+        h_lo.observe_tree(4u, false, lo_qp);
+        CHECK(h_lo.prefer_tree(), "low dfl_conf32 single full tree waits for streak=2");
+        h_lo.observe_tree(4u, false, lo_qp);
+        CHECK(!h_lo.prefer_tree(), "streak=2 still promotes to linear burst");
+    }
+
+    // 3. PlusTen-AI P3341 SE-gated Arbiter: heavy-tailed noisy 2-cycle probe extends instead of false flip!
+    {
+        Arbiter a{};
+        a.configure(true, 32u);
+        a.observe_timed(true, 7u, 7u, 8u, 80.0f, true, /*suffix_hot=*/true);
+        for (int i = 0; i < 32; ++i)
+            a.observe_timed(false, 3u, 3u, 4u, 4.0f / 0.105f, true, false);
+        CHECK(a.is_probing(), "cycle 32 opens ProbeDFlash");
+
+        // Noisy heavy-tailed probe: cycle 1 = 0.060 tok/ms, cycle 2 = 0.180 tok/ms (mean = 0.120 > 1.03*0.105,
+        // but huge variance => SE gate must extend probe rather than falsely switching at cycle 2!).
+        a.observe_timed(true, 7u, 1u, 2u, 2.0f / 0.060f, true, false);
+        a.observe_timed(true, 7u, 7u, 8u, 8.0f / 0.180f, true, false);
+        CHECK(a.is_probing() && a.probe_rem == 1u && a.probe_done == 2u,
+              "P3341 SE gate must extend noisy heavy-tailed probe instead of premature switch");
+        // If subsequent cycles collapse back below MTP, probe aborts cleanly to MTP with 64 backoff
+        a.observe_timed(true, 7u, 1u, 2u, 2.0f / 0.070f, true, false);
+        CHECK(a.regime == Regime::MtpHighPredict && a.probe_int == 64u,
+              "noisy probe collapsing below MTP returns cleanly to MTP and backs off");
+    }
+
+    // 4. PlusTen-AI P168 decode.copy_shared per-slot eligibility & request isolation
+    {
+        CHECK(m5_df::copy_shared_slot_eligible(3, 3, 8, 1), "long exact span eligible for copy_shared");
+        CHECK(m5_df::copy_shared_slot_eligible(3, 3, 4, 2), "multi-tie unanimous span eligible for copy_shared");
+        CHECK(!m5_df::copy_shared_slot_eligible(2, 3, 12, 3), "short count < need rejected");
+        CHECK(!m5_df::copy_shared_slot_eligible(3, 3, 4, 1), "weak single-tie short match rejected");
+        CHECK(!m5_df::copy_shared_slot_eligible(3, 0, 12, 3), "need == 0 rejected");
+    }
+
+    std::puts("[PASS] Wave 13 Arm 3 (PlusTen-AI P3342 dfl_conf32, dfl_len, P3341 SE-gated Arbiter & P168 copy_shared)");
+    return 0;
+}
+
 } /* anonymous namespace */
 
 int main(int argc, char** argv) {
-    char tmpl[] = "/tmp/sparkles_m5_test_XXXXXX";
-    char* tmp_c = ::mkdtemp(tmpl);
+    std::string tmpl = (std::filesystem::temp_directory_path() / "sparkles_m5_test_XXXXXX").string();
+    char* tmp_c = ::mkdtemp(tmpl.data());
     CHECK(tmp_c != nullptr, "mkdtemp failed");
     const std::string tmp_dir(tmp_c);
 
     int rc = test_wave2_dflash2_host();
+    if (rc == 0 && test_m5_w2_coalesced() != 0) rc = 1;
+    if (rc == 0 && test_m5_gdp_w16() != 0) rc = 1;
     if (rc == 0 && test_m5_ordered_routes() != 0) rc = 1;
     if (rc == 0 && test_m5_split_layout() != 0) rc = 1;
     if (rc == 0 && test_m5_q2_screen_layout() != 0) rc = 1;
@@ -3933,6 +4410,9 @@ int main(int argc, char** argv) {
     if (rc == 0 && test_m5_arbiter_v2() != 0) rc = 1;
     if (rc == 0 && test_m5_dmtp_and_hybrid_leviathan() != 0) rc = 1;
     if (rc == 0 && test_m5_wave12_unified() != 0) rc = 1;
+    if (rc == 0 && test_m5_pico12_codec() != 0) rc = 1;
+    if (rc == 0 && test_m5_pico12_gemv_parity() != 0) rc = 1;
+    if (rc == 0 && test_m5_w13_plusten_spec() != 0) rc = 1;
     if (rc == 0 && test_m5_dflash2() != 0) rc = 1;
     if (rc == 0 && test_nano_flash_patterns_and_config(tmp_dir) != 0) rc = 1;
     if (rc == 0 && test_sharded_safetensors(tmp_dir) != 0)            rc = 1;

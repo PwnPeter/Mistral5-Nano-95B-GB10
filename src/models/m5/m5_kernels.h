@@ -41,6 +41,9 @@ bool m5_set_tree_pair_tiles(bool enabled);
 /* Default deterministic seed for Wave 23A block-16 Randomized Hadamard Transform (WHT-16 / DENSEW4R1). */
 constexpr uint32_t M5_WHT16_DEFAULT_SEED = 0x9E3779B9u;
 
+struct M5Pico12Weight; /* m5_pico12.cuh */
+struct M5Pico12Plan;
+
 /* Descriptor for a linear projection matrix supporting BF16, MXFP8, MXFP4, NVFP4, or FP8 (tensor/channel/block-128). */
 struct M5LinearWeight {
     M5WeightFormat format    = M5_WEIGHT_BF16;
@@ -60,6 +63,8 @@ struct M5LinearWeight {
      * and NVFP4 linear kernels fuse X_rot = X * diag(s) * (1/4 H_16) online with zero extra launches. */
     bool           wht16_rht  = false;
     uint32_t       wht16_seed = 0u;
+    /* Optional lossless 12-bit copy of BF16 `data` (pico12 v2), read instead of it for T <= 16. Owned by M5Engine. */
+    const M5Pico12Weight* pico12 = nullptr;
 };
 
 /* Descriptor for stacked 512-expert routed weights [E, out, in]. */
@@ -289,7 +294,7 @@ void launch_linear_bf16(
  *   Y[T, rows] = clamped_relu2(bf16(X[T, cols] @ W[rows, cols]^T), relu2_clamp)
  * Fuses clamped ReLU^2 directly into the linear epilogue for T <= 63 (all decode T=1..32
  * and verify T=2..32 CUDA Graphs, plus eager T < 8 and NVFP4 T <= 63) AND directly into the
- * SM121 MXFP8 / NVFP4 Early-TMA prefill epilogues for T >= 64 (when relu2_clamp > 0),
+ * SM121 MXFP8 / NVFP4 / BF16 prefill epilogues for T >= 64 (when relu2_clamp > 0),
  * eliminating 32 kernel launches + 32 intermediate BF16 round-trips per step on Mistral 5 Nano
  * while preserving 0-ULP bit-exact BF16 rounding semantics. */
 void launch_linear_bf16_relu2(
@@ -300,9 +305,16 @@ void launch_linear_bf16_relu2(
     float relu2_clamp,
     cudaStream_t stream);
 
+/* Lossless 12-bit packing of a BF16 matrix (pico12 v2, m5_pico12.cuh). plan() measures W and returns false when it
+ * should stay raw; pack() then fills `mem` (plan.bytes bytes, owned by the caller) and describes it in `out`.
+ * `scratch` is device memory of m5_pico12_scratch_bytes(W.rows) bytes. Both return with the stream idle. */
+bool m5_pico12_plan(const M5LinearWeight& W, void* scratch, M5Pico12Plan& plan, cudaStream_t stream);
+bool m5_pico12_pack(const M5LinearWeight& W, const M5Pico12Plan& plan, void* scratch, void* mem, M5Pico12Weight& out,
+                    cudaStream_t stream);
+
 /* SM121 Tensor Core prefill linear dispatcher (kernels_prefill.cu).
  * When relu2_clamp > 0.0f and accumulate == false, fuses Clamped ReLU^2 directly into
- * MXFP8 / NVFP4 Early-TMA epilogues (0-ULP bit-exact to linear -> BF16 -> launch_clamped_relu2_inplace)
+ * MXFP8 / NVFP4 / BF16 epilogues (0-ULP bit-exact to linear -> BF16 -> launch_clamped_relu2_inplace)
  * and cleanly falls back to launch_clamped_relu2_inplace on non-TMA formats/paths.
  * If prepacked_x is supplied, read the output of launch_nano_wide_write_pack
  * instead of X. Return false before any GEMM that would need a BF16 input.

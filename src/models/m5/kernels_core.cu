@@ -8629,6 +8629,16 @@ __global__ void __launch_bounds__(256) k_apply_vocab_bitmask(
 
 } /* anonymous namespace */
 
+} /* namespace m5 */
+} /* namespace sparkles */
+
+/* pico12 kernels and launchers: they reuse the helpers and store_linear_out above. */
+#define M5_PICO12_KERNELS 1
+#include "m5_pico12.cuh"
+
+namespace sparkles {
+namespace m5 {
+
 /* ============================================================================
  * Host Launchers
  * ============================================================================ */
@@ -9411,6 +9421,13 @@ static bool try_launch_tree_bf16(const __nv_bfloat16* X, const M5LinearWeight& W
     return true;
 }
 
+/* BF16 T in [8, 63] belongs to launch_bf16_hmma_batched: graph-capturable with ReLU^2 fused, where the prefill path
+ * falls into cuBLASLt (not capturable) plus a separate launch_clamped_relu2_inplace. */
+static inline bool m5_bf16_hmma_small_t(const __nv_bfloat16* X, const M5LinearWeight& W, uint32_t T) {
+    return W.format == M5_WEIGHT_BF16 && T >= 8u && T < 64u && (W.cols & 31u) == 0u &&
+           ((((uintptr_t)X | (uintptr_t)W.data) & 15u) == 0u);
+}
+
 template <bool FUSE_RELU2>
 inline void launch_linear_bf16_impl(
     const __nv_bfloat16* X,
@@ -9421,6 +9438,7 @@ inline void launch_linear_bf16_impl(
     float relu2_clamp,
     cudaStream_t stream)
 {
+    if (try_launch_bf16_pico12<false, FUSE_RELU2>(X, W, Y, T, accumulate, relu2_clamp, stream)) return;
     if (m5_causal_tiles(T)) {
         for (uint32_t t = 0; t < T; t += 4u)
             launch_linear_bf16_impl<FUSE_RELU2>(X + t * W.cols, W, Y + t * W.rows,
@@ -9443,11 +9461,14 @@ inline void launch_linear_bf16_impl(
     // The existing TM=4 kernels already tile grid.y over complete groups
     // of four. Avoid both the eager cuBLASLt path and the captured HMMA path.
     const bool tree = T >= 5u && T <= 8u && m5_tree_verify;
-    const bool use_tc = !tree && !nvfp4_hmma_small_t &&
+    const bool use_tc = !tree && !nvfp4_hmma_small_t && !m5_bf16_hmma_small_t(X, W, T) &&
                         ((T >= 16u) || (T >= 8u && W.rows >= 256u && W.cols >= 256u));
-    if (use_tc && try_launch_linear_bf16_prefill_tc(X, W, Y, T, accumulate, stream)) {
+    const float tc_clamp = (FUSE_RELU2 && relu2_clamp > 0.0f) ? relu2_clamp : 0.0f;
+    if (use_tc && try_launch_linear_bf16_prefill_tc(X, W, Y, T, accumulate, stream, tc_clamp)) {
         if constexpr (FUSE_RELU2) {
-            launch_clamped_relu2_inplace(Y, T * W.rows, relu2_clamp, stream);
+            if (!(relu2_clamp > 0.0f)) {
+                launch_clamped_relu2_inplace(Y, T * W.rows, relu2_clamp, stream);
+            }
         }
         return;
     }
@@ -9809,6 +9830,7 @@ bool try_launch_linear_fp32_out(
 {
     if (T == 0u || W.rows == 0u || W.cols == 0u || !X || !W.data || !Y_f32) return false;
     if (W.format == M5_WEIGHT_MXFP4) return false;
+    if (try_launch_bf16_pico12<true, false>(X, W, Y_f32, T, false, 0.0f, stream)) return true;
     if (m5_causal_tiles(T)) {
         for (uint32_t t = 0; t < T; t += 4u)
             if (!try_launch_linear_fp32_out(X + t * W.cols, W, Y_f32 + t * W.rows,
@@ -9817,12 +9839,12 @@ bool try_launch_linear_fp32_out(
     }
 
     /* Preserve prefill Tensor Core path for non-capturing T >= 8 (only use FP32-out on
-     * CUDA-Graph decode/verify or T < 8 where launch_linear_bf16 uses kernels_core.cu directly). */
+     * CUDA-Graph decode/verify or T < 8, BF16 T < 64, where launch_linear_bf16 uses kernels_core.cu directly). */
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
     const bool capturing = (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
                             cap_st != cudaStreamCaptureStatusNone);
     const bool tree = T >= 5u && T <= 8u && m5_tree_verify;
-    const bool would_use_tc = !tree && !capturing &&
+    const bool would_use_tc = !tree && !capturing && !m5_bf16_hmma_small_t(X, W, T) &&
                               ((T >= 16u) || (T >= 8u && W.rows >= 256u && W.cols >= 256u));
     if (would_use_tc) return false;
 

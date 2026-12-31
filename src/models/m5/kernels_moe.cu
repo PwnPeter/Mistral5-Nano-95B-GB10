@@ -7755,6 +7755,310 @@ __global__ void __launch_bounds__(128, (N_TILE == 16) ? 5 : 6) k_m5_expert_down_
     m5_pdl_launch_dependents();
 }
 
+/* Adapted from SmallTide 75dfced, nc_moe_w2_neuron_major_coalesced.
+ * MIT License
+ *
+ * Copyright (c) 2026 Ryan Kojima
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+__device__ __forceinline__ uint32_t m5_ld_w2_128_u32(const uint32_t* p, bool evict_l2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    uint32_t v;
+    if (evict_l2) {
+        // The general policy helper returns zero before CUDA 13.4. Keep creation and use together.
+        asm("{ .reg .b64 policy; createpolicy.fractional.L2::evict_first.b64 policy, 1.0;\n"
+            "ld.global.nc.L1::evict_first.L2::128B.L2::cache_hint.u32 %0, [%1], policy; }"
+            : "=r"(v) : "l"(p));
+    } else {
+        asm("ld.global.nc.L1::evict_first.L2::128B.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    }
+    return v;
+#else
+    (void)evict_l2;
+    return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ float m5_w2_scale(uint2 scales, unsigned j) {
+    return ue8m0_to_f32(uint8_t((j < 4 ? scales.x : scales.y) >> (8 * (j & 3))));
+}
+
+// One 16-neuron mask/thread, in K order. The producer's BF16 output already includes
+// the router weight. Use coherent loads for it even when the weights use ld.global.nc.
+__device__ __forceinline__ unsigned m5_w2_compact(
+    const __nv_bfloat16* mid, unsigned stride, unsigned rows, unsigned length,
+    uint16_t* nz_k, unsigned* warp_counts)
+{
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    unsigned mask = 0;
+    if (tid * 16 < length) {
+        #pragma unroll
+        for (unsigned i = 0; i < 16; i += 8) {
+            uint4 v = make_uint4(0, 0, 0, 0);
+            #pragma unroll
+            for (unsigned r = 0; r < 4; ++r) {
+                if (r < rows) {
+                    const uint4 x = m5_pdl_ld_u4(mid + r * stride + tid * 16 + i);
+                    v.x |= x.x; v.y |= x.y; v.z |= x.z; v.w |= x.w;
+                }
+            }
+            auto bits = [](unsigned x) {
+                return unsigned((x & 0x7fffu) != 0) | (unsigned((x & 0x7fff0000u) != 0) << 1);
+            };
+            mask |= (bits(v.x) | bits(v.y) << 2 | bits(v.z) << 4 | bits(v.w) << 6) << i;
+        }
+    }
+    const unsigned count = __popc(mask);
+    unsigned inc = count;
+    #pragma unroll
+    for (unsigned d = 1; d < 32; d <<= 1) {
+        const unsigned prev = __shfl_up_sync(0xffffffffu, inc, d);
+        if (lane >= d) inc += prev;
+    }
+    if (lane == 31) warp_counts[warp] = inc;
+    __syncthreads();
+    unsigned pos = inc - count, nnz = 0;
+    #pragma unroll
+    for (unsigned w = 0; w < 8; ++w) {
+        if (w < warp) pos += warp_counts[w];
+        nnz += warp_counts[w];
+    }
+    while (mask) {
+        nz_k[pos++] = uint16_t(tid * 16 + __ffs(mask) - 1);
+        mask &= mask - 1;
+    }
+    __syncthreads();
+    return nnz;
+}
+
+// Consecutive K ranges differ by at most one live neuron. A 128-column tile
+// uses both half-warps, each processing alternate entries of the same range.
+// When Width == 4 (rows == 1), reuse acc[1] as the in-group accumulator so peak
+// live registers never exceed the 32-float budget of R_STEP == 4 (0 spills at 3 CTAs/SM).
+template<unsigned Width, unsigned Subs>
+__device__ __forceinline__ void m5_w2_balanced(
+    const __nv_bfloat16* mid, unsigned stride, unsigned rows, const uint16_t* nz_k,
+    unsigned nnz, const uint32_t* w, const uint2* s, unsigned d8, bool evict_l2,
+    float (&acc)[4][8])
+{
+    const unsigned warp = threadIdx.x >> 5, sub = (threadIdx.x & 31) / (32 / Subs);
+    const unsigned end = nnz * (warp + 1) / 8;
+    unsigned current = ~0u;
+    uint2 scales = make_uint2(0, 0);
+    auto flush = [&]() {
+        #pragma unroll
+        for (unsigned j = 0; j < 8; ++j) {
+            acc[0][j] = fmaf(acc[1][j], m5_w2_scale(scales, j), acc[0][j]);
+            acc[1][j] = 0.f;
+        }
+    };
+    #pragma unroll 1
+    for (unsigned i = nnz * warp / 8 + sub; i < end; i += Width * Subs) {
+        unsigned ks[Width], words[Width];
+        #pragma unroll
+        for (unsigned b = 0; b < Width; ++b) {
+            const unsigned p = i + b * Subs;
+            if (p < end) {
+                ks[b] = nz_k[p];
+                words[b] = m5_ld_w2_128_u32(w + ks[b] * d8, evict_l2);
+            }
+        }
+        #pragma unroll
+        for (unsigned b = 0; b < Width; ++b) {
+            if (i + b * Subs >= end) continue;
+            const unsigned k = ks[b], g = k >> 5;
+            if (g != current) {
+                if constexpr (Width == 4) {
+                    if (current != ~0u) flush();
+                }
+                scales = __ldg(s + g * d8);
+                current = g;
+            }
+            if constexpr (Width == 4) {
+                const float x = __bfloat162float(m5_pdl_ld_bf16(mid + k));
+                m5_col_accum_e2m1x8(x, words[b], acc[1][0], acc[1][1], acc[1][2], acc[1][3],
+                                   acc[1][4], acc[1][5], acc[1][6], acc[1][7]);
+            } else {
+                float x[4]{};
+                #pragma unroll
+                for (unsigned r = 0; r < 4; ++r)
+                    if (r < rows) x[r] = __bfloat162float(m5_pdl_ld_bf16(mid + r * stride + k));
+                #pragma unroll
+                for (unsigned j = 0; j < 8; j += 2) {
+                    float lo, hi;
+                    e2m1x2_to_f32x2_sm121(words[b] >> (4 * j), lo, hi);
+                    lo *= m5_w2_scale(scales, j);
+                    hi *= m5_w2_scale(scales, j + 1);
+                    #pragma unroll
+                    for (unsigned r = 0; r < 4; ++r) {
+                        acc[r][j] = fmaf(x[r], lo, acc[r][j]);
+                        acc[r][j+1] = fmaf(x[r], hi, acc[r][j+1]);
+                    }
+                }
+            }
+        }
+    }
+    if constexpr (Width == 4) {
+        if (current != ~0u) flush();
+    }
+}
+
+// Fix the FP32 dependency chain of every route independently of its neighbours.
+// Work on two routes per pass (acc[2][8] + group[2][8] = 32 floats) to stay strictly
+// within the 80-register 3-CTA/SM budget (0 spills) and avoid premature L2 eviction.
+__device__ __forceinline__ void m5_w2_ordered(
+    const __nv_bfloat16* mid, unsigned stride, unsigned rows,
+    const uint32_t* w, const uint2* s, unsigned d8, bool evict_l2,
+    float (&acc)[2][8])
+{
+    const unsigned lane = threadIdx.x & 31, warp_id = threadIdx.x >> 5;
+    const unsigned n_blk32 = stride >> 5;
+    #pragma unroll 1
+    for (unsigned g = warp_id; g < n_blk32; g += 8) {
+        const auto* x = mid + g * 32 + lane;
+        const unsigned a = m5_col_pdl_ld_u16(x);
+        const unsigned b = rows > 1u ? m5_col_pdl_ld_u16(x + stride) : 0u;
+        const unsigned ma = __ballot_sync(0xffffffffu, a & 0x7fff);
+        const unsigned mb = __ballot_sync(0xffffffffu, b & 0x7fff);
+        unsigned mask = ma | mb;
+        if (!mask) continue;
+        const uint2 scales = __ldg(s + g * d8);
+        float group[2][8]{};
+        while (mask) {
+            const unsigned k = __ffs(mask) - 1;
+            mask &= mask - 1;
+            const unsigned word = m5_ld_w2_128_u32(w + (g * 32 + k) * d8, evict_l2);
+            const unsigned pair = __shfl_sync(0xffffffffu, a | (b << 16), k);
+            #pragma unroll
+            for (unsigned j = 0; j < 8; j += 2) {
+                float lo, hi;
+                e2m1x2_to_f32x2_sm121(word >> (j * 4), lo, hi);
+                if (ma & (1u << k)) {
+                    group[0][j] = fmaf(bf16x2_lo_f32(pair), lo, group[0][j]);
+                    group[0][j+1] = fmaf(bf16x2_lo_f32(pair), hi, group[0][j+1]);
+                }
+                if (mb & (1u << k)) {
+                    group[1][j] = fmaf(bf16x2_hi_f32(pair), lo, group[1][j]);
+                    group[1][j+1] = fmaf(bf16x2_hi_f32(pair), hi, group[1][j+1]);
+                }
+            }
+        }
+        #pragma unroll
+        for (unsigned j = 0; j < 8; ++j) {
+            const float scale = m5_w2_scale(scales, j);
+            if (ma) acc[0][j] = fmaf(group[0][j], scale, acc[0][j]);
+            if (mb) acc[1][j] = fmaf(group[1][j], scale, acc[1][j]);
+        }
+    }
+}
+
+template<unsigned TILE_COLS, bool Ordered>
+__global__ void __launch_bounds__(256, Ordered ? 3 : 2) k_m5_moe_w2_neuron_major_coalesced(
+    const __nv_bfloat16* __restrict__ mid_in, const uint8_t* __restrict__ w2_col,
+    const uint8_t* __restrict__ s2_col, float* __restrict__ acc_scratch,
+    unsigned latent_dim, unsigned inter_dim)
+{
+    static_assert(TILE_COLS == 256 || (TILE_COLS == 128 && !Ordered));
+    constexpr unsigned R_STEP = Ordered ? 2u : 4u, LANES = TILE_COLS / 8, SUBS = 32 / LANES;
+    __shared__ unsigned warp_counts[8];
+    __shared__ union {
+        uint16_t nz_k[4096];
+        float4 partial[8][TILE_COLS / 4];
+    } sm;
+    const unsigned tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const unsigned tile = blockIdx.y, d = blockIdx.x * TILE_COLS;
+    m5_pdl_wait();
+    if (tile >= m5_pdl_ld_u32(g_m5_dedup_num)) return;
+    const unsigned ep = m5_pdl_ld_u32(g_m5_dedup_tile_e + tile);
+    const unsigned cnt = m5_pdl_ld_u32(g_m5_dedup_tile_cnt + tile);
+    const unsigned off = m5_pdl_ld_u32(g_m5_dedup_tile_off + tile);
+    const unsigned d8 = latent_dim / 8, col = d / 8 + lane % LANES;
+    const size_t first = size_t(ep & 0x7fff) * inter_dim;
+    const auto* w = reinterpret_cast<const uint32_t*>(w2_col) + first * d8 + col;
+    const auto* s = reinterpret_cast<const uint2*>(s2_col) + (first / 32) * d8 + col;
+    const bool tile_evict_w = (ep & 0x8000u) != 0;
+    #pragma unroll 1
+    for (unsigned r_base = 0; r_base < cnt; r_base += R_STEP) {
+        const unsigned rows = min(cnt - r_base, R_STEP);
+        const bool evict_l2 = r_base + R_STEP >= cnt && tile_evict_w;
+        const auto* mid = mid_in + size_t(off + r_base) * inter_dim;
+        float acc[R_STEP][8]{};
+        if constexpr (Ordered) {
+            m5_w2_ordered(mid, inter_dim, rows, w, s, d8, evict_l2, acc);
+        } else {
+            for (unsigned base = 0; base < inter_dim; base += 4096) {
+                const unsigned nnz = m5_w2_compact(mid + base, inter_dim, rows,
+                                                    min(4096u, inter_dim - base), sm.nz_k, warp_counts);
+                const auto* wc = w + size_t(base) * d8;
+                const auto* sc = s + size_t(base / 32) * d8;
+                if (rows == 1)
+                    m5_w2_balanced<4, SUBS>(mid + base, inter_dim, rows, sm.nz_k, nnz, wc, sc, d8, evict_l2, acc);
+                else
+                    m5_w2_balanced<2, SUBS>(mid + base, inter_dim, rows, sm.nz_k, nnz, wc, sc, d8, evict_l2, acc);
+                __syncthreads(); // All readers done before reusing nz_k for the next chunk or reduction.
+            }
+        }
+        #pragma unroll
+        for (unsigned r = 0; r < R_STEP; ++r) {
+            if (r >= rows) continue;
+            if constexpr (SUBS == 2) {
+                #pragma unroll
+                for (unsigned j = 0; j < 8; ++j)
+                    acc[r][j] += __shfl_xor_sync(0xffffffffu, acc[r][j], 16);
+            }
+            if (lane < LANES) {
+                sm.partial[warp][lane*2] = make_float4(acc[r][0], acc[r][1], acc[r][2], acc[r][3]);
+                sm.partial[warp][lane*2+1] = make_float4(acc[r][4], acc[r][5], acc[r][6], acc[r][7]);
+            }
+            __syncthreads();
+            if (r_base + r + 1 == cnt) m5_pdl_launch_dependents();
+            if (tid < TILE_COLS / 4) {
+                float4 v = sm.partial[0][tid];
+                #pragma unroll 1
+                for (unsigned i = 1; i < 8; ++i) {
+                    const float4 b = sm.partial[i][tid];
+                    v.x += b.x; v.y += b.y; v.z += b.z; v.w += b.w;
+                }
+                const unsigned idx = off + r_base + r;
+                if constexpr (Ordered) {
+                    const unsigned route = m5_pdl_ld_u32(g_m5_dedup_route + idx);
+                    const unsigned pos = route * latent_dim + d + tid * 4;
+                    *reinterpret_cast<uint2*>(g_m5_route_out + pos) = pack_bf16x4(v);
+                } else {
+                    const unsigned tok = m5_pdl_ld_u32(g_m5_dedup_sorted_tok + idx);
+                    float* dst = acc_scratch + size_t(tok) * latent_dim + d + tid * 4;
+                    m5_round_bf16x2_to_f32x2(v.x, v.y, v.x, v.y);
+                    m5_round_bf16x2_to_f32x2(v.z, v.w, v.z, v.w);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+                    atomicAdd(reinterpret_cast<float4*>(dst), v);
+#else
+                    atomicAdd(dst, v.x); atomicAdd(dst + 1, v.y);
+                    atomicAdd(dst + 2, v.z); atomicAdd(dst + 3, v.w);
+#endif
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
 // Wave 10: Unified 1-barrier, 4-warp-parallel Sparse w2_col Down-Proj (MaxRoutes in {4, 8}).
 // Combines Astra W9's single-barrier 4-warp reduction + register sums + direct e2m1x2_to_f32x2_sm121
 // with Gemini W9/W10's 2x-ILP paired weight loads and per-token zero-block (tok_nz) FMA/scale skip.
@@ -8593,10 +8897,19 @@ bool launch_m5_routed_experts(
     const int  w23c_mode = m5_moe_w23c_opt_mode();
     const bool w23c_opt  = (w23c_mode > 0);
 
-    /* Dispatch non-captured MXFP4 MoE prefill to token-grouped SM121 TC GEMM.
-     * When sparse w2_col + Wave 23C is active, keep T <= 32 on sparse dedup_persist
-     * (skips 80-90% of W2 DRAM reads vs dense prefill TC at T=16..32!). */
-    const uint32_t prefill_tc_min_t = (w23c_opt && experts.down_col_major) ? 33u : 16u;
+    const bool ordered = m5_causal_decode && T <= 8u && experts.down_col_major &&
+                         experts.latent_dim == M5NanoSpec::LATENT_DIM && experts.inter_dim == M5NanoSpec::MOE_I;
+    static const bool coalesced = [] {
+        const char* v = std::getenv("SPARKLES_M5_MOE_W2_COALESCED");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    const bool use_w2 = coalesced && experts.down_col_major &&
+                        (experts.latent_dim & 127u) == 0u &&
+                        (uintptr_t(experts.down_scale) & 7u) == 0u &&
+                        (ordered || (acc_scratch && (uintptr_t(acc_scratch) & 15u) == 0u));
+
+    // Keep batches through 32 on the sparse W2 path when the layout allows it.
+    const uint32_t prefill_tc_min_t = (use_w2 || (w23c_opt && experts.down_col_major)) ? 33u : 16u;
     if (T >= prefill_tc_min_t && experts.format == M5_WEIGHT_MXFP4 &&
         try_launch_m5_routed_experts_mxfp4_prefill_tc(
             x_latent, experts, topk_ids, topk_weights,
@@ -8605,17 +8918,14 @@ bool launch_m5_routed_experts(
         return false;
     }
 
-    /* T = 2..32 Active-Expert Deduplicated MXFP4 MoE (MTP-3 verify & c2..c32 batched serving graphs;
-     * 100% CUDA Graph safe via fixed-grid early-exit & static device dedup scratch). */
+    // T=1 also uses the dedup table for coalesced W2 and ordered route reduction.
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
     const bool is_stream_capturing =
         (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
          cap_st != cudaStreamCaptureStatusNone);
 
-    const bool ordered = m5_causal_decode && T <= 8u && experts.down_col_major &&
-                         experts.latent_dim == M5NanoSpec::LATENT_DIM && experts.inter_dim == M5NanoSpec::MOE_I;
     const bool can_dedup_mxfp4 =
-        ((T >= 2u || ordered) && T <= M5_DEDUP_MAX_T) &&
+        ((T >= 2u || ordered || use_w2) && T <= M5_DEDUP_MAX_T) &&
         (T < prefill_tc_min_t || is_stream_capturing) &&
         (experts.format == M5_WEIGHT_MXFP4) &&
         (top_k <= M5_DEDUP_MAX_TOPK) &&
@@ -8626,12 +8936,22 @@ bool launch_m5_routed_experts(
         (x_latent != nullptr && experts.up_data != nullptr && experts.up_scale != nullptr &&
          experts.down_data != nullptr && experts.down_scale != nullptr &&
          topk_ids != nullptr && topk_weights != nullptr &&
-         out_latent != nullptr && mid_scratch != nullptr && acc_scratch != nullptr) &&
+         out_latent != nullptr && mid_scratch != nullptr && (acc_scratch || (ordered && use_w2))) &&
         ((((uintptr_t)x_latent | (uintptr_t)experts.up_data | (uintptr_t)experts.down_data |
            (uintptr_t)mid_scratch) & 15u) == 0u);
 
     if (can_dedup_mxfp4) {
         const uint32_t max_tiles = T * top_k;
+        auto launch_w2 = [&](float* acc) {
+            const bool wide = (experts.latent_dim & 255u) == 0u;
+            const auto kernel = !acc ? k_m5_moe_w2_neuron_major_coalesced<256, true> :
+                                wide ? k_m5_moe_w2_neuron_major_coalesced<256, false> :
+                                       k_m5_moe_w2_neuron_major_coalesced<128, false>;
+            m5_launch_pdl(kernel, dim3(experts.latent_dim / (wide ? 256u : 128u), max_tiles),
+                          dim3(256u), 0, stream, mid_scratch,
+                          reinterpret_cast<const uint8_t*>(experts.down_data), experts.down_scale,
+                          acc, experts.latent_dim, experts.inter_dim);
+        };
         const bool can_simt256_up =
             ((experts.latent_dim & 255u) == 0u) && (experts.latent_dim > 0u) &&
             ((((uintptr_t)experts.up_data) & 31u) == 0u);
@@ -8658,10 +8978,8 @@ bool launch_m5_routed_experts(
         const bool can_simt256 =
             can_simt256_up && can_simt256_dn && (up_smem_m4 <= M5_DEDUP_SMEM_CAP);
 
-        // Wave 7: For T in [5..8] under m5_tree_verify with col-major d128, use single-read
-        // tile_t = T (up to 8) so hot experts shared by 5..8 routes read W1 and W2 STRICTLY ONCE
-        // while keeping 0-ULP bit-exact ordered router-rank reduction (g_m5_route_out).
-        const bool use_t8_single = (T >= 5u && T <= 8u && m5_tree_verify && can_col_d128);
+        // Share W1 across the full tree. Each W2 pass retains the original route indices.
+        const bool use_t8_single = (T >= 5u && T <= 8u && m5_tree_verify && (use_w2 || can_col_d128));
         const uint32_t tile_t = (T >= 5u && T <= 8u && m5_tree_verify) ? (use_t8_single ? T : 4u) : T;
         const bool can_t4_exact =
             (tile_t <= (use_t8_single ? 8u : 4u)) &&
@@ -8672,7 +8990,7 @@ bool launch_m5_routed_experts(
         const size_t   up_smem_t4 = (size_t)tile_t * 4u * up_bs_t4 * sizeof(uint4);
 
         if (can_t4_exact && up_smem_t4 <= M5_DEDUP_SMEM_CAP) {
-            float* acc = ordered && can_col_d128 ? nullptr : acc_scratch;
+            float* acc = ordered && (use_w2 || can_col_d128) ? nullptr : acc_scratch;
             static const bool cub_route_en = [] {
                 const char* v = std::getenv("SPARKLES_M5_CUB_ROUTE");
                 return !v || !*v || (std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 &&
@@ -8701,9 +9019,11 @@ bool launch_m5_routed_experts(
                     reinterpret_cast<const uint8_t*>(experts.up_data), experts.up_scale,
                     mid_scratch, experts.latent_dim, experts.inter_dim, clamp_val);
             }
-            if (can_col_d128) {
+            if (use_w2 || can_col_d128) {
                 const dim3 dn_grid(experts.latent_dim >> 7, max_tiles);
-                if (use_t8_single) {
+                if (use_w2) {
+                    launch_w2(acc);
+                } else if (use_t8_single) {
                     m5_launch_pdl(k_m5_expert_down_mxfp4_col_dedup_d128<8u>, dn_grid, dim3(128u), 0, stream,
                         mid_scratch,
                         reinterpret_cast<const uint8_t*>(experts.down_data), experts.down_scale,
@@ -8799,8 +9119,9 @@ bool launch_m5_routed_experts(
                     }
                 }
 
-                /* Stage 2: Single Persistent Dynamic-M Down-Proj */
-                if (can_col_p256) {
+                if (use_w2) {
+                    launch_w2(acc_scratch);
+                } else if (can_col_p256) {
                     if (tile_n == 8u) {
                         m5_launch_pdl(k_m5_expert_down_mxfp4_col_persist256<8, true>, dim3(dn_grid), dim3(128u), 0, stream,
                             mid_scratch, reinterpret_cast<const uint8_t*>(experts.down_data), experts.down_scale,
@@ -8884,7 +9205,9 @@ bool launch_m5_routed_experts(
                         reinterpret_cast<const uint8_t*>(experts.up_data), experts.up_scale,
                         mid_scratch, experts.latent_dim, experts.inter_dim, clamp_val);
                 }
-                if (experts.down_col_major) {
+                if (use_w2) {
+                    launch_w2(acc_scratch);
+                } else if (experts.down_col_major) {
                     k_m5_expert_down_mxfp4_col_dedup_generic<<<dn_grid, 128u, 0, stream>>>(
                         mid_scratch,
                         reinterpret_cast<const uint8_t*>(experts.down_data), experts.down_scale,
@@ -8912,7 +9235,9 @@ bool launch_m5_routed_experts(
                         reinterpret_cast<const uint8_t*>(experts.up_data), experts.up_scale,
                         mid_scratch, experts.latent_dim, experts.inter_dim, clamp_val);
                 }
-                if (experts.down_col_major) {
+                if (use_w2) {
+                    launch_w2(acc_scratch);
+                } else if (experts.down_col_major) {
                     k_m5_expert_down_mxfp4_col_dedup_generic<<<dn_grid, 128u, 0, stream>>>(
                         mid_scratch,
                         reinterpret_cast<const uint8_t*>(experts.down_data), experts.down_scale,
@@ -8958,7 +9283,9 @@ bool launch_m5_routed_experts(
                 x_latent,
                 reinterpret_cast<const uint8_t*>(experts.up_data), experts.up_scale,
                 mid_scratch, experts.latent_dim, experts.inter_dim, clamp_val);
-            if (experts.down_col_major) {
+            if (use_w2) {
+                launch_w2(acc_scratch);
+            } else if (experts.down_col_major) {
                 const dim3 dn_col_grid((experts.latent_dim + 63u) / 64u, max_tiles);
                 k_m5_expert_down_mxfp4_col_dedup_generic<<<dn_col_grid, 128u, 0, stream>>>(
                     mid_scratch,

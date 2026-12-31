@@ -1882,6 +1882,20 @@ inline bool m5_prefill_shared_fold_enabled() {
     return enabled;
 }
 
+/* Wave 13: Strict BF16 prefill does not use MXFP8 pack_relu2 on shared_down_proj, so folding
+ * shared_down_proj into launch_wide_write_add_and_read_rmsnorm (accumulate=false + st_cs into
+ * dead d_moe_shared_in) eliminates 32 layers of RMW DRAM reads (768 MiB..1.54 GiB / 4K..8K chunk)
+ * with zero lossy quantization. Default ON for M5_WEIGHT_BF16; set SPARKLES_M5_BF16_SHARED_FOLD=0 to opt out. */
+inline bool m5_bf16_shared_fold_enabled() {
+    static const bool enabled = []() -> bool {
+        const char* env = std::getenv("SPARKLES_M5_BF16_SHARED_FOLD");
+        if (!env || env[0] == '\0') return true;
+        return std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0 &&
+               std::strcmp(env, "FALSE") != 0 && std::strcmp(env, "off") != 0;
+    }();
+    return enabled;
+}
+
 /* Granular dense 1-term projection mask for ablation & production selection:
  *   bit 0 (1): post-ReLU2 down projections (shared_down_proj, mlp_down_proj)
  *   bit 1 (2): RMSNorm-input up projections (shared_up_proj, mlp_up_proj)
@@ -2498,7 +2512,9 @@ void run_shortcut_moe_shared_finish(M5Engine* eng, const M5LayerWeights& lw, uin
      * read-modify-write pass in shared_down_proj while keeping out_a/out_b fusion intact. */
     const size_t bf16_b = (size_t)T * H * sizeof(__nv_bfloat16);
     const size_t mid_b  = (size_t)T * c.shared_intermediate_size * sizeof(__nv_bfloat16);
-    const bool can_fold_ww = m5_prefill_shared_fold_enabled() &&
+    const bool fold_req = m5_prefill_shared_fold_enabled() ||
+                          (!shared_done && lw.shared_down_proj.format == M5_WEIGHT_BF16 && m5_bf16_shared_fold_enabled());
+    const bool can_fold_ww = fold_req &&
                              (T >= 64u) &&
                              !(c.moe_shortcut_post_norm && lw.shortcut_post_norm_w) &&
                              (eng->d_moe_shared_in != nullptr) &&
