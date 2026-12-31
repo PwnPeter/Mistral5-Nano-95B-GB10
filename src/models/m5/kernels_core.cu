@@ -95,6 +95,16 @@ __device__ __forceinline__ void m5_core_ld_rw_ef_256b(const void* ptr, uint64_t 
                    "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
                  : "l"(ptr), "l"(l2_pol));
 #else
+#if SPARKLES_L2_SCOPED_HINT
+    if (l2_pol != 0ull) {
+        const uint32_t is_ef = (l2_pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%9") "ld.global.L1::no_allocate.L2::cache_hint.v8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8], policy; }"
+                     : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
+                       "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+                     : "l"(ptr), "r"(is_ef));
+        return;
+    }
+#endif
     (void)l2_pol;
     asm volatile("ld.global.L1::no_allocate.v8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
                  : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
@@ -118,6 +128,17 @@ __device__ __forceinline__ void m5_core_st_ef_256b(void* ptr, uint64_t l2_pol, c
                     "r"(hi.x), "r"(hi.y), "r"(hi.z), "r"(hi.w), "l"(l2_pol)
                  : "memory");
 #else
+#if SPARKLES_L2_SCOPED_HINT
+    if (l2_pol != 0ull) {
+        const uint32_t is_ef = (l2_pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%9") "st.global.L1::no_allocate.L2::cache_hint.v8.b32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8}, policy; }"
+                     :: "l"(ptr),
+                        "r"(lo.x), "r"(lo.y), "r"(lo.z), "r"(lo.w),
+                        "r"(hi.x), "r"(hi.y), "r"(hi.z), "r"(hi.w), "r"(is_ef)
+                     : "memory");
+        return;
+    }
+#endif
     (void)l2_pol;
     asm volatile("st.global.L1::no_allocate.v8.b32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
                  :: "l"(ptr),
@@ -156,6 +177,15 @@ __device__ __forceinline__ void m5_core_st_ef_128b(void* ptr, uint64_t l2_pol, c
                  :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(l2_pol)
                  : "memory");
 #else
+#if SPARKLES_L2_SCOPED_HINT
+    if (l2_pol != 0ull) {
+        const uint32_t is_ef = (l2_pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%5") "st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, policy; }"
+                     :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "r"(is_ef)
+                     : "memory");
+        return;
+    }
+#endif
     (void)l2_pol;
     asm volatile("st.global.L1::no_allocate.v4.u32 [%0], {%1,%2,%3,%4};"
                  :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
@@ -2508,7 +2538,7 @@ __global__ void __launch_bounds__(WARPS * 32) k_linear_bf16_tm_smem(
     const bool     active  = (row0 + (uint32_t)ROWS_PER_W <= rows && t0 + (uint32_t)NT <= T);
 
     const uint32_t vec_cols = cols >> 3;
-    const uint64_t l2_pol   = l2_evict_first_policy();
+    const uint64_t l2_pol   = m5_l2_policy_if(gridDim.y == 1u);
     const uint4*   xv_base  = reinterpret_cast<const uint4*>(X) + (uint64_t)t0 * vec_cols;
     const uint4*   wv_base  = reinterpret_cast<const uint4*>(W) + (uint64_t)row0 * vec_cols;
 
@@ -2890,7 +2920,7 @@ __global__ void __launch_bounds__(128) k_linear_bf16_tm(
 
     const uint32_t nt     = (T - t0 < (uint32_t)T_TILE) ? (T - t0) : (uint32_t)T_TILE;
     const bool     valid1 = (row0 + 1u < rows);
-    const uint64_t l2_pol = l2_evict_first_policy();
+    const uint64_t l2_pol = m5_l2_policy_if(gridDim.y == 1u);
 
     float acc0[T_TILE];
     float acc1[T_TILE];
@@ -2984,7 +3014,7 @@ __device__ __forceinline__ void linear_mxfp8_t1_tile(
     if (row0 >= rows) return;
 
     const uint32_t n_blocks = cols >> 5;
-    const uint64_t l2_pol   = l2_evict_first_policy();
+    const uint64_t l2_pol   = m5_l2_policy_if(gridDim.y == 1u);
     const uint4*   xv       = reinterpret_cast<const uint4*>(X);
 
     const uint8_t* w0_row = W + (uint64_t)row0 * cols;
@@ -3516,7 +3546,7 @@ __global__ void __launch_bounds__(128) k_linear_mxfp8_tm(
     const uint32_t nt       = (T - t0 < (uint32_t)T_TILE) ? (T - t0) : (uint32_t)T_TILE;
     const bool     valid1   = (row0 + 1u < rows);
     const uint32_t n_blocks = cols >> 5;
-    const uint64_t l2_pol   = l2_evict_first_policy();
+    const uint64_t l2_pol   = m5_l2_policy_if(gridDim.y == 1u);
 
     const uint8_t* w0_row = W + (uint64_t)row0 * cols;
     const uint8_t* w1_row = w0_row + cols;
@@ -3734,7 +3764,7 @@ __global__ void __launch_bounds__(WARPS_M * WARPS_K * 32, (WARPS_K == 4 && N_TIL
         d0[in] = 0.0f; d1[in] = 0.0f; d2[in] = 0.0f; d3[in] = 0.0f;
     }
 
-    const uint64_t l2_pol   = l2_evict_first_policy();
+    const uint64_t l2_pol   = m5_l2_policy_if(gridDim.y == 1u);
     const uint32_t n_blocks = cols >> 5;
     const uint32_t n_k      = cols / K_CTA;
 
@@ -4069,7 +4099,7 @@ __global__ void __launch_bounds__(WARPS_M * WARPS_K * 32, (WARPS_K == 8 ? 3 : 4)
         d0[in] = 0.0f; d1[in] = 0.0f; d2[in] = 0.0f; d3[in] = 0.0f;
     }
 
-    const uint64_t l2_pol = l2_evict_first_policy();
+    const uint64_t l2_pol = m5_l2_policy_if(gridDim.y == 1u);
     const uint32_t n_k    = cols / K_CTA;
 
     const uint32_t gr0    = bm0 + wm * 16u + g;
@@ -4385,7 +4415,7 @@ k_linear_mxfp8_hmma_k128(
         d0[in] = 0.0f; d1[in] = 0.0f; d2[in] = 0.0f; d3[in] = 0.0f;
     }
 
-    const uint64_t l2_pol   = l2_evict_first_policy();
+    const uint64_t l2_pol   = m5_l2_policy_if(gridDim.y == 1u);
     const uint32_t n_blocks = cols >> 5;
     const uint32_t n_k      = cols / K_CTA;
 
@@ -4849,7 +4879,7 @@ k_linear_bf16_hmma_k64(
         d0[in] = 0.0f; d1[in] = 0.0f; d2[in] = 0.0f; d3[in] = 0.0f;
     }
 
-    const uint64_t l2_pol = l2_evict_first_policy();
+    const uint64_t l2_pol = m5_l2_policy_if(gridDim.y == 1u);
     const uint32_t n_k    = cols / K_CTA;
 
     const uint32_t gr0    = bm0 + wm * 16u + g;
@@ -5461,7 +5491,7 @@ k_linear_nvfp4_hmma(
         d0[in] = 0.0f; d1[in] = 0.0f; d2[in] = 0.0f; d3[in] = 0.0f;
     }
 
-    const uint64_t l2_pol    = l2_evict_first_policy();
+    const uint64_t l2_pol    = m5_l2_policy_if(gridDim.y == 1u);
     const uint32_t half_cols = cols >> 1;
     const uint32_t n_blk16   = cols >> 4;
     const uint32_t n_k       = cols / K_CTA;
@@ -5858,7 +5888,7 @@ k_linear_nvfp4_hmma_k256(
         d0[in] = 0.0f; d1[in] = 0.0f; d2[in] = 0.0f; d3[in] = 0.0f;
     }
 
-    const uint64_t l2_pol    = l2_evict_first_policy();
+    const uint64_t l2_pol    = m5_l2_policy_if(gridDim.y == 1u);
     const uint32_t half_cols = cols >> 1;
     const uint32_t n_blk16   = cols >> 4;
     const uint32_t n_k       = cols / K_CTA;
@@ -6606,7 +6636,7 @@ __global__ void __launch_bounds__(WARPS * 32, (!WHT16 && !FUSE_RELU2 && ROWS_PER
 
     const uint32_t n_blk32   = cols >> 5;
     const uint32_t vec_cols  = cols >> 3;
-    const uint64_t l2_pol    = l2_evict_first_policy();
+    /* const EF below: 0 spills */
     const uint4*   xv_base   = reinterpret_cast<const uint4*>(X) + (uint64_t)t0 * vec_cols;
     const uint4*   wv_base   = reinterpret_cast<const uint4*>(W_packed) + (uint64_t)row0 * n_blk32;
     const uint16_t* sv_base  = reinterpret_cast<const uint16_t*>(W_scale) + (uint64_t)row0 * n_blk32;
@@ -6672,7 +6702,7 @@ __global__ void __launch_bounds__(WARPS * 32, (!WHT16 && !FUSE_RELU2 && ROWS_PER
             const float4* x3 = (NT >= 4) ? reinterpret_cast<const float4*>(s_x + (3u * K_TILE_BLKS + lane) * STRIDE) : x0;
             #pragma unroll
             for (int r = 0; r < ROWS_PER_W; ++r) {
-                const uint4 w4 = m5_ld_evict_first_128b(wv_base + (uint64_t)r * n_blk32 + blk, l2_pol);
+                const uint4 w4 = m5_ld_evict_first_128b_const(wv_base + (uint64_t)r * n_blk32 + blk);
                 const uint16_t s16 = sv_base[(uint64_t)r * n_blk32 + blk];
                 float sc_lo, sc_hi;
                 m5_e4m3x2_to_f32x2(s16, sc_lo, sc_hi);
@@ -6736,7 +6766,7 @@ __global__ void __launch_bounds__(128) k_linear_nvfp4(
     const bool     valid1     = (row0 + 1u < rows);
     const uint32_t half_cols  = cols >> 1;
     const uint32_t n_blk16    = cols >> 4;
-    const uint64_t l2_pol     = l2_evict_first_policy();
+    /* const EF below: 0 spills */
     const float    eff_scale2 = WHT16 ? (scale2 * 0.25f) : scale2;
 
     const uint8_t* w0_row = W_packed + (uint64_t)row0 * half_cols;
@@ -6838,11 +6868,11 @@ __global__ void __launch_bounds__(128) k_linear_nvfp4(
         uint4 w0_p{}, w1_p{};
         float sc0_lo_p = 0.0f, sc0_hi_p = 0.0f, sc1_lo_p = 0.0f, sc1_hi_p = 0.0f;
         if (lane < n_blk32) {
-            w0_p     = ld_evict_first_u4(wv0 + lane, l2_pol);
+            w0_p     = m5_ld_evict_first_128b_const(wv0 + lane);
             sc0_lo_p = m5_e4m3_to_f32(s0_row[lane * 2u]);
             sc0_hi_p = m5_e4m3_to_f32(s0_row[lane * 2u + 1u]);
             if (valid1) {
-                w1_p     = ld_evict_first_u4(wv1 + lane, l2_pol);
+                w1_p     = m5_ld_evict_first_128b_const(wv1 + lane);
                 sc1_lo_p = m5_e4m3_to_f32(s1_row[lane * 2u]);
                 sc1_hi_p = m5_e4m3_to_f32(s1_row[lane * 2u + 1u]);
             }
@@ -6852,13 +6882,13 @@ __global__ void __launch_bounds__(128) k_linear_nvfp4(
             proc_nvfp4_blk(lane, w0_p, sc0_lo_p, sc0_hi_p, w1_p, sc1_lo_p, sc1_hi_p);
         }
         for (uint32_t blk = lane + 32u; blk < n_blk32; blk += 32u) {
-            const uint4 w0 = ld_evict_first_u4(wv0 + blk, l2_pol);
+            const uint4 w0 = m5_ld_evict_first_128b_const(wv0 + blk);
             const float sc0_lo = m5_e4m3_to_f32(s0_row[blk * 2u]);
             const float sc0_hi = m5_e4m3_to_f32(s0_row[blk * 2u + 1u]);
             uint4 w1{};
             float sc1_lo = 0.0f, sc1_hi = 0.0f;
             if (valid1) {
-                w1 = ld_evict_first_u4(wv1 + blk, l2_pol);
+                w1 = m5_ld_evict_first_128b_const(wv1 + blk);
                 sc1_lo = m5_e4m3_to_f32(s1_row[blk * 2u]);
                 sc1_hi = m5_e4m3_to_f32(s1_row[blk * 2u + 1u]);
             }
@@ -6968,7 +6998,7 @@ __global__ void __launch_bounds__(128) k_linear_mxfp4(
     const bool     valid1   = (row0 + 1u < rows);
     const uint32_t half_cols = cols >> 1;
     const uint32_t n_blk32  = cols >> 5;
-    const uint64_t l2_pol   = l2_evict_first_policy();
+    const uint64_t l2_pol   = m5_l2_policy_if(gridDim.y == 1u);
 
     const uint8_t* w0_row = W_packed + (uint64_t)row0 * half_cols;
     const uint8_t* w1_row = w0_row + half_cols;
@@ -7172,7 +7202,7 @@ __global__ void __launch_bounds__(128) k_linear_fp8_tm(
 
     const uint32_t nt     = (T - t0 < (uint32_t)T_TILE) ? (T - t0) : (uint32_t)T_TILE;
     const bool     valid1 = (row0 + 1u < rows);
-    const uint64_t l2_pol = l2_evict_first_policy();
+    const uint64_t l2_pol = m5_l2_policy_if(gridDim.y == 1u);
 
     const uint32_t s_cols = (cols + 127u) >> 7;
     const float*   s_blk_row = (FMT == M5_WEIGHT_FP8_BLOCK128)
@@ -9421,10 +9451,11 @@ static bool try_launch_tree_bf16(const __nv_bfloat16* X, const M5LinearWeight& W
     return true;
 }
 
-/* BF16 T in [8, 63] belongs to launch_bf16_hmma_batched: graph-capturable with ReLU^2 fused, where the prefill path
- * falls into cuBLASLt (not capturable) plus a separate launch_clamped_relu2_inplace. */
+/* BF16 T in [8, 32] belongs to launch_bf16_hmma_batched: one weight pass with ReLU^2 fused. Its CTAs hold 32 rows, so
+ * eager T in [33, 63] goes to the native BF16 prefill GEMM, which reads the weights once for up to 128 rows. Captured
+ * graphs still fall back to HMMA up to T = 63. */
 static inline bool m5_bf16_hmma_small_t(const __nv_bfloat16* X, const M5LinearWeight& W, uint32_t T) {
-    return W.format == M5_WEIGHT_BF16 && T >= 8u && T < 64u && (W.cols & 31u) == 0u &&
+    return W.format == M5_WEIGHT_BF16 && m5_bf16_hmma_eager(T) && (W.cols & 31u) == 0u &&
            ((((uintptr_t)X | (uintptr_t)W.data) & 15u) == 0u);
 }
 
@@ -9839,7 +9870,7 @@ bool try_launch_linear_fp32_out(
     }
 
     /* Preserve prefill Tensor Core path for non-capturing T >= 8 (only use FP32-out on
-     * CUDA-Graph decode/verify or T < 8, BF16 T < 64, where launch_linear_bf16 uses kernels_core.cu directly). */
+     * CUDA-Graph decode/verify or T < 8, BF16 T <= 32, where launch_linear_bf16 uses kernels_core.cu directly). */
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
     const bool capturing = (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
                             cap_st != cudaStreamCaptureStatusNone);

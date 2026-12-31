@@ -32,9 +32,9 @@
 #include <mutex>
 #endif
 
-/* Wave 23C: Opt-in Cycle & Advancing-Counter Suffix Detector toggle (default OFF so
- * RigMark structured JSON with unique field values stays at peak 159+ tok/s; set
- * SPARKLES_M5_SUFFIX_CYCLE=1 for purely repetitive counter templates). */
+/* Opt-in Cycle & Advancing-Counter Suffix Detector toggle (default OFF so
+ * numbered prose, structured JSON, and 100K contexts incur zero scan/false-cycle overhead;
+ * set SPARKLES_M5_SUFFIX_CYCLE=1 for purely repetitive counter templates). */
 inline bool m5_suffix_cycle_enabled() noexcept {
     const char* env = std::getenv("SPARKLES_M5_SUFFIX_CYCLE");
     if (!env || env[0] == '\0') return false;
@@ -2196,7 +2196,7 @@ void launch_wide_write_add(
     cudaStream_t stream);
 
 /* Exact FP32-output dense linear projection (0-ULP match to launch_linear_bf16 pre-BF16-round
- * for BF16/MXFP8/FP8 weights when T < 8 (BF16: T < 64) or capturing CUDA Graph). Returns false if caller
+ * for BF16/MXFP8/FP8 weights when T < 8 (BF16: T <= 32) or capturing CUDA Graph). Returns false if caller
  * should fall back to BF16 launch_linear_bf16 (e.g. NVFP4/MXFP4 dense or prefill TC). */
 bool try_launch_linear_fp32_out(
     const __nv_bfloat16* X,

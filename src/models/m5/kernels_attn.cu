@@ -601,9 +601,9 @@ __global__ void __launch_bounds__(256, BQ64 ? 2 : 3) k_sdsa_score_rows_fp8_d128_
 
     const float    w_scale = rsqrtf(128.0f * 4.0f);
     const uint32_t q_rows  = q_cnt * NH;
-    const uint64_t ef_q    = l2_evict_first_policy();
+    const uint64_t ef_q    = 0ull; /* every key-tile CTA re-reads Q: keep it L2-resident */
 
-    /* 1. Cooperative Group-32 E4M3 quantization of Q[BQ_ROWS, 128] (evict_first, 0-ULP exact!) */
+    /* 1. Cooperative Group-32 E4M3 quantization of Q[BQ_ROWS, 128] (0-ULP exact!) */
     {
         const uint32_t q_r_sub = tid >> 4;
         const uint32_t q_c16   = tid & 15u;
@@ -1044,7 +1044,7 @@ __global__ void __launch_bounds__(256, BQ64 ? 2 : 3) k_sdsa_score_rows_fp8_d128_
 
     const float    w_scale = rsqrtf(128.0f * 4.0f);
     const uint32_t q_rows  = q_cnt * NH;
-    const uint64_t ef_q    = l2_evict_first_policy();
+    const uint64_t ef_q    = 0ull; /* every key-tile CTA re-reads Q: keep it L2-resident */
 
     /* 1. Independent prologue: Group-32 E4M3 Q quantization (overlapped with previous chunk's merge via PDL!) */
     {
@@ -2989,6 +2989,15 @@ __device__ __forceinline__ uint4 m5_pdl_ld_u4_evict_pipe(const uint4* ptr, uint6
         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
         : "l"(ptr), "l"(l2_pol));
 #else
+#if SPARKLES_L2_SCOPED_HINT
+    if (l2_pol != 0ull) {
+        const uint32_t is_ef = (l2_pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm(SPARKLES_L2_SEL_SCOPE("%5") "ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], policy; }"
+            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+            : "l"(ptr), "r"(is_ef));
+        return v;
+    }
+#endif
     (void)l2_pol;
     asm("ld.global.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
@@ -9009,9 +9018,9 @@ __global__ void __launch_bounds__(256, 2) k_nope_mqa_prefill_hmma_sparse_union_g
     __shared__ int32_t                s_pr1[128];        /*    512 B (Warp 0 ring: q1 private keys) */
     __shared__ uint32_t               s_mode[2];         /*      8 B */
 
-    /* Prologue: cooperative evict_first load & K-permute Q[2, 16, 256] overlapped with upstream SDSA via PDL */
+    /* Prologue: cooperative load & K-permute Q[2, 16, 256] overlapped with upstream SDSA via PDL */
     {
-        const uint64_t ef_q = l2_evict_first_policy();
+        const uint64_t ef_q = 0ull; /* every split CTA re-reads Q: keep it L2-resident */
         const uint32_t qr = tid >> 4;  /* 0..15 */
         const uint32_t ck = tid & 15u; /* 0..15 */
         const uint32_t h  = h_base + qr;
@@ -9722,9 +9731,9 @@ __global__ void __launch_bounds__(256, 3) k_nope_mqa_prefill_mq2_p2t_v2_fp8_d256
     __shared__ alignas(16) float    s_wmax[16][8];     /*    512 B */
     __shared__ alignas(16) float    s_wsum[16][8];     /*    512 B -> TOTAL: 30,208 B! */
 
-    /* Prologue: evict_first K-permuted BF16 Q[16, 256] load (zero L2 pollution, overlapped with PDL!) */
+    /* Prologue: K-permuted BF16 Q[16, 256] load (overlapped with PDL!) */
     {
-        const uint64_t ef_q = l2_evict_first_policy();
+        const uint64_t ef_q = 0ull; /* every split CTA re-reads Q: keep it L2-resident */
         const uint32_t qr   = tid >> 4;
         const uint32_t ck   = tid & 15u;
         const uint32_t h    = h_base + qr;
@@ -11184,7 +11193,7 @@ __global__ void __launch_bounds__(128, 3) k_nope_mqa_verify_v2_ldm_d256(
         fill_tile_meta(0u);
         __syncthreads();
 
-        const uint64_t l2_ev_kv = l2_evict_first_policy();
+        const uint64_t l2_ev_kv = 0ull; /* MQA: every head-group CTA re-reads this KV, keep it L2-resident */
         uint4 v0_r = make_uint4(0u, 0u, 0u, 0u);
         uint4 v1_r = make_uint4(0u, 0u, 0u, 0u);
         if (s_tile_cnt[0] > 0u) {
@@ -12062,7 +12071,7 @@ k_nope_mqa_verify_pair_ldm_d256(
         fill_tile_meta(0u);
         __syncthreads();
 
-        const uint64_t l2_ev_kv = l2_evict_first_policy();
+        const uint64_t l2_ev_kv = 0ull; /* MQA: every head-group CTA re-reads this KV, keep it L2-resident */
         uint4 v0_r = make_uint4(0u, 0u, 0u, 0u);
         uint4 v1_r = make_uint4(0u, 0u, 0u, 0u);
         // A sparse CTA alternates two disjoint panels. Sixteen adjacent
@@ -12663,7 +12672,7 @@ void launch_sdsa_select_topk_ex(
             const uint32_t gy        = (sub_T + bq - 1u) / bq;
             const bool     swiz      = (gy > 1u);
             const bool     evict_k   = (k_chunk >= 65536u);
-            const uint32_t opt_flags = (swiz ? 1u : 0u) | (evict_k ? 2u : 0u);
+            const uint32_t opt_flags = m5_sdsa_opt_flags(swiz, evict_k, gy);
 
             /* Reverse-order chunk sweep (most-recent chunk first!) establishes tight recency tau immediately!
              * First chunk starts at a 64-aligned offset <= sub_max_ctx - k_chunk + 63 so k_len <= k_chunk
@@ -12801,7 +12810,7 @@ void launch_sdsa_select_topk_ex(
                 if (gx > n_tiles_v) gx = (n_tiles_v > 0u) ? n_tiles_v : 1u;
                 score_pdl = pdl_on;
                 const bool swiz = use_sdsa_l2_opt && (gy > 1u);
-                const uint32_t opt_flags = (swiz ? 1u : 0u) | (long_ctx_l2_pin ? 2u : 0u);
+                const uint32_t opt_flags = m5_sdsa_opt_flags(swiz, long_ctx_l2_pin, gy);
                 const dim3 qmma_grid = swiz ? dim3(gy, gx) : dim3(gx, gy);
                 if (use_bq64) {
                     k_sdsa_score_rows_fp8_d128_qmma_v2<true><<<qmma_grid, 256u, 0, stream>>>(
@@ -12828,7 +12837,7 @@ void launch_sdsa_select_topk_ex(
                     if (gx > n_tiles64) gx = (n_tiles64 > 0u) ? n_tiles64 : 1u;
                     score_pdl = pdl_on;
                     const bool swiz = use_sdsa_l2_opt && (gy > 1u);
-                    const uint32_t opt_flags = (swiz ? 1u : 0u) | (long_ctx_l2_pin ? 2u : 0u);
+                    const uint32_t opt_flags = m5_sdsa_opt_flags(swiz, long_ctx_l2_pin, gy);
                     const dim3 qmma_grid = swiz ? dim3(gy, gx) : dim3(gx, gy);
                     if (use_bf16_scores) {
                         k_sdsa_score_rows_fp8_d128_qmma<NH, true><<<qmma_grid, 256u, 0, stream>>>(

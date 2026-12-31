@@ -95,20 +95,6 @@ __device__ uint32_t g_m5_dedup_route[M5_DEDUP_MAX_U];
 __device__ __align__(16) __nv_bfloat16 g_m5_route_out[8u * M5_DEDUP_MAX_TOPK * M5NanoSpec::LATENT_DIM];
 __device__ uint32_t      g_m5_dedup_work_ctr[2]; /* Dynamic work-stealing counters [0]=up, [1]=down */
 
-__device__ __forceinline__ uint64_t m5_moe_l2_policy(bool evict_first) {
-    unsigned long long pol = 0;
-#if SPARKLES_HAS_L2_CACHE_HINT
-    if (evict_first) {
-        asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
-    } else {
-        asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(pol));
-    }
-#else
-    (void)evict_first;
-#endif
-    return (uint64_t)pol;
-}
-
 /* SM121 BF16x2 / HMMA.16816 helpers (self-contained in kernels_moe.cu) */
 __device__ __forceinline__ uint32_t m5_moe_prmt_b32(uint32_t a, uint32_t b, uint32_t sel) {
     uint32_t out;
@@ -216,7 +202,7 @@ __global__ void __launch_bounds__(128) k_m5_moe_router_gemv_smem(
     const uint32_t warp_id = threadIdx.x >> 5;
     const uint32_t lane    = threadIdx.x & 31u;
     const uint32_t e       = blockIdx.x * 4u + warp_id;
-    const uint64_t l2_pol  = m5_moe_l2_policy(gridDim.y == 1u);
+    const uint64_t l2_pol  = m5_l2_policy_if(gridDim.y == 1u);
 
     /* Pre-fetch tile 0 of cold router weights BEFORE fenced PDL wait! */
     uint4 w_bf16_pre = make_uint4(0u, 0u, 0u, 0u);
@@ -387,7 +373,7 @@ __global__ void __launch_bounds__(128, 6) k_m5_moe_router_gemv_ktile(
     __shared__ alignas(16) uint4 s_x[TT_MAX][K_U4];
 
     const uint32_t vcols  = H >> 3;
-    const uint64_t l2_pol = m5_moe_l2_policy(gridDim.y == 1u);
+    const uint64_t l2_pol = m5_l2_policy_if(gridDim.y == 1u);
 
     float acc[TT_MAX];
     #pragma unroll
@@ -536,7 +522,7 @@ __global__ void __launch_bounds__(128) k_m5_moe_router_gemv_split(
     const uint32_t e       = blockIdx.x * 4u + warp_id;
     if (e >= E) return;
 
-    const uint64_t l2_pol    = m5_moe_l2_policy(gridDim.y == 1u);
+    const uint64_t l2_pol    = m5_l2_policy_if(gridDim.y == 1u);
     const uint32_t vcols     = H >> 3;
     const uint32_t stride_u4 = H_pad >> 3;
     const bool     x_vec_ok  = ((H & 7u) == 0u) &&
@@ -2883,7 +2869,7 @@ __global__ void __launch_bounds__(128, (N_TILE == 8) ? 8 : 6) k_m5_expert_up_mxf
         d0[in] = 0.0f; d1[in] = 0.0f; d2[in] = 0.0f; d3[in] = 0.0f;
     }
 
-    const uint64_t l2_pol   = m5_moe_l2_policy(evict_w);
+    const uint64_t l2_pol   = m5_l2_policy_if(evict_w);
     const uint32_t half_k   = latent_dim >> 1;
     const uint32_t n_blk32  = latent_dim >> 5;
     const uint32_t n_ktiles = (K_TILE == 256) ? (latent_dim >> 8) : (latent_dim >> 7);
@@ -3153,7 +3139,7 @@ __global__ void __launch_bounds__(128, (N_TILE == 8) ? 8 : 6) k_m5_expert_down_m
         d0[in] = 0.0f; d1[in] = 0.0f; d2[in] = 0.0f; d3[in] = 0.0f;
     }
 
-    const uint64_t l2_pol   = m5_moe_l2_policy(evict_w);
+    const uint64_t l2_pol   = m5_l2_policy_if(evict_w);
     const uint32_t half_k   = inter_dim >> 1;
     const uint32_t n_blk32  = inter_dim >> 5;
     const uint32_t n_ktiles = (K_TILE == 256) ? (inter_dim >> 8) : (inter_dim >> 7);
@@ -3459,7 +3445,7 @@ __global__ void __launch_bounds__(128, (N_TILE == 16 && K_TILE == 256) ? 6 : ((H
         const uint32_t off     = m5_pdl_ld_u32(&g_m5_dedup_tile_off[tile_id]);
 
         if (cnt > 0u) {
-            const uint64_t l2_pol = m5_moe_l2_policy(evict_w);
+            const uint64_t l2_pol = m5_l2_policy_if(evict_w);
 
             if (is_hmma) {
                 if constexpr (HAS_HMMA) {
@@ -4222,7 +4208,7 @@ __global__ void __launch_bounds__(128, (N_TILE == 16 && K_TILE == 256) ? 5 : 6) 
                     d0[in] = 0.0f; d1[in] = 0.0f; d2[in] = 0.0f; d3[in] = 0.0f;
                 }
 
-                const uint64_t l2_pol   = m5_moe_l2_policy(evict_w);
+                const uint64_t l2_pol   = m5_l2_policy_if(evict_w);
                 const uint32_t n_ktiles = (K_TILE == 256) ? (inter_dim >> 8) : (inter_dim >> 7);
                 const bool     use_hi   = (N_TILE == 16) && (cnt > 8u);
 
@@ -4422,7 +4408,7 @@ __global__ void __launch_bounds__(128, (N_TILE == 16 && K_TILE == 256) ? 5 : 6) 
             const uint32_t off     = g_m5_dedup_tile_off[tile_id];
             if (cnt > 0u) {
 
-            const uint64_t l2_pol = m5_moe_l2_policy(evict_w);
+            const uint64_t l2_pol = m5_l2_policy_if(evict_w);
 
             if (cnt == 2u) {
                 float a0_0_p0 = 0.0f, a0_1_p0 = 0.0f, a1_0_p0 = 0.0f, a1_1_p0 = 0.0f;
@@ -4679,7 +4665,7 @@ __global__ void __launch_bounds__(128, (N_TILE == 16 && K_TILE == 256) ? 5 : 6) 
             const uint32_t e       = e_pack & 0x7FFFu;
             const bool     evict_w = ((e_pack & 0x8000u) != 0u);
             const uint32_t off     = g_m5_dedup_tile_off[tile_id];
-            const uint64_t l2_pol  = m5_moe_l2_policy(evict_w);
+            const uint64_t l2_pol  = m5_l2_policy_if(evict_w);
             const uint4*   src_base = reinterpret_cast<const uint4*>(mid_in + (uint64_t)off * inter_dim);
             const uint32_t tok      = g_m5_dedup_sorted_tok[off];
 
@@ -4914,7 +4900,7 @@ __global__ void __launch_bounds__(128, (MAX_T <= 4u) ? 8 : 5) k_m5_expert_up_mxf
 
         /* Wave 10: Prefetch blk=sub_lane (1/3 of W1 for latent_dim=768) right after reading e
          * and BEFORE staging s_x_u4 + __syncthreads() to hide LPDDR5X latency across all 28 MoE layers. */
-        const uint64_t l2_pol = m5_moe_l2_policy(evict_w);
+        const uint64_t l2_pol = m5_l2_policy_if(evict_w);
         const uint64_t rg_a   = (uint64_t)e * inter_dim + row_a;
         const uint8_t* wpa    = up_data  + rg_a * half_k;
         const uint8_t* wpb    = wpa + half_k;
@@ -5217,7 +5203,7 @@ __global__ void __launch_bounds__(128, 6) k_m5_expert_down_mxfp4_dedup_t4(
         const uint32_t off     = g_m5_dedup_tile_off[tile_id];
         if (cnt == 0u) return;
 
-        const uint64_t l2_pol  = m5_moe_l2_policy(evict_w);
+        const uint64_t l2_pol  = m5_l2_policy_if(evict_w);
         const uint64_t rg0     = (uint64_t)e * latent_dim + row0;
         const uint8_t* wp0     = down_data  + rg0 * half_k;
         const uint8_t* sp0     = down_scale + rg0 * n_blk32;
@@ -5605,7 +5591,7 @@ __global__ void __launch_bounds__(128) k_m5_expert_up_mxfp4_dedup_simt(
     if (row0 >= inter_dim) return;
     const bool va = true;
     const bool vb = (row0 + 1u < inter_dim);
-    const uint64_t l2_pol = m5_moe_l2_policy(evict_w);
+    const uint64_t l2_pol = m5_l2_policy_if(evict_w);
     const uint64_t rg0    = (uint64_t)e * inter_dim + row0;
     const uint8_t* wp0    = up_data  + rg0 * half_k;
     const uint8_t* sp0    = up_scale + rg0 * n_blk32;
@@ -5710,7 +5696,7 @@ __global__ void __launch_bounds__(128) k_m5_expert_down_mxfp4_dedup_simt(
 
     if (row0 >= latent_dim) return;
     const bool vb = (row0 + 1u < latent_dim);
-    const uint64_t l2_pol = m5_moe_l2_policy(evict_w);
+    const uint64_t l2_pol = m5_l2_policy_if(evict_w);
     const uint64_t rg0    = (uint64_t)e * latent_dim + row0;
     const uint8_t* wp0    = down_data  + rg0 * half_k;
     const uint8_t* sp0    = down_scale + rg0 * n_blk32;
@@ -5809,6 +5795,14 @@ __device__ __forceinline__ uint32_t m5_col_ld_evict_u8(const void* ptr, uint64_t
     asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u8 %0, [%1], %2;"
                  : "=r"(v) : "l"(ptr), "l"(l2_pol));
 #else
+#if SPARKLES_L2_SCOPED_HINT
+    if (l2_pol != 0ull) {
+        const uint32_t is_ef = (l2_pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%2") "ld.global.nc.L1::no_allocate.L2::cache_hint.u8 %0, [%1], policy; }"
+                     : "=r"(v) : "l"(ptr), "r"(is_ef));
+        return v;
+    }
+#endif
     (void)l2_pol;
     asm volatile("ld.global.nc.L1::no_allocate.u8 %0, [%1];"
                  : "=r"(v) : "l"(ptr));
@@ -5822,6 +5816,14 @@ __device__ __forceinline__ uint32_t m5_col_ld_evict_u16(const void* ptr, uint64_
     asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u16 %0, [%1], %2;"
                  : "=r"(v) : "l"(ptr), "l"(l2_pol));
 #else
+#if SPARKLES_L2_SCOPED_HINT
+    if (l2_pol != 0ull) {
+        const uint32_t is_ef = (l2_pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%2") "ld.global.nc.L1::no_allocate.L2::cache_hint.u16 %0, [%1], policy; }"
+                     : "=r"(v) : "l"(ptr), "r"(is_ef));
+        return v;
+    }
+#endif
     (void)l2_pol;
     asm volatile("ld.global.nc.L1::no_allocate.u16 %0, [%1];"
                  : "=r"(v) : "l"(ptr));
@@ -5835,6 +5837,14 @@ __device__ __forceinline__ uint32_t m5_col_ld_evict_u32(const void* ptr, uint64_
     asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
                  : "=r"(v) : "l"(ptr), "l"(l2_pol));
 #else
+#if SPARKLES_L2_SCOPED_HINT
+    if (l2_pol != 0ull) {
+        const uint32_t is_ef = (l2_pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%2") "ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], policy; }"
+                     : "=r"(v) : "l"(ptr), "r"(is_ef));
+        return v;
+    }
+#endif
     (void)l2_pol;
     asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];"
                  : "=r"(v) : "l"(ptr));
@@ -5848,6 +5858,14 @@ __device__ __forceinline__ uint2 m5_col_ld_evict_u64(const void* ptr, uint64_t l
     asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;"
                  : "=r"(v.x), "=r"(v.y) : "l"(ptr), "l"(l2_pol));
 #else
+#if SPARKLES_L2_SCOPED_HINT
+    if (l2_pol != 0ull) {
+        const uint32_t is_ef = (l2_pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%3") "ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0, %1}, [%2], policy; }"
+                     : "=r"(v.x), "=r"(v.y) : "l"(ptr), "r"(is_ef));
+        return v;
+    }
+#endif
     (void)l2_pol;
     asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];"
                  : "=r"(v.x), "=r"(v.y) : "l"(ptr));
@@ -6567,7 +6585,7 @@ __global__ void __launch_bounds__(128, 8) k_m5_expert_down_mxfp4_col_dedup_t4(
     const bool     v_lane  = (d0 < latent_dim);
     const uint32_t half_d  = latent_dim >> 1;
     const uint32_t n_blk32 = inter_dim >> 5;
-    const uint64_t l2_pol  = m5_moe_l2_policy(evict_w);
+    const uint64_t l2_pol  = m5_l2_policy_if(evict_w);
 
     const uint8_t* w_e = w2_col + (size_t)e * inter_dim * half_d + (v_lane ? (d0 >> 1) : 0u);
     const uint8_t* s_e = s2_col + (size_t)e * n_blk32 * latent_dim + (v_lane ? d0 : 0u);
@@ -6721,7 +6739,7 @@ __global__ void __launch_bounds__(128, (N_TILE == 16) ? 5 : 6) k_m5_expert_down_
                     d0[in] = 0.0f; d1[in] = 0.0f; d2[in] = 0.0f; d3[in] = 0.0f;
                 }
 
-                const uint64_t l2_pol   = m5_moe_l2_policy(evict_w);
+                const uint64_t l2_pol   = m5_l2_policy_if(evict_w);
                 const uint32_t n_ktiles = inter_dim >> 7;
                 const bool     use_hi   = (N_TILE == 16) && (cnt > 8u);
 
@@ -6866,7 +6884,7 @@ __global__ void __launch_bounds__(128, (N_TILE == 16) ? 5 : 6) k_m5_expert_down_
             if (cnt > 0u) {
                 const uint32_t d0     = bm0 + lane * 2u;
                 const bool     v_lane = (d0 < latent_dim);
-                const uint64_t l2_pol = m5_moe_l2_policy(evict_w);
+                const uint64_t l2_pol = m5_l2_policy_if(evict_w);
                 const uint8_t* w_e    = w2_col + (size_t)e * inter_dim * half_d + (v_lane ? (d0 >> 1) : 0u);
                 const uint8_t* s_e    = s2_col + (size_t)e * n_blk32 * latent_dim + (v_lane ? d0 : 0u);
 
@@ -6911,7 +6929,7 @@ __global__ void __launch_bounds__(128, (N_TILE == 16) ? 5 : 6) k_m5_expert_down_
             const uint32_t off     = g_m5_dedup_tile_off[tile_id];
             const uint32_t d0      = bm0 + lane * 2u;
             const bool     v_lane  = (d0 < latent_dim);
-            const uint64_t l2_pol  = m5_moe_l2_policy(evict_w);
+            const uint64_t l2_pol  = m5_l2_policy_if(evict_w);
             const uint8_t* w_e     = w2_col + (size_t)e * inter_dim * half_d + (v_lane ? (d0 >> 1) : 0u);
             const uint8_t* s_e     = s2_col + (size_t)e * n_blk32 * latent_dim + (v_lane ? d0 : 0u);
 
@@ -7548,7 +7566,7 @@ __global__ void __launch_bounds__(128, (N_TILE == 16) ? 5 : 6) k_m5_expert_down_
                     d0[in] = 0.0f; d1[in] = 0.0f; d2[in] = 0.0f; d3[in] = 0.0f;
                 }
 
-                const uint64_t l2_pol   = m5_moe_l2_policy(evict_w);
+                const uint64_t l2_pol   = m5_l2_policy_if(evict_w);
                 const uint32_t n_ktiles = inter_dim >> 7;
                 const bool     use_hi   = (N_TILE == 16) && (cnt > 8u);
 
@@ -7680,7 +7698,7 @@ __global__ void __launch_bounds__(128, (N_TILE == 16) ? 5 : 6) k_m5_expert_down_
             const uint32_t cnt     = g_m5_dedup_tile_cnt[tile_id];
             const uint32_t off     = g_m5_dedup_tile_off[tile_id];
             if (cnt > 0u) {
-                const uint64_t l2_pol = m5_moe_l2_policy(evict_w);
+                const uint64_t l2_pol = m5_l2_policy_if(evict_w);
                 if (cnt == 2u) {
                     const uint8_t* w_e = w2_col + (size_t)e * inter_dim * half_d + (bm0 >> 1) + (lane << 2);
                     const uint8_t* s_e = s2_col + (size_t)e * n_blk32 * latent_dim + bm0 + (lane << 3);
@@ -7735,7 +7753,7 @@ __global__ void __launch_bounds__(128, (N_TILE == 16) ? 5 : 6) k_m5_expert_down_
             const uint32_t e       = e_pack & 0x7FFFu;
             const bool     evict_w = ((e_pack & 0x8000u) != 0u);
             const uint32_t off     = g_m5_dedup_tile_off[tile_id];
-            const uint64_t l2_pol  = m5_moe_l2_policy(evict_w);
+            const uint64_t l2_pol  = m5_l2_policy_if(evict_w);
             const uint8_t* w_e     = w2_col + (size_t)e * inter_dim * half_d + (bm0 >> 1) + (lane << 2);
             const uint8_t* s_e     = s2_col + (size_t)e * n_blk32 * latent_dim + bm0 + (lane << 3);
 
@@ -8087,7 +8105,7 @@ k_m5_expert_down_mxfp4_col_dedup_d128(
     const uint32_t d_base  = blockIdx.x << 7;
     const uint32_t half_d  = latent_dim >> 1;
     const uint32_t n_blk32 = inter_dim >> 5;
-    const uint64_t l2_pol  = m5_moe_l2_policy(evict_w);
+    const uint64_t l2_pol  = (MaxRoutes == 8u) ? 0ull : m5_l2_policy_if(evict_w);
 
     const uint8_t* w_e = w2_col + (size_t)e * inter_dim * half_d + (d_base >> 1) + (lane << 1);
     const uint8_t* s_e = s2_col + (size_t)e * n_blk32 * latent_dim + d_base + (lane << 2);
@@ -8386,7 +8404,7 @@ __global__ void __launch_bounds__(128, (N_TILE == 16) ? 5 : 6) k_m5_expert_down_
                     d0[in] = 0.0f; d1[in] = 0.0f; d2[in] = 0.0f; d3[in] = 0.0f;
                 }
 
-                const uint64_t l2_pol   = m5_moe_l2_policy(evict_w);
+                const uint64_t l2_pol   = m5_l2_policy_if(evict_w);
                 const uint32_t n_ktiles = inter_dim >> 7;
                 const bool     use_hi   = (N_TILE == 16) && (cnt > 8u);
 
@@ -8516,7 +8534,7 @@ __global__ void __launch_bounds__(128, (N_TILE == 16) ? 5 : 6) k_m5_expert_down_
             const uint32_t cnt     = g_m5_dedup_tile_cnt[tile_id];
             const uint32_t off     = g_m5_dedup_tile_off[tile_id];
             if (cnt > 0u) {
-                const uint64_t l2_pol = m5_moe_l2_policy(evict_w);
+                const uint64_t l2_pol = m5_l2_policy_if(evict_w);
                 const uint8_t* w_e    = w2_col + (size_t)e * inter_dim * half_d + (bm0 >> 1) + (lane << 1);
                 const uint8_t* s_e    = s2_col + (size_t)e * n_blk32 * latent_dim + bm0 + (lane << 2);
                 if (cnt == 2u) {
@@ -8559,7 +8577,7 @@ __global__ void __launch_bounds__(128, (N_TILE == 16) ? 5 : 6) k_m5_expert_down_
             const uint32_t e       = e_pack & 0x7FFFu;
             const bool     evict_w = ((e_pack & 0x8000u) != 0u);
             const uint32_t off     = g_m5_dedup_tile_off[tile_id];
-            const uint64_t l2_pol  = m5_moe_l2_policy(evict_w);
+            const uint64_t l2_pol  = m5_l2_policy_if(evict_w);
             const uint8_t* w_e     = w2_col + (size_t)e * inter_dim * half_d + (bm0 >> 1) + (lane << 1);
             const uint8_t* s_e     = s2_col + (size_t)e * n_blk32 * latent_dim + bm0 + (lane << 2);
 
@@ -8606,7 +8624,7 @@ __global__ void __launch_bounds__(128) k_m5_expert_down_mxfp4_col_dedup_generic(
     const bool     v_lane  = (d0 < latent_dim);
     const uint32_t half_d  = latent_dim >> 1;
     const uint32_t n_blk32 = inter_dim >> 5;
-    const uint64_t l2_pol  = m5_moe_l2_policy(evict_w);
+    const uint64_t l2_pol  = m5_l2_policy_if(evict_w);
 
     const uint8_t* w_e = w2_col + (size_t)e * inter_dim * half_d + (v_lane ? (d0 >> 1) : 0u);
     const uint8_t* s_e = s2_col + (size_t)e * n_blk32 * latent_dim + (v_lane ? d0 : 0u);

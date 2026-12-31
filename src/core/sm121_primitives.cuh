@@ -31,6 +31,32 @@
 #define SPARKLES_HAS_L2_CACHE_HINT 0
 #endif
 
+/* Before CUDA 13.4 a policy register held across a loop is unsafe, but creating the policy in the same asm scope as
+ * its single use compiles cleanly. In this mode a "policy" argument is one of the selectors below, not a hardware
+ * policy: never pass it to an instruction. The load helpers treat 0 as "no hint" and otherwise select the policy
+ * inside the scope. ptxas folds a constant selector and hoists a uniform one (one USEL.64 before the loop), so there
+ * is no branch and no extra live register either way.
+ * A backend opts all its objects in with -DSPARKLES_L2_SCOPED_HINT=1 once its raw policy consumers are audited (M5:
+ * model.mk). sm121_nvfp4_prefill.cuh feeds the policy to cp.async.bulk directly: keep it off for its users. */
+#if SPARKLES_HAS_L2_CACHE_HINT || !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 1200) || !defined(SPARKLES_L2_SCOPED_HINT)
+#undef SPARKLES_L2_SCOPED_HINT
+#define SPARKLES_L2_SCOPED_HINT 0
+#endif
+#define SPARKLES_L2_EVICT_FIRST 1ull
+#define SPARKLES_L2_EVICT_NORMAL 2ull
+/* Opens a PTX scope defining `policy` from the selector operand; the caller's string closes it.
+ * - Constant `SPARKLES_L2_EVICT_FIRST` uses the single-policy scope (zero extra regs, zero selp, proven 0 spills).
+ * - Runtime `m5_l2_policy_if(cond)` passes a 32-bit uniform selector `is_ef` (1 UR reg, zero CFG branches in K-loops). */
+#define SPARKLES_L2_EF_SCOPE \
+    "{ .reg .b64 policy;\n" \
+    "createpolicy.fractional.L2::evict_first.b64 policy, 1.0;\n"
+#define SPARKLES_L2_SEL_SCOPE(is_ef_u32) \
+    "{ .reg .b64 policy, normal; .reg .pred first;\n" \
+    "createpolicy.fractional.L2::evict_first.b64 policy, 1.0;\n" \
+    "createpolicy.fractional.L2::evict_normal.b64 normal, 1.0;\n" \
+    "setp.ne.u32 first, " is_ef_u32 ", 0;\n" \
+    "selp.b64 policy, policy, normal, first;\n"
+
 namespace sparkles {
 namespace sm121 {
 
@@ -146,6 +172,8 @@ __device__ __forceinline__ uint64_t l2_evict_first_policy() {
     unsigned long long pol = 0;
 #if SPARKLES_HAS_L2_CACHE_HINT
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+#elif SPARKLES_L2_SCOPED_HINT
+    pol = SPARKLES_L2_EVICT_FIRST;
 #endif
     return (uint64_t)pol;
 }
@@ -176,6 +204,15 @@ __device__ __forceinline__ uint4 ld_evict_first_u4(const void* ptr, uint64_t pol
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(ptr), "l"(pol));
 #else
+#if SPARKLES_L2_SCOPED_HINT
+    if (pol != 0ull) {
+        const uint32_t is_ef = (pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%5") "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4], policy; }"
+                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                     : "l"(ptr), "r"(is_ef));
+        return v;
+    }
+#endif
     (void)pol;
     asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
@@ -205,12 +242,28 @@ __device__ __forceinline__ void cp_async_cg_16(void* smem_dst, const void* gmem_
 
 __device__ __forceinline__ void cp_async_cg_16_hint(void* smem_dst, const void* gmem_src, int src_size, uint64_t l2_pol) {
     const uint32_t saddr = (uint32_t)__cvta_generic_to_shared(smem_dst);
+#if SPARKLES_L2_SCOPED_HINT
+    if (l2_pol == SPARKLES_L2_EVICT_FIRST || l2_pol == SPARKLES_L2_EVICT_NORMAL) {
+        const uint32_t is_ef = (l2_pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%3") "cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, policy; }\n"
+                     :: "r"(saddr), "l"(gmem_src), "r"(src_size), "r"(is_ef) : "memory");
+        return;
+    }
+#endif
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\n"
                  :: "r"(saddr), "l"(gmem_src), "r"(src_size), "l"(l2_pol) : "memory");
 }
 
 __device__ __forceinline__ void cp_async_ca_8_hint(void* smem_dst, const void* gmem_src, int src_size, uint64_t l2_pol) {
     const uint32_t saddr = (uint32_t)__cvta_generic_to_shared(smem_dst);
+#if SPARKLES_L2_SCOPED_HINT
+    if (l2_pol == SPARKLES_L2_EVICT_FIRST || l2_pol == SPARKLES_L2_EVICT_NORMAL) {
+        const uint32_t is_ef = (l2_pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%3") "cp.async.ca.shared.global.L2::cache_hint [%0], [%1], 8, %2, policy; }\n"
+                     :: "r"(saddr), "l"(gmem_src), "r"(src_size), "r"(is_ef) : "memory");
+        return;
+    }
+#endif
     asm volatile("cp.async.ca.shared.global.L2::cache_hint [%0], [%1], 8, %2, %3;\n"
                  :: "r"(saddr), "l"(gmem_src), "r"(src_size), "l"(l2_pol) : "memory");
 }
@@ -236,6 +289,16 @@ __device__ __forceinline__ void ld_evict_first_256b_u8(const void* ptr, uint64_t
                    "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
                  : "l"(ptr), "l"(pol));
 #else
+#if SPARKLES_L2_SCOPED_HINT
+    if (pol != 0ull) {
+        const uint32_t is_ef = (pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%9") "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8], policy; }"
+                     : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
+                       "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+                     : "l"(ptr), "r"(is_ef));
+        return;
+    }
+#endif
     (void)pol;
     ld_stream_256b_u8(ptr, lo, hi);
 #endif
@@ -256,6 +319,15 @@ __device__ __forceinline__ uint2 ld_evict_first_u2(const void* ptr, uint64_t pol
                  : "=r"(v.x), "=r"(v.y)
                  : "l"(ptr), "l"(pol));
 #else
+#if SPARKLES_L2_SCOPED_HINT
+    if (pol != 0ull) {
+        const uint32_t is_ef = (pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%3") "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v2.u32 {%0, %1}, [%2], policy; }"
+                     : "=r"(v.x), "=r"(v.y)
+                     : "l"(ptr), "r"(is_ef));
+        return v;
+    }
+#endif
     (void)pol;
     asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v2.u32 {%0, %1}, [%2];"
                  : "=r"(v.x), "=r"(v.y)
@@ -283,6 +355,14 @@ __device__ __forceinline__ uint32_t ld_evict_first_u32(const void* ptr, uint64_t
     asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.u32 %0, [%1], %2;"
                  : "=r"(v) : "l"(ptr), "l"(pol));
 #else
+#if SPARKLES_L2_SCOPED_HINT
+    if (pol != 0ull) {
+        const uint32_t is_ef = (pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%2") "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.u32 %0, [%1], policy; }"
+                     : "=r"(v) : "l"(ptr), "r"(is_ef));
+        return v;
+    }
+#endif
     (void)pol;
     asm volatile("ld.global.nc.L1::no_allocate.L2::256B.u32 %0, [%1];"
                  : "=r"(v) : "l"(ptr));

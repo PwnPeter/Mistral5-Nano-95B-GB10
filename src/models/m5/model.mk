@@ -3,7 +3,7 @@
 
 M5_DIR    := src/models/m5
 M5_BUILD  := $(BUILD_DIR)/models/m5
-M5_INC    := -Isrc/core -I$(M5_DIR)
+M5_INC    := -Isrc/core -I$(M5_DIR) -DSPARKLES_L2_SCOPED_HINT=1
 M5_MK     := $(M5_DIR)/model.mk
 M5_ENGINE := $(BUILD_DIR)/m5_engine
 

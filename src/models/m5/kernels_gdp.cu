@@ -460,6 +460,14 @@ __device__ __forceinline__ float gdp_ld_na_f32_imm(const float* base, uint64_t p
     asm volatile("ld.global.L1::no_allocate.L2::cache_hint.f32 %0, [%1+%2], %3;"
                  : "=f"(v) : "l"(base), "n"(BYTE_OFF), "l"(pol));
 #else
+#if SPARKLES_L2_SCOPED_HINT
+    if (pol != 0ull) {
+        const uint32_t is_ef = (pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%3") "ld.global.L1::no_allocate.L2::cache_hint.f32 %0, [%1+%2], policy; }"
+                     : "=f"(v) : "l"(base), "n"(BYTE_OFF), "r"(is_ef));
+        return v;
+    }
+#endif
     (void)pol;
     asm volatile("ld.global.L1::no_allocate.f32 %0, [%1+%2];"
                  : "=f"(v) : "l"(base), "n"(BYTE_OFF));
@@ -473,6 +481,14 @@ __device__ __forceinline__ void gdp_st_na_f32_imm(float* base, float v, uint64_t
     asm volatile("st.global.L1::no_allocate.L2::cache_hint.f32 [%0+%1], %2, %3;"
                  :: "l"(base), "n"(BYTE_OFF), "f"(v), "l"(pol) : "memory");
 #else
+#if SPARKLES_L2_SCOPED_HINT
+    if (pol != 0ull) {
+        const uint32_t is_ef = (pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%3") "st.global.L1::no_allocate.L2::cache_hint.f32 [%0+%1], %2, policy; }"
+                     :: "l"(base), "n"(BYTE_OFF), "f"(v), "r"(is_ef) : "memory");
+        return;
+    }
+#endif
     (void)pol;
     asm volatile("st.global.L1::no_allocate.f32 [%0+%1], %2;"
                  :: "l"(base), "n"(BYTE_OFF), "f"(v) : "memory");
@@ -509,6 +525,14 @@ __device__ __forceinline__ uint2 gdp_ld_na_u2(const void* ptr, uint64_t pol) {
     asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;"
                  : "=r"(v.x), "=r"(v.y) : "l"(ptr), "l"(pol));
 #else
+#if SPARKLES_L2_SCOPED_HINT
+    if (pol != 0ull) {
+        const uint32_t is_ef = (pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%3") "ld.global.L1::no_allocate.L2::cache_hint.v2.u32 {%0, %1}, [%2], policy; }"
+                     : "=r"(v.x), "=r"(v.y) : "l"(ptr), "r"(is_ef));
+        return v;
+    }
+#endif
     (void)pol;
     asm volatile("ld.global.L1::no_allocate.v2.u32 {%0, %1}, [%2];"
                  : "=r"(v.x), "=r"(v.y) : "l"(ptr));
@@ -521,6 +545,14 @@ __device__ __forceinline__ void gdp_st_na_u2(void* ptr, uint2 v, uint64_t pol) {
     asm volatile("st.global.L1::no_allocate.L2::cache_hint.v2.u32 [%0], {%1, %2}, %3;"
                  :: "l"(ptr), "r"(v.x), "r"(v.y), "l"(pol) : "memory");
 #else
+#if SPARKLES_L2_SCOPED_HINT
+    if (pol != 0ull) {
+        const uint32_t is_ef = (pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%3") "st.global.L1::no_allocate.L2::cache_hint.v2.u32 [%0], {%1, %2}, policy; }"
+                     :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(is_ef) : "memory");
+        return;
+    }
+#endif
     (void)pol;
     asm volatile("st.global.L1::no_allocate.v2.u32 [%0], {%1, %2};"
                  :: "l"(ptr), "r"(v.x), "r"(v.y) : "memory");
@@ -533,6 +565,14 @@ __device__ __forceinline__ uint32_t gdp_ld_na_u32(const void* ptr, uint64_t pol)
     asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
                  : "=r"(v) : "l"(ptr), "l"(pol));
 #else
+#if SPARKLES_L2_SCOPED_HINT
+    if (pol != 0ull) {
+        const uint32_t is_ef = (pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%2") "ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], policy; }"
+                     : "=r"(v) : "l"(ptr), "r"(is_ef));
+        return v;
+    }
+#endif
     (void)pol;
     asm volatile("ld.global.L1::no_allocate.u32 %0, [%1];"
                  : "=r"(v) : "l"(ptr));
@@ -545,6 +585,14 @@ __device__ __forceinline__ void gdp_st_na_u32(void* ptr, uint32_t v, uint64_t po
     asm volatile("st.global.L1::no_allocate.L2::cache_hint.u32 [%0], %1, %2;"
                  :: "l"(ptr), "r"(v), "l"(pol) : "memory");
 #else
+#if SPARKLES_L2_SCOPED_HINT
+    if (pol != 0ull) {
+        const uint32_t is_ef = (pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%2") "st.global.L1::no_allocate.L2::cache_hint.u32 [%0], %1, policy; }"
+                     :: "l"(ptr), "r"(v), "r"(is_ef) : "memory");
+        return;
+    }
+#endif
     (void)pol;
     asm volatile("st.global.L1::no_allocate.u32 [%0], %1;"
                  :: "l"(ptr), "r"(v) : "memory");
@@ -1820,13 +1868,77 @@ __device__ __forceinline__ uint64_t gdp_l2_evict_last_policy() {
     return pol;
 }
 
+__device__ __forceinline__ void gdp_st_na_u4_evict_last(void* ptr, const uint4& v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    asm volatile(
+        "{ .reg .b64 policy; createpolicy.fractional.L2::evict_last.b64 policy, 1.0;\n"
+        "  st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1, %2, %3, %4}, policy; }"
+        :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+#else
+    *reinterpret_cast<uint4*>(ptr) = v;
+#endif
+}
+
+__device__ __forceinline__ void gdp_st_na_u4_evict_first(void* ptr, const uint4& v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    asm volatile(
+        "{ .reg .b64 policy; createpolicy.fractional.L2::evict_first.b64 policy, 1.0;\n"
+        "  st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1, %2, %3, %4}, policy; }"
+        :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+#else
+    *reinterpret_cast<uint4*>(ptr) = v;
+#endif
+}
+
+__device__ __forceinline__ void gdp_st_na_f32_evict_last(void* ptr, float v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    asm volatile(
+        "{ .reg .b64 policy; createpolicy.fractional.L2::evict_last.b64 policy, 1.0;\n"
+        "  st.global.L1::no_allocate.L2::cache_hint.f32 [%0], %1, policy; }"
+        :: "l"(ptr), "f"(v) : "memory");
+#else
+    *reinterpret_cast<float*>(ptr) = v;
+#endif
+}
+
+__device__ __forceinline__ void gdp_cp_async_cg_16_evict_first(void* smem_dst, const void* gmem_src, int src_size) {
+    const uint32_t saddr = (uint32_t)__cvta_generic_to_shared(smem_dst);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    asm volatile(
+        "{ .reg .b64 policy; createpolicy.fractional.L2::evict_first.b64 policy, 1.0;\n"
+        "  cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, policy; }"
+        :: "r"(saddr), "l"(gmem_src), "r"(src_size) : "memory");
+#else
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(saddr), "l"(gmem_src), "r"(src_size) : "memory");
+#endif
+}
+
+__device__ __forceinline__ void gdp_cp_async_cg_16_evict_last(void* smem_dst, const void* gmem_src, int src_size) {
+    const uint32_t saddr = (uint32_t)__cvta_generic_to_shared(smem_dst);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    asm volatile(
+        "{ .reg .b64 policy; createpolicy.fractional.L2::evict_last.b64 policy, 1.0;\n"
+        "  cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, policy; }"
+        :: "r"(saddr), "l"(gmem_src), "r"(src_size) : "memory");
+#else
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(saddr), "l"(gmem_src), "r"(src_size) : "memory");
+#endif
+}
+
+__device__ __forceinline__ void gdp_cp_async_cg_16_sel(void* smem_dst, const void* gmem_src, int src_size, bool evict_last) {
+    if (evict_last) gdp_cp_async_cg_16_evict_last(smem_dst, gmem_src, src_size);
+    else            gdp_cp_async_cg_16_evict_first(smem_dst, gmem_src, src_size);
+}
+
 __device__ __forceinline__ void gdp_st_na_u4_hint(void* ptr, const uint4& v, uint64_t pol) {
 #if SPARKLES_HAS_L2_CACHE_HINT
     asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1, %2, %3, %4}, %5;"
                  :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol) : "memory");
 #else
     (void)pol;
-    *reinterpret_cast<uint4*>(ptr) = v;
+    gdp_st_na_u4_evict_last(ptr, v);
 #endif
 }
 
@@ -1868,7 +1980,7 @@ __device__ __forceinline__ void gdp_st_na_f32_hint(void* ptr, float v, uint64_t 
                  :: "l"(ptr), "f"(v), "l"(pol) : "memory");
 #else
     (void)pol;
-    *reinterpret_cast<float*>(ptr) = v;
+    gdp_st_na_f32_evict_last(ptr, v);
 #endif
 }
 
@@ -2498,7 +2610,6 @@ __device__ __forceinline__ void dev_gdp_wy_prep_f16(uint32_t bx,
     const uint32_t off_K    = V_dim + 3u * V_dim;
     const uint32_t off_beta = V_dim + conv_dim;
     const uint32_t off_a    = off_beta + 3u * n_heads;
-    const uint64_t l2_ef    = l2_evict_first_policy();
     const uint64_t l2_el    = gdp_l2_evict_last_policy();
 
     /* Issue chunk c_begin K0..K2, Q cp.async IMMEDIATELY (hidden behind conv_w, history & G/beta!) */
@@ -2508,13 +2619,13 @@ __device__ __forceinline__ void dev_gdp_wy_prep_f16(uint32_t bx,
         const uint32_t cp_r  = tid >> 4;
         const uint32_t cp_c8 = tid & 15u;
         const bool     cp_v  = (cp_r < v_0);
-        const uint64_t cp_pol0 = (cp_r >= 13u) ? l2_el : l2_ef;
+        const bool     cp_el0  = (cp_r >= 13u);
         #pragma unroll
         for (uint32_t s = 0u; s < 4u; ++s) {
             const uint32_t pcol = off_K + s * K_dim + h * GDP_WY_DK + cp_c8 * 8u;
-            cp_async_cg_16_hint(&sm.b0.bf16_kq[s][cp_r][cp_c8 * 8u],
-                                cp_v ? (proj_all + (uint64_t)(t0_0 + cp_r) * in_proj_dim + pcol) : proj_all,
-                                cp_v ? 16 : 0, cp_pol0);
+            gdp_cp_async_cg_16_sel(&sm.b0.bf16_kq[s][cp_r][cp_c8 * 8u],
+                                   cp_v ? (proj_all + (uint64_t)(t0_0 + cp_r) * in_proj_dim + pcol) : proj_all,
+                                   cp_v ? 16 : 0, cp_el0);
         }
         cp_async_commit();
     }
@@ -2720,16 +2831,16 @@ __device__ __forceinline__ void dev_gdp_wy_prep_f16(uint32_t bx,
             const uint32_t vr  = (tid >> 3) & 15u;
             const uint32_t vc8 = tid & 7u;
             const bool     vv  = (vr < valid);
-            cp_async_cg_16_hint(&sm.b2.s2_early.bf16_v[vu][vr][vc8 * 8u],
-                                vv ? (proj_all + (uint64_t)(t0 + vr) * in_proj_dim + off_V + vu * V_dim + h * GDP_WY_DV + vc8 * 8u) : proj_all,
-                                vv ? 16 : 0, (vr >= 13u) ? l2_el : l2_ef);
+            gdp_cp_async_cg_16_sel(&sm.b2.s2_early.bf16_v[vu][vr][vc8 * 8u],
+                                   vv ? (proj_all + (uint64_t)(t0 + vr) * in_proj_dim + off_V + vu * V_dim + h * GDP_WY_DV + vc8 * 8u) : proj_all,
+                                   vv ? 16 : 0, vr >= 13u);
             if (tid < 128u) {
                 const uint32_t vr2  = tid >> 3;
                 const uint32_t vc82 = tid & 7u;
                 const bool     vv2  = (vr2 < valid);
-                cp_async_cg_16_hint(&sm.b2.s2_early.bf16_v[2u][vr2][vc82 * 8u],
-                                    vv2 ? (proj_all + (uint64_t)(t0 + vr2) * in_proj_dim + off_V + 2u * V_dim + h * GDP_WY_DV + vc82 * 8u) : proj_all,
-                                    vv2 ? 16 : 0, (vr2 >= 13u) ? l2_el : l2_ef);
+                gdp_cp_async_cg_16_sel(&sm.b2.s2_early.bf16_v[2u][vr2][vc82 * 8u],
+                                       vv2 ? (proj_all + (uint64_t)(t0 + vr2) * in_proj_dim + off_V + 2u * V_dim + h * GDP_WY_DV + vc82 * 8u) : proj_all,
+                                       vv2 ? 16 : 0, vr2 >= 13u);
             }
             cp_async_commit();
         }
@@ -3250,13 +3361,13 @@ __device__ __forceinline__ void dev_gdp_wy_prep_f16(uint32_t bx,
             const uint32_t cp_r  = tid >> 4;
             const uint32_t cp_c8 = tid & 15u;
             const bool     cp_v  = (cp_r < v_n);
-            const uint64_t cp_pol_n = (cp_r >= 13u) ? l2_el : l2_ef;
+            const bool     cp_el_n  = (cp_r >= 13u);
             #pragma unroll
             for (uint32_t s = 0u; s < 4u; ++s) {
                 const uint32_t pcol = off_K + s * K_dim + h * GDP_WY_DK + cp_c8 * 8u;
-                cp_async_cg_16_hint(&sm.b0.bf16_kq[s][cp_r][cp_c8 * 8u],
-                                    cp_v ? (proj_all + (uint64_t)(t0_n + cp_r) * in_proj_dim + pcol) : proj_all,
-                                    cp_v ? 16 : 0, cp_pol_n);
+                gdp_cp_async_cg_16_sel(&sm.b0.bf16_kq[s][cp_r][cp_c8 * 8u],
+                                       cp_v ? (proj_all + (uint64_t)(t0_n + cp_r) * in_proj_dim + pcol) : proj_all,
+                                       cp_v ? 16 : 0, cp_el_n);
             }
             cp_async_commit();
         }
@@ -4190,7 +4301,6 @@ __device__ __forceinline__ void dev_gdp_wy_prep_v4_f16(
     const uint32_t off_K    = V_dim + 3u * V_dim;
     const uint32_t off_beta = V_dim + conv_dim;
     const uint32_t off_a    = off_beta + 3u * n_heads;
-    const uint64_t l2_ef    = l2_evict_first_policy();
     const uint64_t l2_el    = gdp_l2_evict_last_policy();
 
     /* Issue chunk c_begin K0..K2, Q 128-bit cp.async IMMEDIATELY (overlapped behind conv_w, history & G/beta!) */
@@ -4200,13 +4310,13 @@ __device__ __forceinline__ void dev_gdp_wy_prep_v4_f16(
         const uint32_t cp_r    = tid >> 4;
         const uint32_t cp_c8   = tid & 15u;
         const bool     cp_v    = (cp_r < v_0);
-        const uint64_t cp_pol0 = (cp_r >= 13u) ? l2_el : l2_ef;
+        const bool     cp_el0  = (cp_r >= 13u);
         #pragma unroll
         for (uint32_t s = 0u; s < 4u; ++s) {
             const uint32_t pcol = off_K + s * K_dim + h * GDP_WY_DK + cp_c8 * 8u;
-            cp_async_cg_16_hint(&sm.b0.bf16_kq[s][cp_r][cp_c8 * 8u],
-                                cp_v ? (proj_all + (uint64_t)(t0_0 + cp_r) * in_proj_dim + pcol) : proj_all,
-                                cp_v ? 16 : 0, cp_pol0);
+            gdp_cp_async_cg_16_sel(&sm.b0.bf16_kq[s][cp_r][cp_c8 * 8u],
+                                   cp_v ? (proj_all + (uint64_t)(t0_0 + cp_r) * in_proj_dim + pcol) : proj_all,
+                                   cp_v ? 16 : 0, cp_el0);
         }
         cp_async_commit();
     }
@@ -4406,16 +4516,16 @@ __device__ __forceinline__ void dev_gdp_wy_prep_v4_f16(
             const uint32_t vr  = (tid >> 3) & 15u;
             const uint32_t vc8 = tid & 7u;
             const bool     vv  = (vr < valid);
-            cp_async_cg_16_hint(&sm.b2.s2_early.bf16_v[vu][vr][vc8 * 8u],
-                                vv ? (proj_all + (uint64_t)(t0 + vr) * in_proj_dim + off_V + vu * V_dim + h * GDP_WY_DV + vc8 * 8u) : proj_all,
-                                vv ? 16 : 0, (vr >= 13u) ? l2_el : l2_ef);
+            gdp_cp_async_cg_16_sel(&sm.b2.s2_early.bf16_v[vu][vr][vc8 * 8u],
+                                   vv ? (proj_all + (uint64_t)(t0 + vr) * in_proj_dim + off_V + vu * V_dim + h * GDP_WY_DV + vc8 * 8u) : proj_all,
+                                   vv ? 16 : 0, vr >= 13u);
             if (tid < 128u) {
                 const uint32_t vr2  = tid >> 3;
                 const uint32_t vc82 = tid & 7u;
                 const bool     vv2  = (vr2 < valid);
-                cp_async_cg_16_hint(&sm.b2.s2_early.bf16_v[2u][vr2][vc82 * 8u],
-                                    vv2 ? (proj_all + (uint64_t)(t0 + vr2) * in_proj_dim + off_V + 2u * V_dim + h * GDP_WY_DV + vc82 * 8u) : proj_all,
-                                    vv2 ? 16 : 0, (vr2 >= 13u) ? l2_el : l2_ef);
+                gdp_cp_async_cg_16_sel(&sm.b2.s2_early.bf16_v[2u][vr2][vc82 * 8u],
+                                       vv2 ? (proj_all + (uint64_t)(t0 + vr2) * in_proj_dim + off_V + 2u * V_dim + h * GDP_WY_DV + vc82 * 8u) : proj_all,
+                                       vv2 ? 16 : 0, vr2 >= 13u);
             }
             cp_async_commit();
         }
@@ -4928,13 +5038,13 @@ __device__ __forceinline__ void dev_gdp_wy_prep_v4_f16(
             const uint32_t cp_r     = tid >> 4;
             const uint32_t cp_c8    = tid & 15u;
             const bool     cp_v     = (cp_r < v_n);
-            const uint64_t cp_pol_n = (cp_r >= 13u) ? l2_el : l2_ef;
+            const bool     cp_el_n  = (cp_r >= 13u);
             #pragma unroll
             for (uint32_t s = 0u; s < 4u; ++s) {
                 const uint32_t pcol = off_K + s * K_dim + h * GDP_WY_DK + cp_c8 * 8u;
-                cp_async_cg_16_hint(&sm.b0.bf16_kq[s][cp_r][cp_c8 * 8u],
-                                    cp_v ? (proj_all + (uint64_t)(t0_n + cp_r) * in_proj_dim + pcol) : proj_all,
-                                    cp_v ? 16 : 0, cp_pol_n);
+                gdp_cp_async_cg_16_sel(&sm.b0.bf16_kq[s][cp_r][cp_c8 * 8u],
+                                       cp_v ? (proj_all + (uint64_t)(t0_n + cp_r) * in_proj_dim + pcol) : proj_all,
+                                       cp_v ? 16 : 0, cp_el_n);
             }
             cp_async_commit();
         }
@@ -5112,9 +5222,10 @@ __device__ __forceinline__ void dev_gdp_wy_rec_v3_f16(
                 const uint32_t gr   = gtid >> 3;
                 const uint32_t gc8  = gtid & 7u;
                 const bool     gv   = (gr < valid);
-                cp_async_cg_16_hint(&s_gate[gr][gc8 * 8u],
-                                    gv ? (proj_all + (uint64_t)(t0 + gr) * in_proj_dim + (uint64_t)h * GDP_WY_DV + gc8 * 8u) : proj_all,
-                                    gv ? 16 : 0, l2_ef);
+                gdp_cp_async_cg_16_evict_first(
+                    &s_gate[gr][gc8 * 8u],
+                    gv ? (proj_all + (uint64_t)(t0 + gr) * in_proj_dim + (uint64_t)h * GDP_WY_DV + gc8 * 8u) : proj_all,
+                    gv ? 16 : 0);
             }
             cp_async_commit();
         }
@@ -5359,7 +5470,9 @@ __device__ __forceinline__ void dev_gdp_wy_rec_v3_f16(
                 if (tid4 < 2u) {
                     const uint32_t rs = (tid4 == 0u) ? r0 : r1;
                     if (rs < valid) {
-                        *reinterpret_cast<uint4*>(out_normed + (uint64_t)(t0 + rs) * V_dim + (uint64_t)h * GDP_WY_DV + warp * 8u) = out4;
+                        uint4* dst_o = reinterpret_cast<uint4*>(out_normed + (uint64_t)(t0 + rs) * V_dim + (uint64_t)h * GDP_WY_DV + warp * 8u);
+                        if (T >= 4096u) gdp_st_na_u4_evict_first(dst_o, out4);
+                        else            *dst_o = out4;
                     }
                 }
             }

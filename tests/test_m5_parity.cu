@@ -1289,9 +1289,9 @@ static int test_m5_pico12_gpu_parity() {
                 h_w[(size_t)r * cols + c] = v;
             }
         }
-        std::vector<uint16_t> h_x((size_t)16u * cols);
+        std::vector<uint16_t> h_x((size_t)32u * cols);
         for (auto& v : h_x) v = make_bf16(122u, 6u);
-        std::vector<uint16_t> h_y0((size_t)16u * rows);
+        std::vector<uint16_t> h_y0((size_t)32u * rows);
         for (auto& v : h_y0) v = make_bf16(122u, 6u);
 
         __nv_bfloat16 *d_w = nullptr, *d_x = nullptr, *d_y_pico = nullptr, *d_y_raw = nullptr;
@@ -1303,8 +1303,8 @@ static int test_m5_pico12_gpu_parity() {
             cudaMalloc(&d_x, h_x.size() * 2u) == cudaSuccess &&
             cudaMalloc(&d_y_pico, h_y0.size() * 2u) == cudaSuccess &&
             cudaMalloc(&d_y_raw,  h_y0.size() * 2u) == cudaSuccess &&
-            cudaMalloc(&d_yf_pico, (size_t)16u * rows * sizeof(float)) == cudaSuccess &&
-            cudaMalloc(&d_yf_raw,  (size_t)16u * rows * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_yf_pico, (size_t)32u * rows * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_yf_raw,  (size_t)32u * rows * sizeof(float)) == cudaSuccess &&
             cudaMalloc(&d_scratch, m5_pico12_scratch_bytes(rows)) == cudaSuccess;
         if (!ok) return 1;
 
@@ -1344,9 +1344,9 @@ static int test_m5_pico12_gpu_parity() {
             return 1;
         }
 
-        // 2. GPU GEMV width invariance (T=1 vs T=4/8/16 bit-exact) + cosine/accuracy vs raw BF16
+        // 2. GPU GEMV width invariance (T=1 vs T=4/8/16/24/32 bit-exact) + cosine/accuracy vs raw BF16
         std::vector<uint16_t> ref_t1_row0(rows);
-        for (uint32_t T : {1u, 4u, 8u, 16u}) {
+        for (uint32_t T : {1u, 4u, 8u, 16u, 24u, 32u}) {
             for (bool acc : {false, true}) {
                 if (acc) {
                     cudaMemcpyAsync(d_y_pico, h_y0.data(), (size_t)T * rows * 2u, cudaMemcpyHostToDevice, st);
@@ -1433,7 +1433,7 @@ static int test_m5_pico12_gpu_parity() {
         cudaFree(d_y_raw); cudaFree(d_y_pico); cudaFree(d_x); cudaFree(d_w);
     }
     cudaStreamDestroy(st);
-    std::printf("[PASS] pico12 v2 GPU 0-bit-loss round-trip (1/2 palettes + CSR outliers), T=1/4/8/16 width-invariance, ReLU2 & FP32-out parity\n");
+    std::printf("[PASS] pico12 v2 GPU 0-bit-loss round-trip (1/2 palettes + CSR outliers), T=1/4/8/16/24/32 width-invariance, ReLU2 & FP32-out parity\n");
     return 0;
 }
 

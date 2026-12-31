@@ -798,12 +798,91 @@ inline float dfl_conf32_host(const float* scores, unsigned n = Top) noexcept {
     return denom > 0.0f ? (1.0f / denom) : 0.0f;
 }
 
-// PlusTen-AI P168 decode.copy_shared per-slot eligibility predicate for mixed C4/C8 rounds:
-// only overrides a slot's MTP drafts with its strictly request-isolated suffix copy when the
-// unanimous continuation covers all `need` draft positions with strong structural support.
-inline bool copy_shared_slot_eligible(int count, int need, int match_len, int n_ties) noexcept {
-    return need > 0 && count >= need && (match_len >= 6 || n_ties >= 2);
+// Each packed row holds the approved length followed by at most three tokens.
+inline unsigned copy_shared_length(int count, unsigned need, int match_len, int n_ties) noexcept {
+    if (count <= 0 || (match_len < 6 && n_ties < 2)) return 0u;
+    return std::min({unsigned(count), need, 3u});
 }
+
+// Back-compatible full-depth predicate for callers/gates checking complete per-slot suffix coverage.
+inline bool copy_shared_slot_eligible(int count, int need, int match_len, int n_ties) noexcept {
+    return need > 0 && copy_shared_length(count, unsigned(need), match_len, n_ties) >= unsigned(need);
+}
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline int32_t batch_verify_token(const int32_t* row, unsigned k, int32_t draft) noexcept {
+    return k && k <= unsigned(row[0]) ? row[k] : draft;
+}
+
+inline float mtp_batch_cost_ratio_prior(uint32_t sp, uint32_t B, uint32_t k, bool bf16) {
+    /* Measured GB10 Mistral-5-Nano T(sp, B, k) / T(sp, B, 1) hardware tile-cliff ratios
+     * at T = B*(1+k) in {4, 8, 16, 24/32} (immune to GPU clock/thermal drift!).
+     * Restored W8/v1.2.0 (1603642 / c0233d4) calibration for grouped K=3 attention. */
+    static constexpr float kDenseRatio[9][4] = {
+        {0.0f, 1.00f, 1.00f, 1.00f},
+        {0.0f, 1.00f, 1.00f, 1.00f},
+        {0.0f, 1.00f, 1.26f, 1.54f}, /* B=2: T=4 -> T=6 (grouped K=3 MQA) -> T=8 */
+        {0.0f, 1.00f, 1.22f, 1.43f}, /* B=3: T=6 -> T=9 -> T=12 */
+        {0.0f, 1.00f, 1.19f, 1.37f}, /* B=4: T=8 -> T=12 (grouped K=3 MQA) -> T=16 */
+        {0.0f, 1.00f, 1.20f, 1.41f}, /* B=5 */
+        {0.0f, 1.00f, 1.23f, 1.48f}, /* B=6 */
+        {0.0f, 1.00f, 1.27f, 1.52f}, /* B=7 */
+        {0.0f, 1.00f, 1.30f, 1.57f}, /* B=8: T=16 -> T=24 (grouped K=3 MQA) -> T=32 */
+    };
+    static constexpr float kSparseRatio[9][4] = {
+        {0.0f, 1.00f, 1.00f, 1.00f},
+        {0.0f, 1.00f, 1.00f, 1.00f},
+        {0.0f, 1.00f, 1.23f, 1.51f}, /* B=2 sparse (grouped K=3 MQA) */
+        {0.0f, 1.00f, 1.24f, 1.47f}, /* B=3 sparse */
+        {0.0f, 1.00f, 1.16f, 1.42f}, /* B=4 sparse (2.0x faster K=3 MQA) */
+        {0.0f, 1.00f, 1.19f, 1.45f}, /* B=5 sparse */
+        {0.0f, 1.00f, 1.22f, 1.48f}, /* B=6 sparse */
+        {0.0f, 1.00f, 1.25f, 1.52f}, /* B=7 sparse */
+        {0.0f, 1.00f, 1.26f, 1.56f}, /* B=8 sparse (2.7x faster K=3 MQA) */
+    };
+    if (B > 8u || k == 0u || k > 3u) return 1.0f;
+    const float ratio = sp ? kSparseRatio[B][k] : kDenseRatio[B][k];
+    // Estimate marginal row cost relative to pico12 baseline for B <= 4 (T <= 16 stays inside pico12).
+    // For B > 4 in BF16, kd >= 2 crosses the T=16 pico12 cliff into raw 16-bit BF16 HMMA -> keep full cliff prior!
+    const float scale = B <= 4u ? (sp ? 133.1f / 163.8f : 139.7f / 168.f) : 1.0f;
+    return bf16 ? 1.f + (ratio - 1.f) * scale : ratio;
+}
+
+inline float batch_cost_ratio(float prior, const float* ms, const uint32_t* n, unsigned k) {
+    if (k == 1 || n[1] < 4 || n[k] < 4 || !(ms[1] > 0.f)) return prior;
+    return std::clamp(ms[k] / ms[1], std::max(1.f, prior * .80f), prior * 1.15f);
+}
+
+struct BatchYield {
+    float s1_sum = 0.f, c2_sum = 0.f;
+    float tokens[4]{};
+
+    void add(float s1, float c2, float c3, unsigned copy_len, unsigned limit) {
+        // Only the copied prefix gets a confidence floor. Leave the slot's MTP EMAs intact.
+        if (copy_len >= 1) s1 = std::max(s1, .97f);
+        if (copy_len >= 2) c2 = std::max(c2, .97f);
+        if (copy_len >= 3) c3 = std::max(c3, .97f);
+        if (limit < 1) s1 = 0.f;
+        if (limit < 2) c2 = 0.f;
+        if (limit < 3) c3 = 0.f;
+        s1_sum += s1;
+        c2_sum += c2;
+        float expected = 1.f + s1;
+        tokens[1] += expected;
+        expected += s1 * c2;
+        tokens[2] += expected;
+        tokens[3] += expected + s1 * c2 * c3;
+    }
+
+    unsigned best_depth(unsigned cap, const float* ratios) const {
+        unsigned best = 1;
+        for (unsigned k = 2; k <= cap; ++k)
+            if (tokens[k] / ratios[k] > 1.03f * tokens[best] / ratios[best]) best = k;
+        return best;
+    }
+};
 
 struct History {
     static constexpr int32_t TekkenBeginThink = 34;
@@ -877,8 +956,8 @@ struct History {
             }
         }
 
-        // Wave 10+13: 3-tier adaptive depth d in {3, 5, 7} using PlusTen-AI dfl_conf32 + dfl_len
-        // expected-tokens/ms over calibrated FP8/BF16 GB10 round costs, with streak>=2 jump to d=7.
+        // 3-tier adaptive depth d in {3, 5, 7} using dfl_conf32 + dfl_len expected-tokens/ms
+        // over calibrated FP8/BF16 GB10 round costs, with streak>=2 jump to d=7.
         const DflLenCost cost = DflLenCost::for_mode(bf16_mode);
         const float y3 = 1.f + survival[0] + survival[1] + survival[2];
         const float y5 = y3 + survival[3] + survival[4];

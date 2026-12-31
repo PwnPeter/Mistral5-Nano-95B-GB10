@@ -4,6 +4,12 @@
 // Sparse causal CTAs own just one half of a slot. The merge always uses
 // the logical row, regardless of how many rows the producer computed.
 namespace sparkles::m5 {
+// DSA indexer prefill launch flags. Bit 0: swizzled grid. Bit 1: L2::evict_first on idx_k, only when a single
+// q-row block reads each key tile; with more the later blocks must still find the tile in L2.
+constexpr unsigned m5_sdsa_opt_flags(bool l2_opt, bool stream_k, unsigned q_blocks) {
+    return (l2_opt && q_blocks > 1u ? 1u : 0u) | (stream_k && q_blocks == 1u ? 2u : 0u);
+}
+
 struct M5MqaSplitLayout {
     static constexpr unsigned Slots = 96;
     static constexpr unsigned Rows = 8;

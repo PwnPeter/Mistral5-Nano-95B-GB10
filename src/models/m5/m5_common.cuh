@@ -236,6 +236,43 @@ __device__ __forceinline__ float m5_bf16x8_fma_f32(float acc, const uint4& x4, c
 }
 
 /* SM121 128-bit streaming weight load with L1::no_allocate + L2::evict_first and NO L2::256B overfetch. */
+/* evict_first when this is the last reader of the tile, evict_normal while another CTA or pass still needs it. */
+__device__ __forceinline__ uint64_t m5_l2_policy_if(bool evict_first) {
+#if SPARKLES_HAS_L2_CACHE_HINT
+    unsigned long long pol;
+    if (evict_first) {
+        asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    } else {
+        asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(pol));
+    }
+    return (uint64_t)pol;
+#elif SPARKLES_L2_SCOPED_HINT
+    return evict_first ? SPARKLES_L2_EVICT_FIRST : SPARKLES_L2_EVICT_NORMAL;
+#else
+    (void)evict_first;
+    return 0ull;
+#endif
+}
+
+__device__ __forceinline__ uint4 m5_ld_evict_first_128b_const(const void* ptr) {
+    uint4 v;
+#if SPARKLES_HAS_L2_CACHE_HINT
+    const uint64_t l2_pol = l2_evict_first_policy();
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr), "l"(l2_pol));
+#elif SPARKLES_L2_SCOPED_HINT
+    asm volatile(SPARKLES_L2_EF_SCOPE "ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], policy; }"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+#else
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+#endif
+    return v;
+}
+
 __device__ __forceinline__ uint4 m5_ld_evict_first_128b(const void* ptr, uint64_t l2_pol) {
     uint4 v;
 #if SPARKLES_HAS_L2_CACHE_HINT
@@ -243,6 +280,15 @@ __device__ __forceinline__ uint4 m5_ld_evict_first_128b(const void* ptr, uint64_
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(ptr), "l"(l2_pol));
 #else
+#if SPARKLES_L2_SCOPED_HINT
+    if (l2_pol != 0ull) {
+        const uint32_t is_ef = (l2_pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%5") "ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], policy; }"
+                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                     : "l"(ptr), "r"(is_ef));
+        return v;
+    }
+#endif
     (void)l2_pol;
     asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
@@ -262,6 +308,16 @@ __device__ __forceinline__ void m5_ld_evict_first_256b(
                    "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
                  : "l"(ptr), "l"(l2_pol));
 #else
+#if SPARKLES_L2_SCOPED_HINT
+    if (l2_pol != 0ull) {
+        const uint32_t is_ef = (l2_pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%9") "ld.global.nc.L1::no_allocate.L2::cache_hint.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8], policy; }"
+                     : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
+                       "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+                     : "l"(ptr), "r"(is_ef));
+        return;
+    }
+#endif
     (void)l2_pol;
     asm volatile("ld.global.nc.L1::no_allocate.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
                  : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),

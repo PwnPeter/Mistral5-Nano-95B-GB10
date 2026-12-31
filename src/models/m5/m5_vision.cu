@@ -35,6 +35,7 @@
 #include <deque>
 #include <float.h>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -64,6 +65,21 @@ struct VisLtAlgoKeyHash {
         return h;
     }
 };
+
+/* One GEMM shape: its layouts and chosen algorithm. C and D share a layout because every GEMM is in-place in Y. */
+struct VisLtPlan {
+    cublasLtMatrixLayout_t layA = nullptr;
+    cublasLtMatrixLayout_t layB = nullptr;
+    cublasLtMatrixLayout_t layC = nullptr;
+    cublasLtMatmulAlgo_t   algo{};
+};
+
+static void vis_lt_plan_destroy(VisLtPlan& p) {
+    if (p.layA) cublasLtMatrixLayoutDestroy(p.layA);
+    if (p.layB) cublasLtMatrixLayoutDestroy(p.layB);
+    if (p.layC) cublasLtMatrixLayoutDestroy(p.layC);
+    p = VisLtPlan{};
+}
 
 static inline size_t vis_align_up(size_t v, size_t align) {
     return (v + align - 1u) & ~(align - 1u);
@@ -904,14 +920,15 @@ struct M5VisionModule {
     uint32_t scratch_cap_N       = 0u;
     uint32_t scratch_cap_merged  = 0u;
 
-    /* Owned cuBLASLt handle, workspace, algo cache, and MXFP8/FP8 -> BF16 staging buffer */
+    /* Owned cuBLASLt handle, matmul descriptor, workspace, per-shape plans, and MXFP8/FP8 -> BF16 staging buffer */
     cublasLtHandle_t lt_handle      = nullptr;
+    cublasLtMatmulDesc_t lt_desc    = nullptr; /* W^T * X, FP32 accumulate: shared by every projection */
     void*            d_lt_workspace = nullptr;
     size_t           lt_ws_bytes    = 0u;
     __nv_bfloat16*   d_dequant_buf  = nullptr;
     size_t           dequant_cap    = 0u; /* BF16 elements */
     size_t           dequant_bytes  = 0u;
-    std::unordered_map<VisLtAlgoKey, cublasLtMatmulAlgo_t, VisLtAlgoKeyHash> lt_algo_cache;
+    std::unordered_map<VisLtAlgoKey, VisLtPlan, VisLtAlgoKeyHash> lt_plans;
 
     /* Optional profiling events (allocated only when SPARKLES_VISION_PROFILE=1) */
     bool        profile_enabled = false;
@@ -1593,13 +1610,23 @@ bool ensure_vision_scratch(M5VisionModule* vis, uint32_t N, uint32_t n_merged,
 }
 
 bool ensure_vision_lt(M5VisionModule* vis, cudaStream_t st) {
-    if (vis->lt_handle && vis->d_lt_workspace) return true;
+    if (vis->lt_handle && vis->lt_desc && vis->d_lt_workspace) return true;
     if (is_stream_capturing(st)) return false;
     if (!vis->lt_handle) {
         if (cublasLtCreate(&vis->lt_handle) != CUBLAS_STATUS_SUCCESS) {
             vis->lt_handle = nullptr;
             return false;
         }
+    }
+    if (!vis->lt_desc) {
+        const cublasOperation_t opA = CUBLAS_OP_T;
+        const cublasOperation_t opB = CUBLAS_OP_N;
+        if (cublasLtMatmulDescCreate(&vis->lt_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) {
+            vis->lt_desc = nullptr;
+            return false;
+        }
+        cublasLtMatmulDescSetAttribute(vis->lt_desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
+        cublasLtMatmulDescSetAttribute(vis->lt_desc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
     }
     if (!vis->d_lt_workspace) {
         if (cudaMalloc(&vis->d_lt_workspace, M5VisionModule::kLtWorkspaceBytes) != cudaSuccess) {
@@ -1635,45 +1662,40 @@ bool ensure_vision_dequant(M5VisionModule* vis, size_t need_elems, cudaStream_t 
     return true;
 }
 
-bool vis_lt_lookup_or_find_algo(
-    M5VisionModule* vis,
-    uint32_t m, uint32_t n, uint32_t k, uint32_t ld_out,
-    cublasLtMatmulDesc_t desc,
-    cublasLtMatrixLayout_t layA,
-    cublasLtMatrixLayout_t layB,
-    cublasLtMatrixLayout_t layC,
-    cublasLtMatrixLayout_t layD,
-    cublasLtMatmulAlgo_t& out_algo)
-{
+/* Cached plan for [m, k] weights times [n, k] activations; nullptr if cuBLASLt has no algorithm for the shape. */
+const VisLtPlan* vis_lt_plan(M5VisionModule* vis, uint32_t m, uint32_t n, uint32_t k, uint32_t ld_out) {
     const VisLtAlgoKey key{m, n, k, ld_out};
-    auto it = vis->lt_algo_cache.find(key);
-    if (it != vis->lt_algo_cache.end()) {
-        out_algo = it->second;
-        return true;
-    }
+    const auto it = vis->lt_plans.find(key);
+    if (it != vis->lt_plans.end()) return &it->second;
 
+    VisLtPlan p;
     cublasLtMatmulPreference_t pref = nullptr;
-    if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) return false;
-    size_t max_ws = vis->lt_ws_bytes;
-    cublasLtMatmulPreferenceSetAttribute(
-        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws));
-
-    cublasLtMatmulHeuristicResult_t heur[8];
-    int returned = 0;
     bool found = false;
-    if (cublasLtMatmulAlgoGetHeuristic(
-            vis->lt_handle, desc, layA, layB, layC, layD, pref, 8, heur, &returned) == CUBLAS_STATUS_SUCCESS) {
-        for (int i = 0; i < returned; ++i) {
-            if (heur[i].state == CUBLAS_STATUS_SUCCESS && heur[i].workspaceSize <= max_ws) {
-                out_algo = heur[i].algo;
-                found    = true;
-                break;
+    if (cublasLtMatrixLayoutCreate(&p.layA, CUDA_R_16BF, k, m, k) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&p.layB, CUDA_R_16BF, k, n, k) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&p.layC, CUDA_R_16BF, m, n, ld_out) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
+        size_t max_ws = vis->lt_ws_bytes;
+        cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws));
+        cublasLtMatmulHeuristicResult_t heur[8];
+        int returned = 0;
+        if (cublasLtMatmulAlgoGetHeuristic(vis->lt_handle, vis->lt_desc, p.layA, p.layB, p.layC, p.layC,
+                                           pref, 8, heur, &returned) == CUBLAS_STATUS_SUCCESS) {
+            for (int i = 0; i < returned && !found; ++i) {
+                if (heur[i].state == CUBLAS_STATUS_SUCCESS && heur[i].workspaceSize <= max_ws) {
+                    p.algo = heur[i].algo;
+                    found  = true;
+                }
             }
         }
+        cublasLtMatmulPreferenceDestroy(pref);
     }
-    cublasLtMatmulPreferenceDestroy(pref);
-    if (found) vis->lt_algo_cache[key] = out_algo;
-    return found;
+    if (!found) {
+        vis_lt_plan_destroy(p);
+        return nullptr;
+    }
+    return &vis->lt_plans.emplace(key, p).first->second;
 }
 
 bool vis_run_bf16_lt_gemm(
@@ -1688,49 +1710,15 @@ bool vis_run_bf16_lt_gemm(
     bool accumulate,
     cudaStream_t st)
 {
-    cublasLtMatmulDesc_t desc = nullptr;
-    cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layC = nullptr, layD = nullptr;
-
-    if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) {
-        return false;
-    }
-    const cublasOperation_t opA = CUBLAS_OP_T;
-    const cublasOperation_t opB = CUBLAS_OP_N;
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
-
-    bool ok = false;
-    if (cublasLtMatrixLayoutCreate(&layA, CUDA_R_16BF, k_cols, m_rows, k_cols) == CUBLAS_STATUS_SUCCESS &&
-        cublasLtMatrixLayoutCreate(&layB, CUDA_R_16BF, k_cols, n_toks, k_cols) == CUBLAS_STATUS_SUCCESS &&
-        cublasLtMatrixLayoutCreate(&layC, CUDA_R_16BF, m_rows, n_toks, ld_out) == CUBLAS_STATUS_SUCCESS &&
-        cublasLtMatrixLayoutCreate(&layD, CUDA_R_16BF, m_rows, n_toks, ld_out) == CUBLAS_STATUS_SUCCESS) {
-        cublasLtMatmulAlgo_t algo{};
-        if (vis_lt_lookup_or_find_algo(vis, m_rows, n_toks, k_cols, ld_out, desc, layA, layB, layC, layD, algo)) {
-            const float alpha = 1.0f;
-            const float beta  = accumulate ? 1.0f : 0.0f;
-            const cublasStatus_t status = cublasLtMatmul(
-                vis->lt_handle,
-                desc,
-                &alpha,
-                d_w_bf16, layA,
-                d_x_bf16, layB,
-                &beta,
-                d_y_bf16, layC,
-                d_y_bf16, layD,
-                &algo,
-                vis->d_lt_workspace,
-                vis->lt_ws_bytes,
-                st);
-            ok = (status == CUBLAS_STATUS_SUCCESS);
-        }
-    }
-
-    if (layD) cublasLtMatrixLayoutDestroy(layD);
-    if (layC) cublasLtMatrixLayoutDestroy(layC);
-    if (layB) cublasLtMatrixLayoutDestroy(layB);
-    if (layA) cublasLtMatrixLayoutDestroy(layA);
-    cublasLtMatmulDescDestroy(desc);
-    return ok;
+    const VisLtPlan* p = vis_lt_plan(vis, m_rows, n_toks, k_cols, ld_out);
+    if (!p) return false;
+    const float alpha = 1.0f;
+    const float beta  = accumulate ? 1.0f : 0.0f;
+    return cublasLtMatmul(
+               vis->lt_handle, vis->lt_desc,
+               &alpha, d_w_bf16, p->layA, d_x_bf16, p->layB,
+               &beta, d_y_bf16, p->layC, d_y_bf16, p->layC,
+               &p->algo, vis->d_lt_workspace, vis->lt_ws_bytes, st) == CUBLAS_STATUS_SUCCESS;
 }
 
 void vis_linear_bf16(
@@ -1852,6 +1840,44 @@ void launch_pixtral_bidir_attn(
 }
 
 } /* anonymous namespace */
+
+static void vis_drop_cached_embeds(M5VisionModule* vis) {
+    for (auto& e : vis->lru_list) {
+        if (e.d_embeds) cudaFree(e.d_embeds);
+    }
+    vis->lru_list.clear();
+    vis->lru_map.clear();
+    vis->cache_bytes = 0u;
+}
+
+/* Encode blank images at boot so the first real one does not pay for cuBLASLt heuristics, lazy kernel loading and the
+ * scratch arena. Best effort: a failure leaves the lazy path as it was. */
+static void vis_warm_up(M5VisionModule* vis) {
+    cudaStream_t st = nullptr;
+    if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) return;
+    for (const uint32_t side : {224u, 448u}) {
+        auto prep = std::make_shared<M5PreprocessedImage>();
+        prep->resized_w    = prep->resized_h = side;
+        prep->patch_grid_h = prep->patch_grid_w = side / vis->patch_size;
+        if (prep->patch_grid_h == 0u || prep->patch_grid_h % vis->spatial_merge != 0u) continue;
+        prep->num_img_tokens = (prep->patch_grid_h / vis->spatial_merge) * (prep->patch_grid_w / vis->spatial_merge);
+        prep->content_hash   = side;
+        prep->patches_f32.assign((size_t)prep->patch_grid_h * prep->patch_grid_w * vis->patch_dim, 0.0f);
+
+        sparkles::ImageSpanPayload payload;
+        payload.backend_data = prep;
+        void* d_out = nullptr;
+        if (cudaMalloc(&d_out, (size_t)prep->num_img_tokens * vis->text_H * sizeof(__nv_bfloat16)) != cudaSuccess) break;
+        const bool ok = m5_vision_encode_to_gpu(vis, payload, d_out, nullptr, st) &&
+                        cudaStreamSynchronize(st) == cudaSuccess;
+        cudaFree(d_out);
+        if (!ok) break;
+    }
+    cudaStreamSynchronize(st);
+    vis_drop_cached_embeds(vis);
+    vis->last_encode_ms = 0.0;
+    cudaStreamDestroy(st);
+}
 
 /* ============================================================================
  * 7. Public C++ API
@@ -1992,6 +2018,7 @@ M5VisionModule* m5_vision_create(const char* model_dir,
     (void)ensure_vision_lt(vis, nullptr);
 
     vis->ready = true;
+    vis_warm_up(vis);
     const auto t_end = std::chrono::steady_clock::now();
     const double load_s = std::chrono::duration<double>(t_end - t0).count();
     const double xfer_s = std::chrono::duration<double>(t_end - t_xfer0).count();
@@ -2009,19 +2036,19 @@ void m5_vision_destroy(M5VisionModule* vis) {
         cudaDeviceSynchronize();
         if (vis->ev_prof_start) { cudaEventDestroy(vis->ev_prof_start); vis->ev_prof_start = nullptr; }
         if (vis->ev_prof_stop)  { cudaEventDestroy(vis->ev_prof_stop);  vis->ev_prof_stop  = nullptr; }
-        for (auto& e : vis->lru_list) {
-            if (e.d_embeds) cudaFree(e.d_embeds);
-        }
+        vis_drop_cached_embeds(vis);
         if (vis->d_scratch_arena) { cudaFree(vis->d_scratch_arena); vis->d_scratch_arena = nullptr; }
         if (vis->d_dequant_buf)   { cudaFree(vis->d_dequant_buf);   vis->d_dequant_buf   = nullptr; }
         if (vis->d_lt_workspace)  { cudaFree(vis->d_lt_workspace);  vis->d_lt_workspace  = nullptr; }
+        for (auto& kv : vis->lt_plans) vis_lt_plan_destroy(kv.second);
+        if (vis->lt_desc)         { cublasLtMatmulDescDestroy(vis->lt_desc); vis->lt_desc = nullptr; }
         if (vis->lt_handle)       { cublasLtDestroy(vis->lt_handle); vis->lt_handle      = nullptr; }
         if (vis->d_weight_slab)   { cudaFree(vis->d_weight_slab);   vis->d_weight_slab   = nullptr; }
         for (void* p : vis->gpu_allocs) { if (p) cudaFree(p); }
     }
     vis->lru_list.clear();
     vis->lru_map.clear();
-    vis->lt_algo_cache.clear();
+    vis->lt_plans.clear();
     vis->gpu_allocs.clear();
     vis->scratch_arena_bytes = 0u;
     vis->dequant_bytes       = 0u;

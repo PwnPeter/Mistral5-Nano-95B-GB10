@@ -63,7 +63,7 @@ struct M5LinearWeight {
      * and NVFP4 linear kernels fuse X_rot = X * diag(s) * (1/4 H_16) online with zero extra launches. */
     bool           wht16_rht  = false;
     uint32_t       wht16_seed = 0u;
-    /* Optional lossless 12-bit copy of BF16 `data` (pico12 v2), read instead of it for T <= 16. Owned by M5Engine. */
+    /* Optional lossless 12-bit copy of BF16 `data` (pico12 v2), read instead of it for T <= 32. Owned by M5Engine. */
     const M5Pico12Weight* pico12 = nullptr;
 };
 

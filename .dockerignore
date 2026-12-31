@@ -1,0 +1,12 @@
+.git
+.gitignore
+build/
+assets/
+docs/
+*.log
+*.json
+*.ids
+*.csv
+*.png
+*.patch
+*.bundle

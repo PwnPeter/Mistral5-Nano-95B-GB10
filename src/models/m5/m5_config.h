@@ -120,6 +120,11 @@ enum M5WeightFormat : uint8_t {
     M5_WEIGHT_FP8_BLOCK128 = 6u  /* E4M3 [out, in] + 2D 128x128 FP32 scale [ceil(out/128), ceil(in/128)] */
 };
 
+/* Rows covered by one CTA of the BF16 HMMA kernels. One weight pass up to here, one more per extra 32 rows. */
+constexpr uint32_t M5_BF16_HMMA_MAX_T = 32u;
+/* Eager BF16 rows kept on HMMA; above, the native prefill GEMM reads the weights once per 128 rows. */
+constexpr bool m5_bf16_hmma_eager(uint32_t T) { return T >= 8u && T <= M5_BF16_HMMA_MAX_T; }
+
 enum M5RouterBiasSpace : uint8_t {
     M5_ROUTER_BIAS_SCORE = 0u, /* topk(sigmoid(logits) + bias) */
     M5_ROUTER_BIAS_LOGIT = 1u  /* topk(logits + bias); weights = sigmoid(logits) */

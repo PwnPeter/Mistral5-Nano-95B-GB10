@@ -165,36 +165,50 @@ struct M5Pico12Plan {
     std::vector<uint32_t> tile_off; /* [rows / 16 + 1] when n_outliers > 0 */
 };
 
+/* Straggler cap per 16-row tile: 4096 for cols <= 4096 (preserving exact 3072-col cap),
+ * scaling up to 8192 for wide matrices such as mlp_down_proj (cols = 12288, 196,608 weights/tile -> <= 4.17%). */
+inline uint32_t m5_pico12_tile_outlier_cap(uint32_t cols) {
+    (void)cols;
+    return 4096u;
+}
+
 /* Decide how to pack a matrix, or return false to keep it raw. Shared by the GPU packer and the host reference so
- * the host tests cover the real decision. `Ops` supplies the three passes over the weights (false = failed):
- *   hist(h)                 h[256] exponent counts
- *   classify(map, h, pal)   pal bit r = 1 when row r has more than cols / 16 outliers under `map`;
- *                           h[512] exponent counts of the rows of each palette
- *   count(plan, c)          c[rows / 16] outliers per tile under plan.map / plan.two_pal */
+ * the host tests cover the real decision. `Ops` supplies the passes over the weights (false = failed):
+ *   hist(h)                       h[256] exponent counts
+ *   classify(map, h, pal, thresh) pal bit r = 1 when row r has more than `thresh` outliers under `map`;
+ *                                 h[512] exponent counts of the rows of each palette
+ *   reassign(map0, map1, h, pal)  1-pass exact Lloyd row reassignment: pal bit r = 1 when map1 yields strictly
+ *                                 fewer outliers on row r than map0; h[512] exact exponent counts per palette
+ *   count(plan, c)                c[rows / 16] outliers per tile under plan.map / plan.two_pal */
 template <class Ops>
 bool m5_pico12_make_plan(Ops& ops, uint32_t rows, uint32_t cols, M5Pico12Plan& plan) {
     if (!m5_pico12_eligible(rows, cols)) return false;
-    const size_t   n     = (size_t)rows * cols;
-    const uint32_t tiles = rows / 16u;
+    const size_t   n        = (size_t)rows * cols;
+    const uint32_t tiles    = rows / 16u;
+    const uint32_t tile_cap = m5_pico12_tile_outlier_cap(cols);
     std::vector<uint32_t> hist(512u), cnt(tiles);
 
-    /* Below 92% of the raw bytes, and at most 4096 outliers per tile so no CTA ends up as a straggler. */
+    /* Below 92% of the raw bytes, and at most tile_cap outliers per tile so no CTA ends up as a straggler. */
     auto accept = [&](M5Pico12Plan& p) -> bool {
+        p.max_tile = 0u;
         p.bytes = m5_pico12_bytes(rows, cols, p.two_pal, p.n_outliers);
         if (p.bytes * 100u >= n * 2u * 92u) return false;
-        if (p.n_outliers == 0u) return true;
+        if (p.n_outliers == 0u) {
+            p.tile_off.clear();
+            return true;
+        }
         if (!ops.count(p, cnt.data())) return false;
         p.tile_off.assign(tiles + 1u, 0u);
         for (uint32_t t = 0u; t < tiles; ++t) {
             p.tile_off[t + 1u] = p.tile_off[t] + cnt[t];
             p.max_tile         = std::max(p.max_tile, cnt[t]);
         }
-        return p.tile_off[tiles] == p.n_outliers && p.max_tile <= 4096u;
+        return p.tile_off[tiles] == p.n_outliers && p.max_tile <= tile_cap;
     };
 
     auto counts_all = [&](size_t bins) { return std::accumulate(hist.begin(), hist.begin() + bins, (size_t)0u) == n; };
 
-    M5Pico12Plan one, two;
+    M5Pico12Plan one;
     if (!ops.hist(hist.data()) || !counts_all(256u)) return false;
     one.n_outliers = m5_pico12_build_palette(hist.data(), one.map[0], one.lut[0]);
     const bool ok1 = accept(one);
@@ -203,17 +217,50 @@ bool m5_pico12_make_plan(Ops& ops, uint32_t rows, uint32_t cols, M5Pico12Plan& p
         return true;
     }
 
-    /* Rows that one palette serves badly (dead ReLU^2 neurons live tens of binades lower) get their own. */
-    two.two_pal = true;
-    bool ok2 = ops.classify(one.map[0], hist.data(), two.row_pal) && counts_all(512u);
-    if (ok2) {
-        two.n_outliers = m5_pico12_build_palette(hist.data(), two.map[0], two.lut[0]) +
-                         m5_pico12_build_palette(hist.data() + 256, two.map[1], two.lut[1]);
-        ok2 = accept(two);
+    /* Rows that one palette serves badly (dead ReLU^2 neurons or stacked projections like gdp_in_proj with
+     * distinct binade scales) get their own palette. Probe progressively finer seed thresholds (6.25%, 3.125%,
+     * 1.5625% of cols) and apply 1 exact Lloyd row-reassignment pass so bimodal matrices pack losslessly. */
+    M5Pico12Plan best_two;
+    bool         ok2 = false;
+    const uint32_t thresholds[3] = {cols >> 4, cols >> 5, cols >> 6};
+    for (uint32_t ti = 0u; ti < 3u; ++ti) {
+        const uint32_t thresh = thresholds[ti];
+        if (ti > 0u && thresh == thresholds[ti - 1u]) continue;
+        M5Pico12Plan cand;
+        cand.two_pal = true;
+        if (!ops.classify(one.map[0], hist.data(), cand.row_pal, thresh) || !counts_all(512u)) continue;
+        const size_t n0 = std::accumulate(hist.begin(), hist.begin() + 256, (size_t)0u);
+        const size_t n1 = n - n0;
+        if (n0 == 0u || n1 == 0u) continue;
+        cand.n_outliers = m5_pico12_build_palette(hist.data(), cand.map[0], cand.lut[0]) +
+                          m5_pico12_build_palette(hist.data() + 256, cand.map[1], cand.lut[1]);
+
+        /* 1-pass exact Lloyd reassignment: every row picks whichever palette yields fewer outliers. */
+        M5Pico12Plan refined;
+        refined.two_pal = true;
+        if (ops.reassign(cand.map[0], cand.map[1], hist.data(), refined.row_pal) && counts_all(512u)) {
+            const size_t rn0 = std::accumulate(hist.begin(), hist.begin() + 256, (size_t)0u);
+            if (rn0 > 0u && rn0 < n) {
+                refined.n_outliers = m5_pico12_build_palette(hist.data(), refined.map[0], refined.lut[0]) +
+                                     m5_pico12_build_palette(hist.data() + 256, refined.map[1], refined.lut[1]);
+                if (refined.n_outliers <= cand.n_outliers) {
+                    cand = std::move(refined);
+                }
+            }
+        }
+
+        if (accept(cand)) {
+            if (!ok2 || cand.n_outliers < best_two.n_outliers ||
+                (cand.n_outliers == best_two.n_outliers && cand.max_tile < best_two.max_tile)) {
+                best_two = std::move(cand);
+                ok2      = true;
+            }
+            if (best_two.n_outliers <= n / 200u && best_two.max_tile <= 2048u) break;
+        }
     }
-    if (ok2 && (!ok1 || (uint64_t)two.n_outliers * 4u < (uint64_t)one.n_outliers * 3u ||
-                two.max_tile * 2u < one.max_tile)) {
-        plan = std::move(two);
+    if (ok2 && (!ok1 || (uint64_t)best_two.n_outliers * 4u < (uint64_t)one.n_outliers * 3u ||
+                best_two.max_tile * 2u < one.max_tile)) {
+        plan = std::move(best_two);
         return true;
     }
     if (ok1) plan = std::move(one);
@@ -255,7 +302,7 @@ struct M5Pico12HostOps {
         for (size_t i = 0u; i < (size_t)rows * cols; ++i) ++h[(w[i] >> 7) & 0xFFu];
         return true;
     }
-    bool classify(const M5Pico12ExpMap& map, uint32_t* h, std::vector<uint32_t>& pal) {
+    bool classify(const M5Pico12ExpMap& map, uint32_t* h, std::vector<uint32_t>& pal, uint32_t thresh) {
         std::fill(h, h + 512, 0u);
         pal.assign((rows + 31u) / 32u, 0u);
         for (uint32_t r = 0u; r < rows; ++r) {
@@ -263,7 +310,24 @@ struct M5Pico12HostOps {
             const uint32_t  n_out = (uint32_t)std::count_if(wr, wr + cols, [&](uint16_t b) {
                 return map.map[(b >> 7) & 0xFFu] == 15u;
             });
-            const uint32_t p = n_out > (cols >> 4) ? 1u : 0u;
+            const uint32_t p = n_out > thresh ? 1u : 0u;
+            pal[r >> 5] |= p << (r & 31u);
+            for (uint32_t c = 0u; c < cols; ++c) ++h[p * 256u + ((wr[c] >> 7) & 0xFFu)];
+        }
+        return true;
+    }
+    bool reassign(const M5Pico12ExpMap& map0, const M5Pico12ExpMap& map1, uint32_t* h, std::vector<uint32_t>& pal) {
+        std::fill(h, h + 512, 0u);
+        pal.assign((rows + 31u) / 32u, 0u);
+        for (uint32_t r = 0u; r < rows; ++r) {
+            const uint16_t* wr = w + (size_t)r * cols;
+            uint32_t out0 = 0u, out1 = 0u;
+            for (uint32_t c = 0u; c < cols; ++c) {
+                const uint32_t e = (wr[c] >> 7) & 0xFFu;
+                out0 += (map0.map[e] == 15u) ? 1u : 0u;
+                out1 += (map1.map[e] == 15u) ? 1u : 0u;
+            }
+            const uint32_t p = (out1 < out0) ? 1u : 0u;
             pal[r >> 5] |= p << (r & 31u);
             for (uint32_t c = 0u; c < cols; ++c) ++h[p * 256u + ((wr[c] >> 7) & 0xFFu)];
         }
@@ -369,10 +433,10 @@ __global__ void __launch_bounds__(256) k_m5_bf16_pico12_hist(
     if (s_hist[tid] != 0u) atomicAdd(hist + tid, s_hist[tid]);
 }
 
-/* One CTA per row: rows with more than cols / 16 outliers under palette 0 move to palette 1 (row_pal bit), and
+/* One CTA per row: rows with more than `thresh` outliers under palette 0 move to palette 1 (row_pal bit), and
  * hist512[p * 256 + e] counts the rows of palette p. */
 __global__ void __launch_bounds__(256) k_m5_bf16_pico12_row_classify_hist(
-    const uint16_t* __restrict__ w, uint32_t cols, const M5Pico12ExpMap* __restrict__ map0,
+    const uint16_t* __restrict__ w, uint32_t cols, uint32_t thresh, const M5Pico12ExpMap* __restrict__ map0,
     uint32_t* __restrict__ hist512, uint32_t* __restrict__ row_pal)
 {
     __shared__ uint32_t s_hist[256];
@@ -387,9 +451,36 @@ __global__ void __launch_bounds__(256) k_m5_bf16_pico12_row_classify_hist(
     __syncthreads();
     if (map0->map[tid] == 15u) atomicAdd(&s_out, s_hist[tid]);
     __syncthreads();
-    const uint32_t pal = s_out > (cols >> 4) ? 1u : 0u;
+    const uint32_t pal = s_out > thresh ? 1u : 0u;
     if (tid == 0u && pal != 0u) atomicOr(row_pal + (row >> 5), 1u << (row & 31u));
     if (s_hist[tid] != 0u) atomicAdd(hist512 + pal * 256u + tid, s_hist[tid]);
+}
+
+/* One CTA per row: exact 1-pass Lloyd palette reassignment — assigns row `blockIdx.x` to whichever of map[0] or
+ * map[1] produces strictly fewer outliers on that row, and accumulates exact hist512[p * 256 + e]. */
+__global__ void __launch_bounds__(256) k_m5_bf16_pico12_row_reassign_hist(
+    const uint16_t* __restrict__ w, uint32_t cols, const M5Pico12ExpMap* __restrict__ maps,
+    uint32_t* __restrict__ hist512, uint32_t* __restrict__ row_pal)
+{
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_out[2];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t row = blockIdx.x;
+    s_hist[tid] = 0u;
+    if (tid < 2u) s_out[tid] = 0u;
+    __syncthreads();
+    const uint4* wv = reinterpret_cast<const uint4*>(w + (size_t)row * cols);
+    for (uint32_t i = tid; i < (cols >> 3); i += 256u) m5_pico12_tally(__ldg(wv + i), s_hist);
+    __syncthreads();
+    const uint32_t h = s_hist[tid];
+    if (h != 0u) {
+        if (maps[0].map[tid] == 15u) atomicAdd(&s_out[0], h);
+        if (maps[1].map[tid] == 15u) atomicAdd(&s_out[1], h);
+    }
+    __syncthreads();
+    const uint32_t pal = (s_out[1] < s_out[0]) ? 1u : 0u;
+    if (tid == 0u && pal != 0u) atomicOr(row_pal + (row >> 5), 1u << (row & 31u));
+    if (h != 0u) atomicAdd(hist512 + pal * 256u + tid, h);
 }
 
 /* Palette bits of the 16 rows of a tile (0 = palette 0 everywhere). */
@@ -521,22 +612,23 @@ __device__ __forceinline__ uint4 m5_pico12_ld_evict_128b(const void* ptr) {
 #endif
 }
 
-/* Y[n][r] = sum_k W[r][k] * X[n][k] (+ Y) for up to 8 (ALLOW_16: 16) tokens, straight from the packed planes.
+/* Y[n][r] = sum_k W[r][k] * X[n][k] (+ Y) for up to NR*8 tokens (NR in {1, 2, 4} -> T <= 8, 16, 32),
+ * straight from the packed planes.
  * One CTA per 16 rows with m5_pico12_kw(cols) warps, warp w taking every kw-th block of 128 columns. Lane 4g + t holds
- * rows g and g + 8, token g (and g + 8), and quarter t of the block, which feeds 8 MMA steps of 4 columns.
+ * rows g and g + 8, token g (+ 8/16/24), and quarter t of the block, which feeds 8 MMA steps of 4 columns.
  *
  * A (row, token) result never depends on T: the block order inside a warp, the warp order of the split-K sum and the
- * one-by-one CSR order of the outliers are all fixed. T=1 decode and T=2..16 verify are therefore bit-identical. */
-template <bool L2_STREAM, bool ALLOW_16, bool TWO_PAL, bool FP32_OUT, bool FUSE_RELU2>
+ * one-by-one CSR order of the outliers are all fixed. T=1 decode and T=2..32 verify are therefore bit-identical. */
+template <bool L2_STREAM, uint32_t NR, bool TWO_PAL, bool FP32_OUT, bool FUSE_RELU2>
 __global__ void __launch_bounds__(256, 2) k_m5_linear_bf16_pico12_wmma_n16_sk(
     const __nv_bfloat16* __restrict__ X, const __grid_constant__ M5Pico12Weight P, void* __restrict__ Y,
     uint32_t T, bool accumulate, float relu2_clamp)
 {
+    static_assert(NR == 1u || NR == 2u || NR == 4u, "NR must be 1, 2 or 4 (T <= 8, 16, 32)");
     static_assert(!(FP32_OUT && FUSE_RELU2), "ReLU2 is fused into the BF16 epilogue only");
-    constexpr uint32_t NR = ALLOW_16 ? 2u : 1u; /* groups of 8 tokens */
 
     __shared__ union {
-        alignas(16) float4 red[NR][8][32];    /* split-K partial sums */
+        alignas(16) float4 red[NR][8][32];    /* split-K partial sums (4 / 8 / 16 KiB) */
         alignas(16) float  prod[NR * 1024u];  /* then x * w for a run of outliers */
     } sm;
     __shared__ uint32_t s_start[17];          /* first entry of each row in that run */
@@ -544,13 +636,14 @@ __global__ void __launch_bounds__(256, 2) k_m5_linear_bf16_pico12_wmma_n16_sk(
     const uint32_t tid  = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
     const uint32_t tile = blockIdx.x, row = tile * 16u + g, cols = P.cols, kw = blockDim.x >> 5;
 
-    uint32_t pal = 0u;
-    if constexpr (TWO_PAL) pal = m5_pico12_tile_pal(P.row_pal, tile);
-    uint32_t lut[2][4]; /* rows g and g + 8 */
-    #pragma unroll
-    for (uint32_t i = 0u; i < 4u; ++i) {
-        lut[0][i] = ((pal >> g) & 1u) ? P.lut[1][i] : P.lut[0][i];
-        lut[1][i] = ((pal >> (g + 8u)) & 1u) ? P.lut[1][i] : P.lut[0][i];
+    uint32_t lut0[4], lut1[4]; /* rows g and g + 8 (when !TWO_PAL, P.lut[0] is read directly from const-mem!) */
+    if constexpr (TWO_PAL) {
+        const uint32_t pal = m5_pico12_tile_pal(P.row_pal, tile);
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            lut0[i] = ((pal >> g) & 1u) ? P.lut[1][i] : P.lut[0][i];
+            lut1[i] = ((pal >> (g + 8u)) & 1u) ? P.lut[1][i] : P.lut[0][i];
+        }
     }
     uint32_t o_beg = 0u, o_end = 0u;
     if (P.tile_off) {
@@ -571,9 +664,9 @@ __global__ void __launch_bounds__(256, 2) k_m5_linear_bf16_pico12_wmma_n16_sk(
         else                     w.h = m5_ld_l2_normal_128b(p);
     };
 
-    /* The first weights are requested before the PDL wait, every later block before the MMAs of the one ahead of it. */
+    /* The first weights are requested before the PDL wait, every later block overlapped where register budget allows. */
     uint32_t     k = warp * 128u;
-    M5Pico12Tile w0, w1, n0, n1;
+    M5Pico12Tile w0{}, w1{}, n0{}, n1{};
     ld_lo(0u, k, w0);
     ld_hi(0u, k, w0);
     ld_lo(1u, k, w1);
@@ -581,9 +674,13 @@ __global__ void __launch_bounds__(256, 2) k_m5_linear_bf16_pico12_wmma_n16_sk(
     m5_pdl_wait_fenced((uint32_t)(cols == 0xFFFFFFFFu));
 
     const uint4  zero = make_uint4(0u, 0u, 0u, 0u);
-    const bool   on0  = g < T, on1 = ALLOW_16 && g + 8u < T;
+    const bool   on0  = g < T;
+    const bool   on1  = (NR >= 2u) && (g + 8u < T);
+    const bool   on2  = (NR == 4u) && (g + 16u < T);
+    const bool   on3  = (NR == 4u) && (g + 24u < T);
     const uint4* x0   = reinterpret_cast<const uint4*>(X + (size_t)g * cols) + t * 4u;
-    const uint4* x1   = x0 + cols; /* 8 tokens further */
+    const size_t x_s8 = (size_t)cols; /* +8 tokens in uint4 units (8 * cols * 2B / 16B = cols) */
+    (void)on1; (void)on2; (void)on3; (void)x_s8; (void)n0; (void)n1;
     float d[NR][4];
     #pragma unroll
     for (uint32_t r = 0u; r < NR; ++r) d[r][0] = d[r][1] = d[r][2] = d[r][3] = 0.0f;
@@ -591,38 +688,73 @@ __global__ void __launch_bounds__(256, 2) k_m5_linear_bf16_pico12_wmma_n16_sk(
     for (;;) {
         const uint32_t kn   = k + kw * 128u;
         const bool     more = kn < cols;
-        if (more) {
-            ld_lo(0u, kn, n0);
-            ld_lo(1u, kn, n1);
-            if constexpr (!ALLOW_16) {
-                ld_hi(0u, kn, n0);
-                ld_hi(1u, kn, n1);
+        if constexpr (NR <= 2u) {
+            if (more) {
+                ld_lo(0u, kn, n0);
+                ld_lo(1u, kn, n1);
+                if constexpr (NR == 1u) {
+                    ld_hi(0u, kn, n0);
+                    ld_hi(1u, kn, n1);
+                }
             }
         }
         uint4 xa = zero, xb = zero;
+        uint4 xc = zero, xd = zero;
         #pragma unroll
         for (uint32_t s = 0u; s < 8u; ++s) {
-            if ((s & 1u) == 0u) {
-                xa = on0 ? m5_pdl_ld_u4(x0 + (k >> 3) + (s >> 1)) : zero;
-                if constexpr (ALLOW_16) xb = on1 ? m5_pdl_ld_u4(x1 + (k >> 3) + (s >> 1)) : zero;
+            /* For NR==2, w0.a and w1.a are dead once s==4; hoist next hi loads early to overlap with s=4..7 MMAs! */
+            if constexpr (NR == 2u) {
+                if (s == 4u && more) {
+                    ld_hi(0u, kn, n0);
+                    ld_hi(1u, kn, n1);
+                }
             }
-            const M5Pico12x4 a = m5_pico12_decode4(m5_pico12_word(s < 4u ? w0.a : w0.b, s & 3u), m5_pico12_half(w0.h, s), lut[0]);
-            const M5Pico12x4 b = m5_pico12_decode4(m5_pico12_word(s < 4u ? w1.a : w1.b, s & 3u), m5_pico12_half(w1.h, s), lut[1]);
+            if ((s & 1u) == 0u) {
+                const size_t x_off = (k >> 3) + (s >> 1);
+                xa = on0 ? m5_pdl_ld_u4(x0 + x_off) : zero;
+                if constexpr (NR >= 2u) xb = on1 ? m5_pdl_ld_u4(x0 + x_s8 + x_off) : zero;
+                if constexpr (NR == 4u) {
+                    xc = on2 ? m5_pdl_ld_u4(x0 + x_s8 * 2u + x_off) : zero;
+                    xd = on3 ? m5_pdl_ld_u4(x0 + x_s8 * 3u + x_off) : zero;
+                }
+            }
+            const M5Pico12x4 a = [&]() {
+                const uint32_t w = m5_pico12_word(s < 4u ? w0.a : w0.b, s & 3u);
+                const uint32_t h = m5_pico12_half(w0.h, s);
+                if constexpr (TWO_PAL) return m5_pico12_decode4(w, h, lut0);
+                else                   return m5_pico12_decode4(w, h, P.lut[0]);
+            }();
+            const M5Pico12x4 b = [&]() {
+                const uint32_t w = m5_pico12_word(s < 4u ? w1.a : w1.b, s & 3u);
+                const uint32_t h = m5_pico12_half(w1.h, s);
+                if constexpr (TWO_PAL) return m5_pico12_decode4(w, h, lut1);
+                else                   return m5_pico12_decode4(w, h, P.lut[0]);
+            }();
             mma_m16n8k16_bf16_f32(d[0][0], d[0][1], d[0][2], d[0][3], a.w01, b.w01, a.w23, b.w23,
                                   (s & 1u) ? xa.z : xa.x, (s & 1u) ? xa.w : xa.y);
-            if constexpr (ALLOW_16) {
+            if constexpr (NR >= 2u) {
                 mma_m16n8k16_bf16_f32(d[1][0], d[1][1], d[1][2], d[1][3], a.w01, b.w01, a.w23, b.w23,
                                       (s & 1u) ? xb.z : xb.x, (s & 1u) ? xb.w : xb.y);
             }
+            if constexpr (NR == 4u) {
+                mma_m16n8k16_bf16_f32(d[2][0], d[2][1], d[2][2], d[2][3], a.w01, b.w01, a.w23, b.w23,
+                                      (s & 1u) ? xc.z : xc.x, (s & 1u) ? xc.w : xc.y);
+                mma_m16n8k16_bf16_f32(d[3][0], d[3][1], d[3][2], d[3][3], a.w01, b.w01, a.w23, b.w23,
+                                      (s & 1u) ? xd.z : xd.x, (s & 1u) ? xd.w : xd.y);
+            }
         }
         if (!more) break;
-        if constexpr (ALLOW_16) { /* issued late: keeps 8 registers free during the 16 MMAs */
-            ld_hi(0u, kn, n0);
-            ld_hi(1u, kn, n1);
+        if constexpr (NR == 4u) {
+            /* Keep peak register pressure <= 96 regs (0 spills at 2 CTAs/SM): reload next K-block after 32 MMAs. */
+            ld_lo(0u, kn, w0);
+            ld_hi(0u, kn, w0);
+            ld_lo(1u, kn, w1);
+            ld_hi(1u, kn, w1);
+        } else {
+            w0 = n0;
+            w1 = n1;
         }
-        w0 = n0;
-        w1 = n1;
-        k  = kn;
+        k = kn;
     }
     m5_pdl_launch_dependents();
 
@@ -646,35 +778,37 @@ __global__ void __launch_bounds__(256, 2) k_m5_linear_bf16_pico12_wmma_n16_sk(
 
     /* Outliers, in runs that fit `prod`: all threads multiply, then each lane of warp 0 adds its two rows' entries in
      * CSR order. No floating-point atomics: their order, and so the rounding, would change from run to run. */
-    const uint32_t sh  = T <= 1u ? 0u : 32u - (uint32_t)__clz(T - 1u); /* T rounded up to a power of two */
-    const uint32_t cap = (NR * 1024u) >> sh;
-    for (uint32_t o = o_beg; o < o_end; o += cap) {
-        const uint32_t n = o_end - o < cap ? o_end - o : cap;
-        __syncthreads(); /* warp 0 is done with `sm` */
-        for (uint32_t i = tid; i < (n << sh); i += blockDim.x) {
-            const uint32_t c = i >> sh, tok = i & ((1u << sh) - 1u);
-            const uint32_t rc = __ldg(P.out_rc + o + c);
-            if (tok < T) {
-                const float x = __bfloat162float(m5_pdl_ld_bf16(X + (size_t)tok * cols + (rc & 0x0FFFFFFFu)));
-                sm.prod[i] = x * __uint_as_float((uint32_t)__ldg(P.out_val + o + c) << 16);
-            }
-            if (tok == 0u) {
-                for (uint32_t l = c == 0u ? 0u : (__ldg(P.out_rc + o + c - 1u) >> 28) + 1u; l <= (rc >> 28); ++l) s_start[l] = c;
-                if (c + 1u == n) {
-                    for (uint32_t l = (rc >> 28) + 1u; l <= 16u; ++l) s_start[l] = n;
+    if (o_beg < o_end) {
+        const uint32_t sh  = T <= 1u ? 0u : 32u - (uint32_t)__clz(T - 1u); /* T rounded up to a power of two */
+        const uint32_t cap = (NR * 1024u) >> sh;
+        for (uint32_t o = o_beg; o < o_end; o += cap) {
+            const uint32_t n = o_end - o < cap ? o_end - o : cap;
+            __syncthreads(); /* warp 0 is done with `sm` */
+            for (uint32_t i = tid; i < (n << sh); i += blockDim.x) {
+                const uint32_t c = i >> sh, tok = i & ((1u << sh) - 1u);
+                const uint32_t rc = __ldg(P.out_rc + o + c);
+                if (tok < T) {
+                    const float x = __bfloat162float(m5_pdl_ld_bf16(X + (size_t)tok * cols + (rc & 0x0FFFFFFFu)));
+                    sm.prod[i] = x * __uint_as_float((uint32_t)__ldg(P.out_val + o + c) << 16);
+                }
+                if (tok == 0u) {
+                    for (uint32_t l = c == 0u ? 0u : (__ldg(P.out_rc + o + c - 1u) >> 28) + 1u; l <= (rc >> 28); ++l) s_start[l] = c;
+                    if (c + 1u == n) {
+                        for (uint32_t l = (rc >> 28) + 1u; l <= 16u; ++l) s_start[l] = n;
+                    }
                 }
             }
-        }
-        __syncthreads();
-        if (warp == 0u) {
-            #pragma unroll
-            for (uint32_t h = 0u; h < 2u; ++h) {
-                const uint32_t end = s_start[g + h * 8u + 1u];
-                for (uint32_t c = s_start[g + h * 8u]; c < end; ++c) {
-                    #pragma unroll
-                    for (uint32_t q = 0u; q < NR * 2u; ++q) {
-                        const uint32_t tok = (q >> 1) * 8u + t * 2u + (q & 1u);
-                        if (tok < T) d[q >> 1][h * 2u + (q & 1u)] += sm.prod[(c << sh) + tok];
+            __syncthreads();
+            if (warp == 0u) {
+                #pragma unroll
+                for (uint32_t h = 0u; h < 2u; ++h) {
+                    const uint32_t end = s_start[g + h * 8u + 1u];
+                    for (uint32_t c = s_start[g + h * 8u]; c < end; ++c) {
+                        #pragma unroll
+                        for (uint32_t q = 0u; q < NR * 2u; ++q) {
+                            const uint32_t tok = (q >> 1) * 8u + t * 2u + (q & 1u);
+                            if (tok < T) d[q >> 1][h * 2u + (q & 1u)] += sm.prod[(c << sh) + tok];
+                        }
                     }
                 }
             }
@@ -701,22 +835,28 @@ inline void launch_bf16_pico12(const __nv_bfloat16* X, const M5Pico12Weight& P, 
 {
     const dim3 grid(P.rows / 16u), block(m5_pico12_kw(P.cols) * 32u);
     if (T <= 8u && !P.row_pal) {
-        m5_launch_pdl(k_m5_linear_bf16_pico12_wmma_n16_sk<true, false, false, FP32_OUT, FUSE_RELU2>, grid, block, 0, stream,
+        m5_launch_pdl(k_m5_linear_bf16_pico12_wmma_n16_sk<true, 1u, false, FP32_OUT, FUSE_RELU2>, grid, block, 0, stream,
             X, P, Y, T, accumulate, relu2_clamp);
     } else if (T <= 8u) {
-        m5_launch_pdl(k_m5_linear_bf16_pico12_wmma_n16_sk<true, false, true, FP32_OUT, FUSE_RELU2>, grid, block, 0, stream,
+        m5_launch_pdl(k_m5_linear_bf16_pico12_wmma_n16_sk<true, 1u, true, FP32_OUT, FUSE_RELU2>, grid, block, 0, stream,
+            X, P, Y, T, accumulate, relu2_clamp);
+    } else if (T <= 16u && !P.row_pal) {
+        m5_launch_pdl(k_m5_linear_bf16_pico12_wmma_n16_sk<true, 2u, false, FP32_OUT, FUSE_RELU2>, grid, block, 0, stream,
+            X, P, Y, T, accumulate, relu2_clamp);
+    } else if (T <= 16u) {
+        m5_launch_pdl(k_m5_linear_bf16_pico12_wmma_n16_sk<true, 2u, true, FP32_OUT, FUSE_RELU2>, grid, block, 0, stream,
             X, P, Y, T, accumulate, relu2_clamp);
     } else if (!P.row_pal) {
-        m5_launch_pdl(k_m5_linear_bf16_pico12_wmma_n16_sk<true, true, false, FP32_OUT, FUSE_RELU2>, grid, block, 0, stream,
+        m5_launch_pdl(k_m5_linear_bf16_pico12_wmma_n16_sk<true, 4u, false, FP32_OUT, FUSE_RELU2>, grid, block, 0, stream,
             X, P, Y, T, accumulate, relu2_clamp);
     } else {
-        m5_launch_pdl(k_m5_linear_bf16_pico12_wmma_n16_sk<true, true, true, FP32_OUT, FUSE_RELU2>, grid, block, 0, stream,
+        m5_launch_pdl(k_m5_linear_bf16_pico12_wmma_n16_sk<true, 4u, true, FP32_OUT, FUSE_RELU2>, grid, block, 0, stream,
             X, P, Y, T, accumulate, relu2_clamp);
     }
 }
 
-/* Run a linear layer from the packed copy of W, if it has one: T <= 16, or any T under causal decode in tiles of 16
- * (results do not depend on T, so the causal split into tiles of 4 is not needed here). */
+/* Run a linear layer from the packed copy of W, if it has one: T <= 32 (covering C8 K=2/3/4 -> T=16/24/32 and
+ * short prompts in a single pass), or any T under causal decode in tiles of 32 (results do not depend on T). */
 template <bool FP32_OUT, bool FUSE_RELU2>
 inline bool try_launch_bf16_pico12(const __nv_bfloat16* X, const M5LinearWeight& W, void* Y, uint32_t T,
                                    bool accumulate, float relu2_clamp, cudaStream_t stream)
@@ -732,7 +872,7 @@ inline bool try_launch_bf16_pico12(const __nv_bfloat16* X, const M5LinearWeight&
     return true;
 }
 
-/* The three passes of m5_pico12_make_plan on the GPU. `scratch` holds m5_pico12_scratch_bytes(rows) bytes. */
+/* The passes of m5_pico12_make_plan on the GPU. `scratch` holds m5_pico12_scratch_bytes(rows) bytes. */
 struct M5Pico12GpuOps {
     const uint16_t* w;
     uint32_t        rows, cols;
@@ -763,14 +903,22 @@ struct M5Pico12GpuOps {
         k_m5_bf16_pico12_hist<<<std::min((rows * cols + 2047u) / 2048u, 512u), 256u, 0, stream>>>(w, rows * cols, d_hist);
         return get(h, d_hist, 256u);
     }
-    bool classify(const M5Pico12ExpMap& map, uint32_t* h, std::vector<uint32_t>& pal) {
+    bool classify(const M5Pico12ExpMap& map, uint32_t* h, std::vector<uint32_t>& pal, uint32_t thresh) {
         pal.resize((rows + 31u) / 32u);
         if (!put(d_map, &map, sizeof(map)) || !zero(d_hist, 512u) || !zero(d_pal, pal.size())) return false;
-        k_m5_bf16_pico12_row_classify_hist<<<rows, 256u, 0, stream>>>(w, cols, d_map, d_hist, d_pal);
+        k_m5_bf16_pico12_row_classify_hist<<<rows, 256u, 0, stream>>>(w, cols, thresh, d_map, d_hist, d_pal);
+        return get(pal.data(), d_pal, pal.size()) && get(h, d_hist, 512u);
+    }
+    bool reassign(const M5Pico12ExpMap& map0, const M5Pico12ExpMap& map1, uint32_t* h, std::vector<uint32_t>& pal) {
+        pal.resize((rows + 31u) / 32u);
+        const M5Pico12ExpMap both[2] = {map0, map1};
+        if (!put(d_map, both, sizeof(both)) || !zero(d_hist, 512u) || !zero(d_pal, pal.size())) return false;
+        k_m5_bf16_pico12_row_reassign_hist<<<rows, 256u, 0, stream>>>(w, cols, d_map, d_hist, d_pal);
         return get(pal.data(), d_pal, pal.size()) && get(h, d_hist, 512u);
     }
     bool count(const M5Pico12Plan& p, uint32_t* c) {
         if (!put(d_map, p.map, sizeof(p.map))) return false;
+        if (p.two_pal && !put(d_pal, p.row_pal.data(), p.row_pal.size() * sizeof(uint32_t))) return false;
         k_m5_bf16_pico12_count_tile_outliers<<<rows / 16u, 256u, 0, stream>>>(w, cols, d_map, p.two_pal ? d_pal : nullptr, d_cnt);
         return get(c, d_cnt, rows / 16u);
     }

@@ -10,6 +10,8 @@
  *        BF16-rounded partial atomicAdd into FP32 `acc_scratch` -> vectorized FP32 -> BF16 cast
  */
 
+/* Prefill uses SPARKLES_L2_SCOPED_HINT=1 for non-TMA quantizers & cp.async_cg_16_hint; TMA kernels use explicit
+ * m5_l2_evict_first_tma_policy() and m5_st_ef_256b uses inline scoped evict_first. */
 #include "m5_common.cuh"
 #include "m5_kernels.h"
 
@@ -403,6 +405,15 @@ __device__ __forceinline__ void m5_st_ef_256b(void* dst, uint64_t l2_pol, const 
                     "r"(lo.x), "r"(lo.y), "r"(lo.z), "r"(lo.w),
                     "r"(hi.x), "r"(hi.y), "r"(hi.z), "r"(hi.w), "l"(l2_pol)
                  : "memory");
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    (void)l2_pol;
+    asm volatile(
+        "{ .reg .b64 policy; createpolicy.fractional.L2::evict_first.b64 policy, 1.0;\n"
+        "  st.global.L1::no_allocate.L2::cache_hint.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8}, policy; }\n"
+        :: "l"(dst),
+           "r"(lo.x), "r"(lo.y), "r"(lo.z), "r"(lo.w),
+           "r"(hi.x), "r"(hi.y), "r"(hi.z), "r"(hi.w)
+        : "memory");
 #else
     (void)l2_pol;
     asm volatile("st.global.L1::no_allocate.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};\n"
@@ -514,6 +525,13 @@ __device__ __forceinline__ void m5_tma_load_2d(
 __device__ __forceinline__ uint64_t m5_l2_evict_last_policy() {
     unsigned long long p;
     asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(p));
+    return (uint64_t)p;
+}
+
+/* CUDA 13.0 sm_121a-safe L2::evict_first policy for tid==0 TMA descriptors (mirrors m5_l2_evict_last_policy). */
+__device__ __forceinline__ uint64_t m5_l2_evict_first_tma_policy() {
+    unsigned long long p;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
     return (uint64_t)p;
 }
 
@@ -1180,7 +1198,7 @@ __global__ void __launch_bounds__(128, 2) k_m5_mxfp8_omma_tma_128t_128x128x64(
 
     const uint32_t n_k64  = K >> 6;
     const bool     use_h1 = (!use_snkx) && (M >= 3072u && N >= 2048u && K <= 4096u);
-    const uint64_t h_ef   = (tid == 0u && use_h1) ? l2_evict_first_policy() : 0ull;
+    const uint64_t h_ef   = (tid == 0u && use_h1) ? m5_l2_evict_first_tma_policy() : 0ull;
     const uint64_t h_el   = (tid == 0u && use_h1) ? m5_l2_evict_last_policy() : 0ull;
 
     if (tid == 0u) {
@@ -2409,7 +2427,7 @@ __global__ void __launch_bounds__(128, 2) k_m5_nvfp4_omma_tma_128t_128x128x128(
 
     const uint32_t n_k128 = K >> 7;
     const bool     use_h1 = (!use_snkx) && (M >= 3072u && N >= 2048u && K <= 4096u);
-    const uint64_t h_ef   = (tid == 0u && use_h1) ? l2_evict_first_policy() : 0ull;
+    const uint64_t h_ef   = (tid == 0u && use_h1) ? m5_l2_evict_first_tma_policy() : 0ull;
     const uint64_t h_el   = (tid == 0u && use_h1) ? m5_l2_evict_last_policy() : 0ull;
 
     if (tid == 0u) {
@@ -2813,7 +2831,7 @@ __global__ void __launch_bounds__(128, 2) k_m5_nvfp4_omma_tma_128t_128x128x128_1
 
     const uint32_t n_k128 = K >> 7;
     const bool     use_h1 = (!use_snkx) && (M >= 3072u && N >= 2048u && K <= 4096u);
-    const uint64_t h_ef   = (tid == 0u && use_h1) ? l2_evict_first_policy() : 0ull;
+    const uint64_t h_ef   = (tid == 0u && use_h1) ? m5_l2_evict_first_tma_policy() : 0ull;
     const uint64_t h_el   = (tid == 0u && use_h1) ? m5_l2_evict_last_policy() : 0ull;
 
     if (tid == 0u) {
@@ -3130,7 +3148,7 @@ __global__ void __launch_bounds__(256, 1) k_m5_nvfp4_omma_tma_256t_256x128x128_1
 
     const uint32_t n_k128 = K >> 7;
     const bool     use_h1 = (M >= 3072u && N >= 2048u && K <= 4096u);
-    const uint64_t h_ef   = (tid == 0u && use_h1) ? l2_evict_first_policy() : 0ull;
+    const uint64_t h_ef   = (tid == 0u && use_h1) ? m5_l2_evict_first_tma_policy() : 0ull;
     const uint64_t h_el   = (tid == 0u && use_h1) ? m5_l2_evict_last_policy() : 0ull;
 
     if (tid == 0u) {
@@ -3941,9 +3959,11 @@ __global__ void __launch_bounds__(128, 2) k_m5_bf16_tma_128t_128x128x32(
     __syncthreads();
 
     const uint32_t n_k32  = K >> 5;
+    /* For ST_CS (large-output prefill >20 MiB), CTA swizzle reuses BOTH X and W across neighboring tiles -> pin both
+     * (evict_last); for skinny !ST_CS M<=768, pin W and stream X (evict_first). */
     const bool     use_h  = (!ST_CS && M <= 768u && N >= 1024u);
     const uint64_t h_el   = ((ST_CS || use_h) && tid == 0u) ? m5_l2_evict_last_policy() : 0ull;
-    const uint64_t h_ef   = (use_h && tid == 0u) ? l2_evict_first_policy() : 0ull;
+    const uint64_t h_ef   = (use_h && tid == 0u) ? m5_l2_evict_first_tma_policy() : 0ull;
     auto issue = [&](uint32_t st, uint32_t k32) {
         if (tid == 0u) {
             m5_mbar_expect_tx(&sm.mb[st], 16384u);
@@ -4153,30 +4173,58 @@ __global__ void __launch_bounds__(128, 2) k_m5_bf16_tma_128t_128x128x32(
         }
         __syncthreads();
         const float inv_clamp = (FUSE_RELU2 && relu2_clamp > 0.0f) ? fast_rcp_f32(relu2_clamp) : 0.0f;
-        #pragma unroll
-        for (uint32_t it = 0u; it < 16u; ++it) {
-            const uint32_t idx = tid + it * 128u;
-            const uint32_t tok = idx >> 4;
-            const uint32_t c8  = idx & 15u;
-            const uint32_t gt  = bn0 + tok;
-            const uint32_t gm  = bm0 + c8 * 8u;
-            if (gt < N) {
-                if (((M & 7u) == 0u) && (gm + 8u <= M)) {
-                    uint4 v = *reinterpret_cast<const uint4*>(&sm.u.s_out[tok][c8 * 8u]);
-                    if constexpr (FUSE_RELU2) v = m5_bf16x8_fast_clamped_relu2(v, relu2_clamp, inv_clamp);
-                    if constexpr (ST_CS) {
-                        m5_st_cs_u4(Y_bf16 + (size_t)gt * M + gm, v);
-                    } else {
-                        *reinterpret_cast<uint4*>(Y_bf16 + (size_t)gt * M + gm) = v;
+        const bool  vec256_ok = ((M & 15u) == 0u) && ((((uintptr_t)Y_bf16) & 31u) == 0u);
+        if (vec256_ok) {
+            #pragma unroll
+            for (uint32_t it = 0u; it < 8u; ++it) {
+                const uint32_t idx = tid + it * 128u;
+                const uint32_t tok = idx >> 3;
+                const uint32_t c16 = idx & 7u;
+                const uint32_t gt  = bn0 + tok;
+                const uint32_t gm  = bm0 + c16 * 16u;
+                if (gt < N && gm + 16u <= M) {
+                    uint4 lo = *reinterpret_cast<const uint4*>(&sm.u.s_out[tok][c16 * 16u]);
+                    uint4 hi = *reinterpret_cast<const uint4*>(&sm.u.s_out[tok][c16 * 16u + 8u]);
+                    if constexpr (FUSE_RELU2) {
+                        lo = m5_bf16x8_fast_clamped_relu2(lo, relu2_clamp, inv_clamp);
+                        hi = m5_bf16x8_fast_clamped_relu2(hi, relu2_clamp, inv_clamp);
                     }
-                } else if (gm < M) {
-                    #pragma unroll 1
-                    for (uint32_t j = 0u; j < 8u && gm + j < M; ++j) {
-                        __nv_bfloat16 val = sm.u.s_out[tok][c8 * 8u + j];
-                        if constexpr (FUSE_RELU2) {
-                            val = __float2bfloat16_rn(m5_fast_clamped_relu2(__bfloat162float(val), relu2_clamp, inv_clamp));
+                    uint4* d4 = reinterpret_cast<uint4*>(Y_bf16 + (size_t)gt * M + gm);
+                    if constexpr (ST_CS) {
+                        m5_st_cs_u4(d4 + 0, lo);
+                        m5_st_cs_u4(d4 + 1, hi);
+                    } else {
+                        d4[0] = lo;
+                        d4[1] = hi;
+                    }
+                }
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t it = 0u; it < 16u; ++it) {
+                const uint32_t idx = tid + it * 128u;
+                const uint32_t tok = idx >> 4;
+                const uint32_t c8  = idx & 15u;
+                const uint32_t gt  = bn0 + tok;
+                const uint32_t gm  = bm0 + c8 * 8u;
+                if (gt < N) {
+                    if (((M & 7u) == 0u) && (gm + 8u <= M)) {
+                        uint4 v = *reinterpret_cast<const uint4*>(&sm.u.s_out[tok][c8 * 8u]);
+                        if constexpr (FUSE_RELU2) v = m5_bf16x8_fast_clamped_relu2(v, relu2_clamp, inv_clamp);
+                        if constexpr (ST_CS) {
+                            m5_st_cs_u4(Y_bf16 + (size_t)gt * M + gm, v);
+                        } else {
+                            *reinterpret_cast<uint4*>(Y_bf16 + (size_t)gt * M + gm) = v;
                         }
-                        Y_bf16[(size_t)gt * M + gm + j] = val;
+                    } else if (gm < M) {
+                        #pragma unroll 1
+                        for (uint32_t j = 0u; j < 8u && gm + j < M; ++j) {
+                            __nv_bfloat16 val = sm.u.s_out[tok][c8 * 8u + j];
+                            if constexpr (FUSE_RELU2) {
+                                val = __float2bfloat16_rn(m5_fast_clamped_relu2(__bfloat162float(val), relu2_clamp, inv_clamp));
+                            }
+                            Y_bf16[(size_t)gt * M + gm + j] = val;
+                        }
                     }
                 }
             }
@@ -4237,7 +4285,7 @@ __global__ void __launch_bounds__(128, 2) k_m5_bf16_tma_64x128x32(
 
     const uint32_t n_k32 = K >> 5;
     const bool     use_h = (N >= 1024u && M <= 768u);
-    const uint64_t h_ef  = (tid == 0u && use_h) ? l2_evict_first_policy() : 0ull;
+    const uint64_t h_ef  = (tid == 0u && use_h) ? m5_l2_evict_first_tma_policy() : 0ull;
     const uint64_t h_el  = (tid == 0u && use_h) ? m5_l2_evict_last_policy() : 0ull;
 
     auto issue = [&](uint32_t st, uint32_t k32) {
@@ -4485,7 +4533,7 @@ __global__ void __launch_bounds__(128, 2) k_m5_bf16_tma_64x128x64(
 
     const uint32_t n_k64 = K >> 6;
     const bool     use_h = (N >= 1024u && M <= 768u);
-    const uint64_t h_ef  = (tid == 0u && use_h) ? l2_evict_first_policy() : 0ull;
+    const uint64_t h_ef  = (tid == 0u && use_h) ? m5_l2_evict_first_tma_policy() : 0ull;
     const uint64_t h_el  = (tid == 0u && use_h) ? m5_l2_evict_last_policy() : 0ull;
 
     auto issue = [&](uint32_t st, uint32_t k64) {
@@ -10697,13 +10745,13 @@ bool try_launch_linear_bf16_prefill_tc(
         }
     }
 
-    /* Bespoke zero-cuBLASLt SM121 BF16 Tensor Core GEMM (T >= 64):
+    /* Bespoke zero-cuBLASLt SM121 BF16 Tensor Core GEMM (eager T > 32, captured T >= 64):
      * - Early-TMA 64x128x64 (128t, 48.06 KiB, 2 CTAs/SM, L2::evict_last W + evict_first X) for skinny M=64..768 at
      *   T >= 256; 64x128x32 for M=64..512 when K % 64 == 32
      * - 64x64x32 (3-4 CTAs/SM) for tiny-M (< 128) or short T < 256
      * - Early-TMA 128x128x32 (128t, 2 CTAs/SM) for larger M or ACCUMULATE
      * Clamped ReLU^2 is fused into every epilogue except ACCUMULATE. */
-    if (T >= 64u && W.format == M5_WEIGHT_BF16 && (W.cols & 31u) == 0u) {
+    if (T > M5_BF16_HMMA_MAX_T && W.format == M5_WEIGHT_BF16 && (W.cols & 31u) == 0u) {
         const bool k64 = (W.cols & 63u) == 0u;
         if (!accumulate && W.rows >= 64u && W.rows <= (k64 ? 768u : 512u) && T >= 256u) {
             const dim3 grid((W.rows + 63u) / 64u, (T + 127u) / 128u);

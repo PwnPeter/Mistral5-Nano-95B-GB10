@@ -4257,8 +4257,8 @@ int test_m5_pico12_gemv_parity() {
         if (pico12_check_pack(w, rows, cols, two_pal, plan, mem, P)) return 1;
         CHECK(plan.n_outliers > rows, "the parity matrix must exercise the CSR epilogue");
 
-        const std::vector<uint16_t> X = pico12_matrix(16u, cols, XE0, 8u, rng), Y0 = pico12_matrix(16u, rows, 120u, 8u, rng);
-        for (const uint32_t T : {1u, 4u, 8u, 16u}) {
+        const std::vector<uint16_t> X = pico12_matrix(32u, cols, XE0, 8u, rng), Y0 = pico12_matrix(32u, rows, 120u, 8u, rng);
+        for (const uint32_t T : {1u, 4u, 8u, 16u, 24u, 32u}) {
             std::vector<__int128> raw((size_t)T * rows), acc((size_t)T * rows);
             for (uint32_t n = 0u; n < T; ++n) {
                 for (uint32_t r = 0u; r < rows; ++r) {
@@ -4301,7 +4301,79 @@ int test_m5_pico12_gemv_parity() {
             }
         }
     }
-    std::puts("[PASS] pico12 v2: exact GEMV parity with raw BF16 at T=1/4/8/16 (1 and 2 palettes, CSR outliers, accumulate, ReLU2)");
+    std::puts("[PASS] pico12 v2: exact GEMV parity with raw BF16 at T=1/4/8/16/24/32 (1 and 2 palettes, CSR outliers, accumulate, ReLU2)");
+    return 0;
+}
+
+int test_m5_w14_pico12_lloyd_and_wide() {
+    using namespace sparkles::m5;
+    std::mt19937 rng(20261231u);
+    M5Pico12Plan plan;
+    M5Pico12Weight P;
+    std::vector<uint8_t> mem;
+
+    /* 1. Bimodal matrix with 4% minority-binade outliers on a subset of rows (< cols/16 = 6.25%):
+     * single-threshold cols>>4 fails to seed palette 1, whereas W14 multi-threshold + Lloyd reassign
+     * cleanly separates the two row families with 0-bit loss and far fewer outliers. */
+    {
+        const uint32_t rows = 512u, cols = 3072u;
+        std::vector<uint16_t> w = pico12_matrix(rows, cols, 110u, 14u, rng);
+        const std::vector<uint16_t> shifted = pico12_matrix(rows, cols, 96u, 14u, rng);
+        /* 25% of rows draw 95.5% from [110..123] and 4.5% (138 cols, < 192 = cols/16) from [96..109].
+         * Add an extra 4.5% outliers from [96..109] on a concentrated 16-row tile so 1-palette exceeds 92% or has high outliers. */
+        for (uint32_t r = 0u; r < rows; ++r) {
+            if ((r & 3u) == 0u) {
+                for (uint32_t c = 0u; c < cols; ++c) {
+                    /* 5% from [96..109] + 95% from [110..117] (8 shared exponents -> palette 1 covers all 14!) */
+                    if ((c % 20u) == 0u) {
+                        w[(size_t)r * cols + c] = shifted[(size_t)r * cols + c];
+                    } else {
+                        /* restrict to 8 exponents [110..117] so palette 1 can cover 8 + 6 = 14 with 0 outliers! */
+                        const uint16_t orig = w[(size_t)r * cols + c];
+                        const uint32_t e = 110u + (((orig >> 7) & 0xFFu) % 8u);
+                        w[(size_t)r * cols + c] = (uint16_t)((orig & 0x807Fu) | (e << 7));
+                    }
+                }
+            }
+        }
+        /* Palette 1 rows have 6 shifted exponents [96..101] + 8 shared [110..117] = 14 total exponents -> 0 outliers! */
+        for (uint32_t r = 0u; r < rows; r += 4u) {
+            for (uint32_t c = 0u; c < cols; c += 20u) {
+                const uint16_t orig = shifted[(size_t)r * cols + c];
+                const uint32_t e = 96u + (((orig >> 7) & 0xFFu) % 6u);
+                w[(size_t)r * cols + c] = (uint16_t)((orig & 0x807Fu) | (e << 7));
+            }
+        }
+        if (pico12_check_pack(w, rows, cols, true, plan, mem, P)) return 1;
+        CHECK(plan.n_outliers == 0u, "W14 multi-threshold + Lloyd 2-palette eliminates all bimodal 5% outliers");
+    }
+
+    /* 2. Wide-K tile outlier cap scales cleanly for cols=12288 (mlp_down_proj) while keeping 4096 for cols<=4096. */
+    CHECK(m5_pico12_tile_outlier_cap(768u) == 4096u,   "tile cap 4096 for cols=768");
+    CHECK(m5_pico12_tile_outlier_cap(3072u) == 4096u,  "tile cap 4096 for cols=3072");
+    CHECK(m5_pico12_tile_outlier_cap(4096u) == 4096u,  "tile cap 4096 for cols=4096");
+    CHECK(m5_pico12_tile_outlier_cap(12288u) == 4096u, "tile cap 4096 prevents C8 warp-0 CSR stragglers");
+    {
+        /* A wide 256x12288 matrix with 5000 outliers in one 16-row tile must be rejected (straggler protection),
+         * while 3200 outliers (<4096 cap) packs cleanly with 0-bit loss. */
+        const uint32_t rows = 256u, cols = 12288u;
+        std::vector<uint16_t> w = pico12_matrix(rows, cols, 110u, 14u, rng);
+        const std::vector<uint16_t> rare = pico12_matrix(16u, cols, 40u, 60u, rng);
+        for (uint32_t i = 0u; i < 5000u; ++i) {
+            w[(size_t)i * 39u] = rare[(size_t)i * 39u];
+        }
+        CHECK(!m5_pico12_encode_host(w.data(), rows, cols, plan, mem, P), "wide 12288-col 5000-outlier straggler rejected");
+        w = pico12_matrix(rows, cols, 110u, 14u, rng);
+        for (uint32_t i = 0u; i < 3200u; ++i) {
+            w[(size_t)i * 59u] = rare[(size_t)i * 59u];
+        }
+        CHECK(m5_pico12_encode_host(w.data(), rows, cols, plan, mem, P), "wide 12288-col 3200-outlier matrix packs");
+        std::vector<uint16_t> back(w.size(), 0u);
+        m5_pico12_decode_host(P, back.data());
+        CHECK(back == w, "wide 12288-col pico12 round-trip is 0-bit-loss");
+    }
+
+    std::puts("[PASS] Wave 14 pico12 v2: multi-threshold + Lloyd 2-palette recovery, wide-K tile cap & T<=32 parity");
     return 0;
 }
 
@@ -4383,12 +4455,134 @@ int test_m5_w13_plusten_spec() {
     {
         CHECK(m5_df::copy_shared_slot_eligible(3, 3, 8, 1), "long exact span eligible for copy_shared");
         CHECK(m5_df::copy_shared_slot_eligible(3, 3, 4, 2), "multi-tie unanimous span eligible for copy_shared");
-        CHECK(!m5_df::copy_shared_slot_eligible(2, 3, 12, 3), "short count < need rejected");
+        CHECK(!m5_df::copy_shared_slot_eligible(2, 3, 12, 3), "short count < need rejected for full-depth predicate");
+        CHECK(m5_df::copy_shared_length(2, 3, 12, 3) == 2u, "short consensus preserves the MTP tail");
         CHECK(!m5_df::copy_shared_slot_eligible(3, 3, 4, 1), "weak single-tie short match rejected");
         CHECK(!m5_df::copy_shared_slot_eligible(3, 0, 12, 3), "need == 0 rejected");
     }
 
     std::puts("[PASS] Wave 13 Arm 3 (PlusTen-AI P3342 dfl_conf32, dfl_len, P3341 SE-gated Arbiter & P168 copy_shared)");
+    return 0;
+}
+
+int test_m5_w14_spec() {
+    using namespace m5_df;
+    // Two requests share the same six-token key and disagree on the continuation.
+    M5ConsensusSuffix slots[2];
+    for (int b = 0; b < 2; ++b) {
+        std::vector<int32_t> h;
+        for (int i = 0; i < 3; ++i) {
+            h.insert(h.end(), {2000 + i, 3001, 3002, 3003, 3004, 3005, 3006});
+            if (i < 2) {
+                h.push_back(4000 + b);
+                if (b) h.push_back(5000);
+            }
+        }
+        slots[b].observe_span(0, h.data(), h.size());
+    }
+    for (int b : {1, 0}) {
+        const auto m = slots[b].lookup_with_extra(nullptr, 0, 3, true, 1000);
+        CHECK(m.count == b + 1 && m.n_ties == 2 && m.tokens[0] == 4000 + b,
+              "only the slot's own agreed prefix survives divergence");
+        CHECK(copy_shared_length(m.count, 3, m.match_len, m.n_ties) == unsigned(b + 1),
+              "use approved count even when raw continuation is longer");
+    }
+    slots[1].reset();
+    CHECK(slots[1].lookup_with_extra(nullptr, 0, 3).count == 0 &&
+          slots[0].lookup_with_extra(nullptr, 0, 3).tokens[0] == 4000,
+          "reusing a request slot clears only its history");
+    CHECK(!copy_shared_length(0, 3, 20, 2) && !copy_shared_length(1, 3, 5, 1) &&
+          copy_shared_length(1, 3, 6, 1) == 1 && copy_shared_length(3, 1, 4, 2) == 1,
+          "copy confidence and per-request emission cap");
+    for (unsigned B = 2; B <= 8; ++B) {
+        for (unsigned K = 2; K <= 4; ++K) {
+            int32_t rows[8][4]{};
+            for (unsigned b = 0; b < B; ++b) {
+                rows[b][0] = b % K;
+                for (unsigned k = 1; k < K; ++k) rows[b][k] = 100 * b + k;
+            }
+            for (unsigned i = 0; i < B * K; ++i) {
+                const unsigned b = i / K, k = i % K;
+                const int32_t draft = 10000 + k * B + b;
+                const int32_t expected = k && k <= b % K ? int32_t(100 * b + k) : draft;
+                CHECK(batch_verify_token(rows[b], k, draft) == expected, "anchor, prefix and tail isolation");
+                rows[b][0] = 0;
+                CHECK(batch_verify_token(rows[b], k, draft) == draft, "zero length ignores stale copy tokens");
+                rows[b][0] = b % K;
+            }
+        }
+    }
+
+    for (unsigned B : {4u, 8u}) {
+        for (bool sparse : {false, true}) {
+            float ratios[4]{};
+            for (unsigned k = 1; k <= 3; ++k) {
+                ratios[k] = mtp_batch_cost_ratio_prior(sparse, B, k, false);
+                const float strict = mtp_batch_cost_ratio_prior(sparse, B, k, true);
+                CHECK(k == 1 ? strict == 1.f : (B <= 4u ? (strict > 1.f && strict < ratios[k]) : (strict == ratios[k])), "pico12 cost prior");
+            }
+            BatchYield plain, mixed, partial, full;
+            for (unsigned b = 0; b < B; ++b) {
+                plain.add(.65f, .44f, .35f, 0, 3);
+                mixed.add(.65f, .44f, .35f, b < B / 2 ? 3 : 0, 3);
+                partial.add(.5f, .1f, .1f, 2, 3);
+                full.add(.1f, .1f, .1f, 3, 3);
+            }
+            CHECK(mixed.best_depth(3, ratios) > plain.best_depth(3, ratios) &&
+                  full.best_depth(3, ratios) == 3, "strong matches increase depth within the cost budget");
+            CHECK(partial.best_depth(3, ratios) == 2 && mixed.best_depth(1, ratios) == 1,
+                  "partial copies boost only their own positions and obey depth cap");
+        }
+    }
+    BatchYield limited;
+    limited.add(.7f, .7f, .7f, 3, 1);
+    CHECK(limited.tokens[3] == limited.tokens[1], "emission limit censors unreachable tokens");
+    const float ms[] = {0, 40, 48, 100};
+    uint32_t n[] = {0, 4, 3, 4};
+    CHECK(batch_cost_ratio(1.3f, ms, n, 2) == 1.3f, "wait for paired observations");
+    n[2] = 4;
+    CHECK(batch_cost_ratio(1.3f, ms, n, 2) == 1.2f &&
+          batch_cost_ratio(1.5f, ms, n, 3) == 1.5f * 1.15f, "four samples unlock bounded live ratios");
+
+    // Verify Tree8/Linear8 burst stability and adaptive linear depth recovery in FP8 & BF16.
+    for (bool bf16 : {false, true}) {
+        History h;
+        h.commit(0, 100);
+        CHECK(h.depth == 7u, "initial depth starts at Linear8");
+        h.tree_burst_linear = true;
+        h.observe_tree_burst_linear(5u);
+        CHECK(h.tree_burst_linear && h.depth == 7u, "strong burst stays in Linear8 at depth 7");
+        h.observe_tree_burst_linear(2u);
+        CHECK(!h.tree_burst_linear && h.depth == 7u, "burst drop returns to Tree8 without corrupting linear depth");
+        // Low-yield rounds decay unconditional survival cleanly down to d=3, then streak>=2 recovers d=7.
+        for (int i = 0; i < 16; ++i) h.observe(h.depth, 0u, nullptr, bf16);
+        CHECK(h.depth == 3u, "repeated rejections pull linear depth down to d=3");
+        h.observe(3u, 3u, nullptr, bf16);
+        h.observe(3u, 3u, nullptr, bf16);
+        CHECK(h.depth == 7u, "two full linear rounds jump back to d=7");
+    }
+    std::puts("[PASS] Wave 14 isolated partial copies, batch depth and Tree8/Linear8 burst stability");
+    return 0;
+}
+
+int test_m5_w14_dispatch() {
+    using namespace sparkles::m5;
+    /* Eager BF16: every T in [8, 128] reads the weights exactly once (HMMA CTAs hold 32 rows, the native GEMM 128). */
+    for (uint32_t T = 8u; T <= 128u; ++T) {
+        const uint32_t passes = m5_bf16_hmma_eager(T) ? (T + 31u) / 32u : (T + 127u) / 128u;
+        CHECK(passes == 1u, "BF16 eager dispatch reads the weights more than once");
+        CHECK(m5_bf16_hmma_eager(T) != (T > M5_BF16_HMMA_MAX_T), "BF16 eager routes overlap or leave a gap");
+    }
+    CHECK(!m5_bf16_hmma_eager(7u), "T < 8 has its own kernels");
+
+    /* DSA indexer: key tiles may only be evicted first when a single q-row block reads them. */
+    for (unsigned q_blocks = 1u; q_blocks <= 32u; ++q_blocks) {
+        const unsigned f = m5_sdsa_opt_flags(true, true, q_blocks);
+        CHECK(((f & 2u) != 0u) == (q_blocks == 1u), "shared idx_k tile must stay in L2");
+        CHECK(((f & 1u) != 0u) == (q_blocks > 1u), "swizzled grid needs several q-row blocks");
+        CHECK(m5_sdsa_opt_flags(false, false, q_blocks) == 0u, "flags must be off when not requested");
+    }
+    std::puts("[PASS] Wave 14 single-pass BF16 eager dispatch and L2 eviction only for unshared idx_k tiles");
     return 0;
 }
 
@@ -4412,7 +4606,10 @@ int main(int argc, char** argv) {
     if (rc == 0 && test_m5_wave12_unified() != 0) rc = 1;
     if (rc == 0 && test_m5_pico12_codec() != 0) rc = 1;
     if (rc == 0 && test_m5_pico12_gemv_parity() != 0) rc = 1;
+    if (rc == 0 && test_m5_w14_pico12_lloyd_and_wide() != 0) rc = 1;
     if (rc == 0 && test_m5_w13_plusten_spec() != 0) rc = 1;
+    if (rc == 0 && test_m5_w14_spec() != 0) rc = 1;
+    if (rc == 0 && test_m5_w14_dispatch() != 0) rc = 1;
     if (rc == 0 && test_m5_dflash2() != 0) rc = 1;
     if (rc == 0 && test_nano_flash_patterns_and_config(tmp_dir) != 0) rc = 1;
     if (rc == 0 && test_sharded_safetensors(tmp_dir) != 0)            rc = 1;

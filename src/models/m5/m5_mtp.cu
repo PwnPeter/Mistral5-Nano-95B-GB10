@@ -283,18 +283,18 @@ struct M5MtpModule {
     /* Track 8C / 9A / Wave 22B: Batched B=2..8 MTP draft/verify/rollback/refresh metadata & CUDA Graphs.
      * Pre-draft {meta, slot_ids, draft_toks} and post-verify {rb_meta, acc_row_idx, mark_pairs, ref_pack}
      * are packed into single contiguous buffers (1 H2D DMA pre-draft, 1 H2D DMA post-verify). */
-    uint32_t*         d_batch_pre_pack     = nullptr; /* [7 * MAX_BATCH_SPEC]: {meta(2), slot_ids(1), draft_toks(4)} */
+    uint32_t*         d_batch_pre_pack     = nullptr; /* [11 * MAX_BATCH_SPEC]: meta(2), slots(1), copy(4), drafts(4) */
     uint32_t*         h_batch_pre_pack     = nullptr; /* pinned host */
     uint32_t*         d_batch_meta         = nullptr; /* alias -> d_batch_pre_pack + 0 */
     uint32_t*         h_batch_meta         = nullptr; /* alias -> h_batch_pre_pack + 0 */
     uint32_t*         d_batch_slot_ids     = nullptr; /* alias -> d_batch_pre_pack + 2*MB */
     uint32_t*         h_batch_slot_ids     = nullptr; /* alias -> h_batch_pre_pack + 2*MB */
-    int32_t*          d_batch_draft_toks   = nullptr; /* alias -> d_batch_pre_pack + 3*MB */
-    int32_t*          h_batch_draft_toks   = nullptr; /* alias -> h_batch_pre_pack + 3*MB */
+    int32_t*          d_batch_draft_toks   = nullptr; /* alias -> d_batch_pre_pack + 7*MB */
+    int32_t*          h_batch_draft_toks   = nullptr; /* alias -> h_batch_pre_pack + 7*MB */
     int32_t*          d_batch_verify_seq   = nullptr; /* [4 * MAX_BATCH_SPEC] slot-major [b*K + k] */
     int32_t*          h_batch_verify_seq   = nullptr; /* pinned host */
-    int32_t*          d_batch_copy_seq     = nullptr; /* [4 * MAX_BATCH_SPEC] Wave 13 P168 copy_shared override */
-    int32_t*          h_batch_copy_seq     = nullptr; /* pinned host */
+    int32_t*          d_batch_copy_seq     = nullptr; /* alias -> d_batch_pre_pack + 3*MB */
+    int32_t*          h_batch_copy_seq     = nullptr; /* alias -> h_batch_pre_pack + 3*MB */
     int32_t*          d_batch_verify_toks  = nullptr; /* [4 * MAX_BATCH_SPEC] */
     int32_t*          h_batch_verify_toks  = nullptr; /* pinned host */
     M5SamplingParams* d_batch_draft_sps    = nullptr; /* [4 * MAX_BATCH_SPEC] depth-major [d*B + b] */
@@ -445,6 +445,14 @@ static __device__ __forceinline__ uint32_t mtp_ld_evict_first_u32(const void* pt
     asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
                  : "=r"(v) : "l"(ptr), "l"(l2_pol));
 #else
+#if SPARKLES_L2_SCOPED_HINT
+    if (l2_pol != 0ull) {
+        const uint32_t is_ef = (l2_pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%2") "ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], policy; }"
+                     : "=r"(v) : "l"(ptr), "r"(is_ef));
+        return v;
+    }
+#endif
     (void)l2_pol;
     asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];"
                  : "=r"(v) : "l"(ptr));
@@ -458,6 +466,14 @@ static __device__ __forceinline__ uint16_t mtp_ld_evict_first_u16(const void* pt
     asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u16 %0, [%1], %2;"
                  : "=h"(v) : "l"(ptr), "l"(l2_pol));
 #else
+#if SPARKLES_L2_SCOPED_HINT
+    if (l2_pol != 0ull) {
+        const uint32_t is_ef = (l2_pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%2") "ld.global.nc.L1::no_allocate.L2::cache_hint.u16 %0, [%1], policy; }"
+                     : "=h"(v) : "l"(ptr), "r"(is_ef));
+        return (uint16_t)v;
+    }
+#endif
     (void)l2_pol;
     asm volatile("ld.global.nc.L1::no_allocate.u16 %0, [%1];"
                  : "=h"(v) : "l"(ptr));
@@ -3660,6 +3676,15 @@ static __device__ __forceinline__ uint4 mtp_pdl_ld_evict_u4(const uint4* ptr, ui
         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
         : "l"(ptr), "l"(l2_pol));
 #else
+#if SPARKLES_L2_SCOPED_HINT
+    if (l2_pol != 0ull) {
+        const uint32_t is_ef = (l2_pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm(SPARKLES_L2_SEL_SCOPE("%5") "ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], policy; }"
+            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+            : "l"(ptr), "r"(is_ef));
+        return v;
+    }
+#endif
     (void)l2_pol;
     asm("ld.global.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
@@ -3675,6 +3700,15 @@ static __device__ __forceinline__ float mtp_pdl_ld_evict_f32(const float* ptr, u
         : "=f"(v)
         : "l"(ptr), "l"(l2_pol));
 #else
+#if SPARKLES_L2_SCOPED_HINT
+    if (l2_pol != 0ull) {
+        const uint32_t is_ef = (l2_pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm(SPARKLES_L2_SEL_SCOPE("%2") "ld.global.L1::no_allocate.L2::cache_hint.f32 %0, [%1], policy; }"
+            : "=f"(v)
+            : "l"(ptr), "r"(is_ef));
+        return v;
+    }
+#endif
     (void)l2_pol;
     asm("ld.global.L1::no_allocate.f32 %0, [%1];"
         : "=f"(v)
@@ -6538,6 +6572,7 @@ __global__ void __launch_bounds__(256) split_qkv_batch_kernel(
 /* Transpose depth-major draft tokens [K, B] -> slot-major verify tokens [B, K] in 1 warp. */
 __global__ void __launch_bounds__(32) mtp_transpose_draft_to_verify_kernel(
     const int32_t* __restrict__ d_draft_depth_major, /* [K, B] */
+    const int32_t* __restrict__ copy_rows,          /* [B, 4] */
     int32_t* __restrict__ d_verify_slot_major,       /* [B, K] */
     uint32_t B, uint32_t K)
 {
@@ -6546,28 +6581,8 @@ __global__ void __launch_bounds__(32) mtp_transpose_draft_to_verify_kernel(
     for (uint32_t idx = threadIdx.x; idx < total; idx += blockDim.x) {
         const uint32_t b = idx / K;
         const uint32_t k = idx - b * K;
-        d_verify_slot_major[idx] = m5_pdl_ld_i32(d_draft_depth_major + k * B + b);
-    }
-    m5_pdl_launch_dependents();
-}
-
-/* Wave 13 (PlusTen-AI P168 decode.copy_shared, Apache-2.0):
- * Per-slot shared-round copy override on [B, K] verify_seq in 1 warp (0 spills).
- * Overwrites ONLY draft tokens (k >= 1) for slots flagged in copy_mask, keeping
- * anchor tokens (k == 0) and non-copy MTP slots untouched. */
-__global__ void __launch_bounds__(32) mtp_patch_shared_copy_verify_seq_kernel(
-    const int32_t* __restrict__ d_copy_slot_major, /* [B, K] */
-    int32_t* __restrict__ d_verify_slot_major,     /* [B, K] */
-    uint32_t B, uint32_t K, uint32_t copy_mask)
-{
-    m5_pdl_wait();
-    const uint32_t total = B * K;
-    for (uint32_t idx = threadIdx.x; idx < total; idx += blockDim.x) {
-        const uint32_t b = idx / K;
-        const uint32_t k = idx - b * K;
-        if (k >= 1u && (((copy_mask >> b) & 1u) != 0u)) {
-            d_verify_slot_major[idx] = d_copy_slot_major[idx];
-        }
+        const int32_t draft = m5_pdl_ld_i32(d_draft_depth_major + k * B + b);
+        d_verify_slot_major[idx] = m5_df::batch_verify_token(copy_rows + 4u * b, k, draft);
     }
     m5_pdl_launch_dependents();
 }
@@ -6642,6 +6657,14 @@ __device__ __forceinline__ void mtp_st_evict_first_128b(void* ptr, uint4 v, uint
     asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1, %2, %3, %4}, %5;"
                  :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(l2_pol) : "memory");
 #else
+#if SPARKLES_L2_SCOPED_HINT
+    if (l2_pol != 0ull) {
+        const uint32_t is_ef = (l2_pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%5") "st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1, %2, %3, %4}, policy; }"
+                     :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "r"(is_ef) : "memory");
+        return;
+    }
+#endif
     (void)l2_pol;
     asm volatile("st.global.L1::no_allocate.v4.u32 [%0], {%1, %2, %3, %4};"
                  :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
@@ -6653,6 +6676,17 @@ __device__ __forceinline__ void mtp_st_evict_first_256b(void* ptr, uint4 lo, uin
     asm volatile("st.global.L1::no_allocate.L2::cache_hint.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8}, %9;"
                  :: "l"(ptr), "r"(lo.x), "r"(lo.y), "r"(lo.z), "r"(lo.w),
                     "r"(hi.x), "r"(hi.y), "r"(hi.z), "r"(hi.w), "l"(l2_pol) : "memory");
+#elif SPARKLES_L2_SCOPED_HINT
+    if (l2_pol != 0ull) {
+        const uint32_t is_ef = (l2_pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%9") "st.global.L1::no_allocate.L2::cache_hint.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8}, policy; }"
+                     :: "l"(ptr), "r"(lo.x), "r"(lo.y), "r"(lo.z), "r"(lo.w),
+                        "r"(hi.x), "r"(hi.y), "r"(hi.z), "r"(hi.w), "r"(is_ef) : "memory");
+        return;
+    }
+    asm volatile("st.global.L1::no_allocate.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};"
+                 :: "l"(ptr), "r"(lo.x), "r"(lo.y), "r"(lo.z), "r"(lo.w),
+                    "r"(hi.x), "r"(hi.y), "r"(hi.z), "r"(hi.w) : "memory");
 #else
     uint4* dst4 = reinterpret_cast<uint4*>(ptr);
     mtp_st_evict_first_128b(dst4,     lo, l2_pol);
@@ -8816,74 +8850,6 @@ bool mtp_batch_adaptive_enabled() {
     return true;
 }
 
-float mtp_batch_cost_ratio_prior(uint32_t sp, uint32_t B, uint32_t k) {
-    /* Measured GB10 Mistral-5-Nano T(sp, B, k) / T(sp, B, 1) hardware tile-cliff ratios
-     * at T = B*(1+k) in {4, 8, 16, 24/32} (immune to GPU clock/thermal drift!).
-     * Restored W8/v1.2.0 (1603642 / c0233d4) calibration for grouped K=3 attention. */
-    static constexpr float kDenseRatio[9][4] = {
-        {0.0f, 1.00f, 1.00f, 1.00f},
-        {0.0f, 1.00f, 1.00f, 1.00f},
-        {0.0f, 1.00f, 1.26f, 1.54f}, /* B=2: T=4 -> T=6 (grouped K=3 MQA) -> T=8 */
-        {0.0f, 1.00f, 1.22f, 1.43f}, /* B=3: T=6 -> T=9 -> T=12 */
-        {0.0f, 1.00f, 1.19f, 1.37f}, /* B=4: T=8 -> T=12 (grouped K=3 MQA) -> T=16 */
-        {0.0f, 1.00f, 1.20f, 1.41f}, /* B=5 */
-        {0.0f, 1.00f, 1.23f, 1.48f}, /* B=6 */
-        {0.0f, 1.00f, 1.27f, 1.52f}, /* B=7 */
-        {0.0f, 1.00f, 1.30f, 1.57f}, /* B=8: T=16 -> T=24 (grouped K=3 MQA) -> T=32 */
-    };
-    static constexpr float kSparseRatio[9][4] = {
-        {0.0f, 1.00f, 1.00f, 1.00f},
-        {0.0f, 1.00f, 1.00f, 1.00f},
-        {0.0f, 1.00f, 1.23f, 1.51f}, /* B=2 sparse (grouped K=3 MQA) */
-        {0.0f, 1.00f, 1.24f, 1.47f}, /* B=3 sparse */
-        {0.0f, 1.00f, 1.16f, 1.42f}, /* B=4 sparse (2.0x faster K=3 MQA) */
-        {0.0f, 1.00f, 1.19f, 1.45f}, /* B=5 sparse */
-        {0.0f, 1.00f, 1.22f, 1.48f}, /* B=6 sparse */
-        {0.0f, 1.00f, 1.25f, 1.52f}, /* B=7 sparse */
-        {0.0f, 1.00f, 1.26f, 1.56f}, /* B=8 sparse (2.7x faster K=3 MQA) */
-    };
-    if (B > 8u || k == 0u || k > 3u) return 1.0f;
-    return (sp != 0u) ? kSparseRatio[B][k] : kDenseRatio[B][k];
-}
-
-void mtp_init_batch_lat_priors(M5MtpModule* mtp) {
-    if (!mtp) return;
-    /* Measured GB10 Mistral-5-Nano per-(sparse, B, kd) round latencies (ms), reflecting
-     * trunk-verify MMA/MoE tile cliffs at T = B*(1+kd) in {4, 8, 16, 24/32}. */
-    static constexpr float kDensePriors[9][4] = {
-        {0.0f,  0.0f,  0.0f,  0.0f},
-        {0.0f,  0.0f,  0.0f,  0.0f},
-        {0.0f, 21.5f, 28.5f, 33.1f}, /* B=2: T=4 vs 6 vs 8 */
-        {0.0f, 27.0f, 34.5f, 38.5f}, /* B=3: T=6 vs 9 vs 12 */
-        {0.0f, 30.0f, 37.3f, 41.1f}, /* B=4: T=8 vs 12 vs 16 */
-        {0.0f, 34.0f, 41.5f, 48.0f}, /* B=5: T=10 vs 15 vs 20 */
-        {0.0f, 36.5f, 46.5f, 54.0f}, /* B=6: T=12 vs 18 vs 24 */
-        {0.0f, 39.5f, 52.5f, 60.0f}, /* B=7: T=14 vs 21 vs 28 */
-        {0.0f, 42.0f, 58.5f, 66.0f}, /* B=8: T=16 vs 24 vs 32 */
-    };
-    static constexpr float kSparsePriors[9][4] = {
-        {0.0f,  0.0f,  0.0f,  0.0f},
-        {0.0f,  0.0f,  0.0f,  0.0f},
-        {0.0f, 24.4f, 31.8f, 36.9f}, /* B=2 sparse */
-        {0.0f, 29.0f, 38.1f, 42.7f}, /* B=3 sparse */
-        {0.0f, 36.4f, 43.8f, 51.6f}, /* B=4 sparse */
-        {0.0f, 40.0f, 48.5f, 57.0f}, /* B=5 sparse */
-        {0.0f, 43.5f, 53.5f, 63.0f}, /* B=6 sparse */
-        {0.0f, 47.0f, 59.5f, 70.0f}, /* B=7 sparse */
-        {0.0f, 50.5f, 66.0f, 76.5f}, /* B=8 sparse */
-    };
-    for (uint32_t b = 0u; b <= 8u; ++b) {
-        mtp->batch_probe_cd[0][b] = 8u;
-        mtp->batch_probe_cd[1][b] = 8u;
-        for (uint32_t k = 0u; k < 4u; ++k) {
-            mtp->batch_lat_ms[0][b][k] = kDensePriors[b][k];
-            mtp->batch_lat_ms[1][b][k] = kSparsePriors[b][k];
-            mtp->batch_lat_n[0][b][k]  = 0u;
-            mtp->batch_lat_n[1][b][k]  = 0u;
-        }
-    }
-}
-
 /* Wave 17A: Split 196K / 65K Q2 MTP Draft Head runtime toggles (default ON when eng->q2_lm_head is active).
  * Set SPARKLES_M5_MTP_Q2_DRAFT=0 to disable for clean A/B ablation against NVFP4 / exact 64K draft head. */
 bool mtp_q2_draft_enabled() {
@@ -10390,7 +10356,7 @@ void enqueue_mtp_batch_draft_graph_body(M5MtpModule* mtp, M5Engine* eng,
         }
     }
     m5_launch_pdl(mtp_transpose_draft_to_verify_kernel, dim3(1u), dim3(32u), 0, st,
-        mtp->d_batch_draft_toks, mtp->d_batch_verify_seq, B, 1u + kd);
+        mtp->d_batch_draft_toks, mtp->d_batch_copy_seq, mtp->d_batch_verify_seq, B, 1u + kd);
 }
 
 bool ensure_mtp_batch_draft_graph(M5Engine* eng, M5MtpModule* mtp,
@@ -10547,6 +10513,45 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
     }
     const uint32_t sp_bucket = (use_indexer && (max_base_rel_est + 1u > mtp->idx_topk)) ? 1u : 0u;
 
+    /* Classify sampling params across all B slots */
+    M5SamplingParams sp_arr[M5MtpModule::MAX_BATCH_SPEC]{};
+    bool all_greedy_no_pres  = true;
+    bool all_fast_stoch_ok   = true;
+    for (uint32_t b = 0u; b < B; ++b) {
+        sp_arr[b] = sampling_params ? sampling_params[b] : M5SamplingParams{};
+        const bool is_g = (sp_arr[b].temperature <= 0.0f || sp_arr[b].top_k == 1u);
+        if (!is_g || sp_arr[b].presence_penalty != 0.0f) {
+            all_greedy_no_pres = false;
+        }
+        const bool fast_s = (sp_arr[b].presence_penalty == 0.0f);
+        if (!fast_s) {
+            all_fast_stoch_ok = false;
+        }
+    }
+    const bool suffix_enabled = eng->suffix_runtime_enabled();
+    static const bool copy_shared_enabled = []() -> bool {
+        const char* env = std::getenv("SPARKLES_M5_COPY_SHARED");
+        if (!env || env[0] == '\0') return true;
+        return std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0 &&
+               std::strcmp(env, "FALSE") != 0 && std::strcmp(env, "off") != 0;
+    }();
+    const bool can_copy = suffix_enabled && all_greedy_no_pres;
+    // Probe once at the widest useful depth. Reuse this slot's match after all clamps.
+    M5ConsensusSuffixMatch sm[M5MtpModule::MAX_BATCH_SPEC]{};
+    uint32_t copy_len[M5MtpModule::MAX_BATCH_SPEC]{};
+    uint32_t max_acc_slot[M5MtpModule::MAX_BATCH_SPEC]{};
+    for (uint32_t b = 0; b < B; ++b) {
+        const uint32_t me = max_emit_per_slot ? max_emit_per_slot[b] : (1u + b_max_kd);
+        if (!me) return false;
+        const uint32_t limit = std::min(b_max_kd, me - 1u);
+        max_acc_slot[b] = limit;
+        if (suffix_enabled) eng->observe_slot_suffix_cur(slot_ids[b], pre_pos[b], input_tokens[b]);
+        if (!can_copy || !limit) continue;
+        sm[b] = eng->lookup_slot_suffix(slot_ids[b], nullptr, 0, int(limit), limit > 1u);
+        if (copy_shared_enabled)
+            copy_len[b] = m5_df::copy_shared_length(sm[b].count, limit, sm[b].match_len, sm[b].n_ties);
+    }
+
     /* Wave 22B: M5-Native Hardware-Cliff-Aware Batched Adaptive kd Controller.
      * In server mode (max_emit_per_slot == nullptr) or req_kd == 0 when adaptive is ON,
      * maximizes exact expected batch tok/ms using per-slot conditional survival EMAs
@@ -10558,10 +10563,7 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         mtp->adaptive && (b_max_kd > 1u) && mtp_batch_adaptive_enabled() &&
         (req_kd == 0u || max_emit_per_slot == nullptr);
     if (use_m5_batch_adaptive) {
-        float s1_arr[M5MtpModule::MAX_BATCH_SPEC]{};
-        float c2_arr[M5MtpModule::MAX_BATCH_SPEC]{};
-        float c3_arr[M5MtpModule::MAX_BATCH_SPEC]{};
-        float s1_sum = 0.0f, c2_sum = 0.0f;
+        m5_df::BatchYield yield;
         for (uint32_t b = 0u; b < B; ++b) {
             const uint32_t s = slot_ids[b];
             const float s1 = (s < mtp->batch_s1_den.size() && mtp->batch_s1_den[s] > 1e-4f)
@@ -10570,14 +10572,10 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                                  ? (mtp->batch_c2_num[s] / mtp->batch_c2_den[s]) : 0.44f;
             const float c3 = (s < mtp->batch_c3_den.size() && mtp->batch_c3_den[s] > 1e-4f)
                                  ? (mtp->batch_c3_num[s] / mtp->batch_c3_den[s]) : 0.35f;
-            s1_arr[b] = s1;
-            c2_arr[b] = c2;
-            c3_arr[b] = c3;
-            s1_sum += s1;
-            c2_sum += c2;
+            yield.add(s1, c2, c3, copy_len[b], max_acc_slot[b]);
         }
-        const float s1_mean = s1_sum / (float)B;
-        const float c2_mean = c2_sum / (float)B;
+        const float s1_mean = yield.s1_sum / float(B);
+        const float c2_mean = yield.c2_sum / float(B);
 
         if (B >= 5u && s1_mean < 0.22f) {
             if ((++mtp->ar_probe_cnt & 7u) != 0u) {
@@ -10585,37 +10583,14 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
             }
             kd = 1u;
         } else {
-            uint32_t best_k    = 1u;
-            float    best_rate = -1.0f;
-            const float lat1 = std::max(mtp->batch_lat_ms[sp_bucket][B][1], 1.0f);
-            const bool  has_lat1 = (mtp->batch_lat_n[sp_bucket][B][1] >= 4u);
-            auto eff_cost_ratio = [&](uint32_t k) -> float {
-                if (k <= 1u) return 1.0f;
-                const float r_prior = mtp_batch_cost_ratio_prior(sp_bucket, B, k);
-                if (has_lat1 && mtp->batch_lat_n[sp_bucket][B][k] >= 4u) {
-                    const float r_meas = mtp->batch_lat_ms[sp_bucket][B][k] / lat1;
-                    return std::min(std::max(r_meas, r_prior * 0.80f), r_prior * 1.15f);
-                }
-                return r_prior;
-            };
-            for (uint32_t k = 1u; k <= b_max_kd; ++k) {
-                float e_toks = 0.0f;
-                for (uint32_t b = 0u; b < B; ++b) {
-                    const float s1 = s1_arr[b];
-                    const float c2 = c2_arr[b];
-                    const float c3 = c3_arr[b];
-                    float eb = 1.0f + s1;
-                    if (k >= 2u) eb += s1 * c2;
-                    if (k >= 3u) eb += s1 * c2 * c3;
-                    e_toks += eb;
-                }
-                const float rate = e_toks / eff_cost_ratio(k);
-                const float req_margin = (k > best_k) ? 1.03f : 1.0f;
-                if (best_rate < 0.0f || rate > best_rate * req_margin) {
-                    best_rate = rate;
-                    best_k    = k;
-                }
+            float ratios[4] = {0.f, 1.f};
+            for (uint32_t k = 2; k <= b_max_kd; ++k) {
+                const float prior = m5_df::mtp_batch_cost_ratio_prior(
+                    sp_bucket, B, k, eng->opts.dense_mode == M5_DENSE_BF16);
+                ratios[k] = m5_df::batch_cost_ratio(prior, mtp->batch_lat_ms[sp_bucket][B],
+                                                     mtp->batch_lat_n[sp_bucket][B], k);
             }
+            uint32_t best_k = yield.best_depth(b_max_kd, ratios);
             /* Upper-bound-gated upward probe: ONLY probes kd+1 when even optimistic recursive
              * continuation (c2 <= 0.85*s1, c3 <= 0.85*c2) can beat the physical M=8/16/32 cliff! */
             uint32_t& cd = mtp->batch_probe_cd[sp_bucket][B];
@@ -10624,13 +10599,13 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                 if (best_k == 1u) {
                     const float c2_ub = 0.85f * s1_mean;
                     const float gain_ub = (1.0f + s1_mean + s1_mean * c2_ub) / (1.0f + s1_mean);
-                    can_beat_cliff = (s1_mean >= 0.82f) && (gain_ub > eff_cost_ratio(2u) * 1.03f);
+                    can_beat_cliff = (s1_mean >= 0.82f) && (gain_ub > ratios[2] * 1.03f);
                 } else {
                     const float c3_ub = 0.85f * c2_mean;
                     const float e2 = 1.0f + s1_mean * (1.0f + c2_mean);
                     const float e3_ub = e2 + s1_mean * c2_mean * c3_ub;
                     can_beat_cliff = (s1_mean >= 0.86f && c2_mean >= 0.78f) &&
-                                     ((e3_ub / e2) > (eff_cost_ratio(3u) / eff_cost_ratio(2u)) * 1.03f);
+                                     ((e3_ub / e2) > (ratios[3] / ratios[2]) * 1.03f);
                 }
                 if (can_beat_cliff) {
                     if (cd == 0u) {
@@ -10666,19 +10641,8 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         }
     }
 
-    uint32_t max_acc_slot[M5MtpModule::MAX_BATCH_SPEC]{};
-    uint32_t max_needed_kd = 0u;
-    for (uint32_t b = 0u; b < B; ++b) {
-        const uint32_t me = max_emit_per_slot ? max_emit_per_slot[b] : (1u + kd);
-        if (me == 0u) return false;
-        max_acc_slot[b] = std::min(kd, me - 1u);
-        if (max_acc_slot[b] > max_needed_kd) max_needed_kd = max_acc_slot[b];
-    }
-    kd = std::min(kd, max_needed_kd);
+    kd = std::min(kd, *std::max_element(max_acc_slot, max_acc_slot + B));
     if (kd == 0u) return fallback_ar();
-    for (uint32_t b = 0u; b < B; ++b) {
-        if (max_acc_slot[b] > kd) max_acc_slot[b] = kd;
-    }
 
     cudaStream_t st = eng->stream;
     const uint32_t H = mtp->hidden_size;
@@ -10716,8 +10680,13 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         }
     }
     if (kd == 0u) return fallback_ar();
+    bool used_batch_suffix = can_copy;
     for (uint32_t b = 0u; b < B; ++b) {
-        if (max_acc_slot[b] > kd) max_acc_slot[b] = kd;
+        const uint32_t need = std::min(kd, max_acc_slot[b]);
+        max_acc_slot[b] = need;
+        copy_len[b] = std::min(copy_len[b], need);
+        if (sm[b].count < int(need) || (need == 1 && sm[b].match_len < 4 && sm[b].n_ties < 2))
+            used_batch_suffix = false;
         const uint32_t s = slot_ids[b];
         draft_lanes[b] = mtp_acquire_slot_lane(mtp, s);
         const uint32_t map_end = std::min(draft_base_rel[b] + kd + 1u, mtp->max_ctx);
@@ -10728,24 +10697,11 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         if (rl > max_rel_len) max_rel_len = rl;
     }
 
-    /* Classify sampling params across all B slots */
-    M5SamplingParams sp_arr[M5MtpModule::MAX_BATCH_SPEC]{};
-    bool all_greedy_no_pres  = true;
-    bool all_fast_stoch_ok   = true;
     for (uint32_t b = 0u; b < B; ++b) {
-        sp_arr[b] = sampling_params ? sampling_params[b] : M5SamplingParams{};
         const uint32_t s = slot_ids[b];
         if (eng->d_seen_mask && eng->seen_mask_words > 0u && sp_arr[b].presence_reset) {
             cudaMemsetAsync(eng->d_seen_mask + (size_t)s * eng->seen_mask_words, 0,
                             eng->seen_mask_words * sizeof(uint32_t), st);
-        }
-        const bool is_g = (sp_arr[b].temperature <= 0.0f || sp_arr[b].top_k == 1u);
-        if (!is_g || sp_arr[b].presence_penalty != 0.0f) {
-            all_greedy_no_pres = false;
-        }
-        const bool fast_s = (sp_arr[b].presence_penalty == 0.0f);
-        if (!fast_s) {
-            all_fast_stoch_ok = false;
         }
     }
     const bool has_fast_stoch_bufs =
@@ -10764,7 +10720,8 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
 
     const bool use_sparse_draft = (use_indexer && (max_rel_len > mtp->idx_topk));
 
-    /* Wave 22B: Upload ALL pre-draft metadata (lanes, rel_pos, slot_ids, initial tokens) in ONE H2D DMA! */
+    // Refresh every row, including misses and stochastic waves, before graph replay.
+    std::fill_n(mtp->h_batch_copy_seq, 4u * M5MtpModule::MAX_BATCH_SPEC, 0);
     for (uint32_t b = 0u; b < M5MtpModule::MAX_BATCH_SPEC; ++b) {
         mtp->h_batch_meta[b]                               = (b < B) ? draft_lanes[b]    : 0u;
         mtp->h_batch_meta[M5MtpModule::MAX_BATCH_SPEC + b] = (b < B) ? draft_base_rel[b] : 0u;
@@ -10772,99 +10729,19 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
     for (uint32_t b = 0u; b < B; ++b) {
         mtp->h_batch_slot_ids[b]   = slot_ids[b];
         mtp->h_batch_draft_toks[b] = input_tokens[b];
+        int32_t* row = mtp->h_batch_copy_seq + 4u * b;
+        row[0] = int32_t(copy_len[b]);
+        std::copy_n(sm[b].tokens, copy_len[b], row + 1);
     }
-    cudaMemcpyAsync(mtp->d_batch_pre_pack, mtp->h_batch_pre_pack,
-                    (size_t)(3u * M5MtpModule::MAX_BATCH_SPEC + B) * sizeof(uint32_t),
-                    cudaMemcpyHostToDevice, st);
+    if (cudaMemcpyAsync(mtp->d_batch_pre_pack, mtp->h_batch_pre_pack,
+                        (size_t)(7u * M5MtpModule::MAX_BATCH_SPEC + B) * sizeof(uint32_t),
+                        cudaMemcpyHostToDevice, st) != cudaSuccess) return false;
 
     const uint32_t actual_kd = kd;
     const uint32_t K         = 1u + actual_kd;
     const bool graph_ok = eng->opts.use_cuda_graph && (actual_kd >= 1u && actual_kd <= 3u);
 
-    /* 0. Wave 16B Tier-2 + Wave 13 PlusTen-AI P168 decode.copy_shared:
-     *    - Full bypass when ALL B slots hit unanimous ConsensusSuffix (skips batched MTP draft!)
-     *    - Shared-round per-slot copy override when a strict subset of slots hit high-confidence
-     *      unanimous ConsensusSuffix (strictly per-slot isolated, 0 cross-user leakage, <2 us patch). */
-    const bool suffix_enabled = eng->suffix_runtime_enabled();
-    static const bool copy_shared_enabled = []() -> bool {
-        const char* env = std::getenv("SPARKLES_M5_COPY_SHARED");
-        if (!env || env[0] == '\0') return true;
-        return std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0 &&
-               std::strcmp(env, "FALSE") != 0 && std::strcmp(env, "off") != 0;
-    }();
-    if (suffix_enabled) {
-        for (uint32_t b = 0u; b < B; ++b) {
-            eng->observe_slot_suffix_cur(slot_ids[b], pre_pos[b], input_tokens[b]);
-        }
-    }
-    bool     used_batch_suffix = false;
-    uint32_t copy_slot_mask    = 0u;
-    if (suffix_enabled && all_greedy_no_pres &&
-        mtp->d_ar_toks && mtp->d_ar_slots && mtp->d_ar_lanes && mtp->d_ar_rel_pos) {
-        M5ConsensusSuffixMatch sm[M5MtpModule::MAX_BATCH_SPEC]{};
-        bool all_hit = true;
-        for (uint32_t b = 0u; b < B; ++b) {
-            const uint32_t need = max_acc_slot[b];
-            if (need == 0u) continue;
-            sm[b] = eng->lookup_slot_suffix(slot_ids[b], nullptr, 0, (int)need, /*allow_2gram=*/(need > 1u));
-            const bool slot_hit =
-                (sm[b].count >= (int)need) &&
-                !(need == 1u && sm[b].match_len < 4 && sm[b].n_ties < 2);
-            if (!slot_hit) {
-                all_hit = false;
-            } else if (copy_shared_enabled &&
-                       m5_df::copy_shared_slot_eligible(sm[b].count, (int)need, sm[b].match_len, sm[b].n_ties)) {
-                copy_slot_mask |= (1u << b);
-            }
-        }
-        if (all_hit) {
-            copy_slot_mask = 0u;
-            for (uint32_t b = 0u; b < B; ++b) {
-                int32_t* dst = mtp->h_batch_verify_seq + (size_t)b * K;
-                dst[0] = input_tokens[b];
-                for (uint32_t d = 0u; d < actual_kd; ++d) {
-                    dst[1u + d] = (d < (uint32_t)sm[b].count) ? sm[b].tokens[d] : input_tokens[b];
-                }
-            }
-            cudaMemcpyAsync(mtp->d_batch_verify_seq, mtp->h_batch_verify_seq,
-                            (size_t)(B * K) * sizeof(int32_t), cudaMemcpyHostToDevice, st);
-            used_batch_suffix = true;
-        } else if (copy_slot_mask != 0u && mtp->d_batch_copy_seq && mtp->h_batch_copy_seq) {
-            for (uint32_t b = 0u; b < B; ++b) {
-                int32_t* dst = mtp->h_batch_copy_seq + (size_t)b * K;
-                dst[0] = input_tokens[b];
-                if (((copy_slot_mask >> b) & 1u) != 0u) {
-                    for (uint32_t d = 0u; d < actual_kd; ++d) {
-                        dst[1u + d] = (d < (uint32_t)sm[b].count) ? sm[b].tokens[d] : input_tokens[b];
-                    }
-                }
-            }
-            cudaMemcpyAsync(mtp->d_batch_copy_seq, mtp->h_batch_copy_seq,
-                            (size_t)(B * K) * sizeof(int32_t), cudaMemcpyHostToDevice, st);
-        } else {
-            copy_slot_mask = 0u;
-        }
-    }
-
-    /* 1. Batched MTP Draft (kd steps, reading MTP weights ONCE across all B slots!) */
-    if (used_batch_suffix) {
-        /* Skipped batched MTP draft graph (~3.8-5.0 ms saved); verify_seq already staged on GPU! */
-    } else if (all_greedy_no_pres && graph_ok &&
-               ensure_mtp_batch_draft_graph(eng, mtp, B, actual_kd, use_sparse_draft, false)) {
-        const int gm = use_sparse_draft ? 1 : 0;
-        if (cudaGraphLaunch(mtp->batch_draft_graphs[gm][B][actual_kd].exec, st) != cudaSuccess) {
-            return false;
-        }
-        if (copy_slot_mask != 0u) {
-            m5_launch_pdl(mtp_patch_shared_copy_verify_seq_kernel, dim3(1u), dim3(32u), 0, st,
-                mtp->d_batch_copy_seq, mtp->d_batch_verify_seq, B, K, copy_slot_mask);
-        }
-        /* Pipeline async D2H of verify_seq [B * K] with Trunk Verify Graph (ZERO mid-cycle sync!) */
-        cudaMemcpyAsync(mtp->h_batch_verify_seq, mtp->d_batch_verify_seq,
-                        (size_t)(B * K) * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
-    } else if (use_fast_batch_stoch && graph_ok &&
-               ensure_mtp_batch_draft_graph(eng, mtp, B, actual_kd, use_sparse_draft, true)) {
-        const int gm = use_sparse_draft ? 1 : 0;
+    if (!all_greedy_no_pres) {
         for (uint32_t d = 0u; d < actual_kd; ++d) {
             for (uint32_t b = 0u; b < B; ++b) {
                 M5SamplingParams spd = sp_arr[b];
@@ -10875,6 +10752,29 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         }
         cudaMemcpyAsync(mtp->d_batch_draft_sps, mtp->h_batch_draft_sps,
                         (size_t)(actual_kd * B) * sizeof(M5SamplingParams), cudaMemcpyHostToDevice, st);
+    }
+    if (used_batch_suffix) {
+        for (uint32_t b = 0; b < B; ++b) {
+            int32_t* dst = mtp->h_batch_verify_seq + b * K;
+            dst[0] = input_tokens[b];
+            std::copy_n(sm[b].tokens, max_acc_slot[b], dst + 1);
+            std::fill(dst + 1 + max_acc_slot[b], dst + K, input_tokens[b]);
+        }
+        if (cudaMemcpyAsync(mtp->d_batch_verify_seq, mtp->h_batch_verify_seq,
+                            (size_t)(B * K) * sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess)
+            return false;
+    } else if (all_greedy_no_pres && graph_ok &&
+               ensure_mtp_batch_draft_graph(eng, mtp, B, actual_kd, use_sparse_draft, false)) {
+        const int gm = use_sparse_draft ? 1 : 0;
+        if (cudaGraphLaunch(mtp->batch_draft_graphs[gm][B][actual_kd].exec, st) != cudaSuccess) {
+            return false;
+        }
+        /* Pipeline async D2H of verify_seq [B * K] with Trunk Verify Graph (ZERO mid-cycle sync!) */
+        cudaMemcpyAsync(mtp->h_batch_verify_seq, mtp->d_batch_verify_seq,
+                        (size_t)(B * K) * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+    } else if (use_fast_batch_stoch && graph_ok &&
+               ensure_mtp_batch_draft_graph(eng, mtp, B, actual_kd, use_sparse_draft, true)) {
+        const int gm = use_sparse_draft ? 1 : 0;
         if (cudaGraphLaunch(mtp->batch_stoch_draft_graphs[gm][B][actual_kd].exec, st) != cudaSuccess) {
             return false;
         }
@@ -10891,16 +10791,6 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                                 eng->seen_mask_words * sizeof(uint32_t), cudaMemcpyDeviceToDevice, st);
             }
         }
-        for (uint32_t d = 0u; d < actual_kd; ++d) {
-            for (uint32_t b = 0u; b < B; ++b) {
-                M5SamplingParams spd = sp_arr[b];
-                spd.presence_reset = false;
-                spd.counter        = sp_arr[b].counter + d;
-                mtp->h_batch_draft_sps[d * B + b] = spd;
-            }
-        }
-        cudaMemcpyAsync(mtp->d_batch_draft_sps, mtp->h_batch_draft_sps,
-                        (size_t)(actual_kd * B) * sizeof(M5SamplingParams), cudaMemcpyHostToDevice, st);
 
         for (uint32_t d = 0u; d < actual_kd; ++d) {
             const int32_t* d_tok_in = mtp->d_batch_draft_toks + d * B;
@@ -10916,7 +10806,7 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                 all_greedy_no_pres ? (mtp->d_batch_draft_toks + (d + 1u) * B) : nullptr);
 
             if (all_greedy_no_pres) {
-                /* Fused NVFP4 online argmax (or fallback launch_sample_tokens) already emitted draft tokens. */
+                /* The greedy head has already emitted the draft tokens. */
             } else if (use_fast_batch_stoch) {
                 const M5SamplingParams* d_sp_d = mtp->d_batch_draft_sps + d * B;
                 m5_launch_pdl(mtp_row_max_p1_kernel, dim3(M5MtpModule::STOCH_GRID, B), dim3(256u), 0, st,
@@ -10970,11 +10860,7 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
             }
         }
         m5_launch_pdl(mtp_transpose_draft_to_verify_kernel, dim3(1u), dim3(32u), 0, st,
-            mtp->d_batch_draft_toks, mtp->d_batch_verify_seq, B, K);
-        if (copy_slot_mask != 0u) {
-            m5_launch_pdl(mtp_patch_shared_copy_verify_seq_kernel, dim3(1u), dim3(32u), 0, st,
-                mtp->d_batch_copy_seq, mtp->d_batch_verify_seq, B, K, copy_slot_mask);
-        }
+            mtp->d_batch_draft_toks, mtp->d_batch_copy_seq, mtp->d_batch_verify_seq, B, K);
         if (!use_fast_batch_stoch) {
             cudaMemcpyAsync(mtp->h_batch_verify_seq, mtp->d_batch_verify_seq,
                             (size_t)(B * K) * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
@@ -11306,53 +11192,38 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         const uint32_t s   = slot_ids[b];
         const uint32_t lim = max_acc_slot[b];
         const int32_t* out_b = out_tokens_stride8 + (size_t)b * 8u;
-        const bool slot_is_copy = used_batch_suffix || (((copy_slot_mask >> b) & 1u) != 0u);
         if (suffix_enabled) {
             eng->observe_slot_suffix_emitted(s, pre_pos[b], out_b, out_counts[b]);
         }
-        uint32_t eff_acc = n_acc[b];
-        if (eos_truncated[b]) {
-            const uint32_t eval_d = std::min(eos_trunc_idx[b] + 1u, lim);
-            total_d += eval_d;
-            total_a += eval_d;
-            eff_acc  = eval_d;
-            if (!used_batch_suffix && slot_is_copy) {
-                copy_shared_d += eval_d;
-                copy_shared_a += eval_d;
-            }
-            if (!slot_is_copy && eval_d > 0u) {
-                mtp->acc_num_ema[s] = 0.75f * mtp->acc_num_ema[s] + 0.25f * (float)eval_d;
-                mtp->acc_den_ema[s] = 0.75f * mtp->acc_den_ema[s] + 0.25f * (float)eval_d;
-            }
-        } else {
-            total_d += lim;
-            total_a += n_acc[b];
-            if (!used_batch_suffix && slot_is_copy) {
-                copy_shared_d += lim;
-                copy_shared_a += n_acc[b];
-            }
-            if (!slot_is_copy && lim > 0u) {
-                const float trials = (float)std::min(n_acc[b] + 1u, lim);
-                mtp->acc_num_ema[s] = 0.75f * mtp->acc_num_ema[s] + 0.25f * (float)n_acc[b];
-                mtp->acc_den_ema[s] = 0.75f * mtp->acc_den_ema[s] + 0.25f * trials;
-            }
-        }
+        const uint32_t evaluated = eos_truncated[b] ? std::min(eos_trunc_idx[b] + 1u, lim) : lim;
+        const uint32_t eff_acc = eos_truncated[b] ? evaluated : n_acc[b];
+        total_d += evaluated;
+        total_a += eff_acc;
+        if (used_batch_suffix) continue;
+        const uint32_t copied = std::min(copy_len[b], evaluated);
+        copy_shared_d += copied;
+        copy_shared_a += std::min(copied, eff_acc);
+        // A rejected prefix censors the entire MTP tail. Count only reached MTP trials.
+        if (eff_acc < copied || copied == evaluated) continue;
+        const uint32_t trials = std::min(eff_acc + 1u, evaluated) - copied;
+        mtp->acc_num_ema[s] = 0.75f * mtp->acc_num_ema[s] + 0.25f * float(eff_acc - copied);
+        mtp->acc_den_ema[s] = 0.75f * mtp->acc_den_ema[s] + 0.25f * float(trials);
         /* Wave 23B: Warm-seed solo-tail B==1 round counter from batched rounds so staggered
          * B=4 -> B=1 handoff immediately unlocks adaptive deep kd=5/7 without 10-round warmup! */
-        if (!slot_is_copy && s < mtp->b1_spec_rounds.size()) {
+        if (s < mtp->b1_spec_rounds.size()) {
             mtp->b1_spec_rounds[s] += 1u;
         }
         /* Wave 22B: Update exact per-slot conditional survival EMAs (s1, c2, c3). */
-        if (!slot_is_copy && s < mtp->batch_s1_den.size()) {
-            if (lim >= 1u) {
+        if (s < mtp->batch_s1_den.size()) {
+            if (copied == 0u) {
                 mtp->batch_s1_num[s] = 0.80f * mtp->batch_s1_num[s] + 0.20f * ((eff_acc >= 1u) ? 1.0f : 0.0f);
                 mtp->batch_s1_den[s] = 0.80f * mtp->batch_s1_den[s] + 0.20f;
             }
-            if (lim >= 2u && eff_acc >= 1u) {
+            if (copied < 2u && evaluated >= 2u && eff_acc >= 1u) {
                 mtp->batch_c2_num[s] = 0.80f * mtp->batch_c2_num[s] + 0.20f * ((eff_acc >= 2u) ? 1.0f : 0.0f);
                 mtp->batch_c2_den[s] = 0.80f * mtp->batch_c2_den[s] + 0.20f;
             }
-            if (lim >= 3u && eff_acc >= 2u) {
+            if (evaluated >= 3u && eff_acc >= 2u) {
                 mtp->batch_c3_num[s] = 0.80f * mtp->batch_c3_num[s] + 0.20f * ((eff_acc >= 3u) ? 1.0f : 0.0f);
                 mtp->batch_c3_den[s] = 0.80f * mtp->batch_c3_den[s] + 0.20f;
             }
@@ -11362,7 +11233,7 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         mtp->suf_batch_cycles.fetch_add(1ull, std::memory_order_relaxed);
         mtp->suf_batch_drafted.fetch_add(total_d, std::memory_order_relaxed);
         mtp->suf_batch_accepted.fetch_add(total_a, std::memory_order_relaxed);
-    } else if (copy_slot_mask != 0u) {
+    } else if (copy_shared_d != 0u) {
         mtp->suf_batch_cycles.fetch_add(1ull, std::memory_order_relaxed);
         mtp->suf_batch_drafted.fetch_add(copy_shared_d, std::memory_order_relaxed);
         mtp->suf_batch_accepted.fetch_add(copy_shared_a, std::memory_order_relaxed);
@@ -11422,7 +11293,7 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         const float tot_ms = dv_ms + est_commit_ms;
         if (tot_ms >= 5.0f && tot_ms <= 200.0f) {
             uint32_t& cnt = mtp->batch_lat_n[sp_act][B][actual_kd];
-            const float alpha = (cnt < 4u) ? 0.25f : 0.12f;
+            const float alpha = cnt < 4u ? 1.f / float(cnt + 1u) : 0.12f;
             mtp->batch_lat_ms[sp_act][B][actual_kd] =
                 (1.0f - alpha) * mtp->batch_lat_ms[sp_act][B][actual_kd] + alpha * tot_ms;
             if (cnt < 1000000u) ++cnt;
@@ -11444,39 +11315,11 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
     /* When used_batch_suffix skipped batched MTP draft d=0, ingest (slot_hidden[s], input_tokens[b])
      * at draft_base_rel[b] BEFORE step 6 overwrites slot_hidden so MTP KV stays 100% contiguous! */
     if (used_batch_suffix) {
-        std::vector<int32_t>  fb_toks;
-        std::vector<uint32_t> fb_slots, fb_lanes, fb_rels;
-        int32_t*  h_t = mtp->h_ar_toks;
-        uint32_t* h_s = mtp->h_ar_slots;
-        uint32_t* h_l = mtp->h_ar_lanes;
-        uint32_t* h_r = mtp->h_ar_rel_pos;
-        const bool pinned_ar = (h_t && h_s && h_l && h_r);
-        if (!pinned_ar) {
-            fb_toks.resize(B); fb_slots.resize(B); fb_lanes.resize(B); fb_rels.resize(B);
-            h_t = fb_toks.data(); h_s = fb_slots.data(); h_l = fb_lanes.data(); h_r = fb_rels.data();
-        }
-        uint32_t M0 = 0u;
-        for (uint32_t b = 0u; b < B; ++b) {
-            if (draft_base_rel[b] < mtp->max_ctx) {
-                h_t[M0] = input_tokens[b];
-                h_s[M0] = slot_ids[b];
-                h_l[M0] = draft_lanes[b];
-                h_r[M0] = draft_base_rel[b];
-                ++M0;
-            }
-        }
-        if (M0 > 0u) {
-            cudaMemcpyAsync(mtp->d_ar_toks,    h_t, M0 * sizeof(int32_t),  cudaMemcpyHostToDevice, st);
-            cudaMemcpyAsync(mtp->d_ar_slots,   h_s, M0 * sizeof(uint32_t), cudaMemcpyHostToDevice, st);
-            cudaMemcpyAsync(mtp->d_ar_lanes,   h_l, M0 * sizeof(uint32_t), cudaMemcpyHostToDevice, st);
-            cudaMemcpyAsync(mtp->d_ar_rel_pos, h_r, M0 * sizeof(uint32_t), cudaMemcpyHostToDevice, st);
-            mtp_project_and_write_kv_batch(
-                eng, mtp, M0,
-                mtp->d_ar_toks, 0u,
-                nullptr, mtp->slot_hidden, mtp->d_ar_slots,
-                mtp->d_ar_lanes, mtp->d_ar_rel_pos,
-                0u, 0u, st);
-        }
+        // The pre-draft upload already contains all four arrays and no draft ran to modify them.
+        mtp_project_and_write_kv_batch(
+            eng, mtp, B, mtp->d_batch_draft_toks, 0u,
+            nullptr, mtp->slot_hidden, mtp->d_batch_slot_ids,
+            mtp->d_batch_meta, mtp->d_batch_meta + MB, 0u, 0u, st);
     }
     if (M_ref > 0u) {
         mtp_project_and_write_kv_batch(
@@ -11887,6 +11730,7 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
     bool dmtp_ran                 = false;
     M5DmtpMode active_dmtp_mode   = M5_DMTP_OFF;
     auto* dmtp_gate = use_df && is_greedy && req_kd == 0u ? m5_df_dmtp_gate(eng) : nullptr;
+    const bool sparse_ctx = eng->cfg.index_topk && !eng->opts.disable_sdsa && pre_pos > eng->cfg.index_topk;
     const bool pre_probing = arbiter && arbiter->is_probing();
     float dmtp_gain               = 0.f;
     uint32_t draft_lane           = 0u;
@@ -11926,14 +11770,12 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         //   - For greedy depths 2..7 with joint head ready, Astra's body-only MTP-1 graph stops
         //     after KV write + final norm and shares DFlash-2's 262K Q2 sweep (0 extra Q2 scan!).
         //   - A one-token tail has no descendant to seed; run a real DF2 proposal at kd == 1.
-        const bool is_sparse_ctx_pre = (eng->cfg.index_topk > 0u && !eng->opts.disable_sdsa &&
-                                        pre_pos > eng->cfg.index_topk);
         const M5DmtpMode cfg_dmtp = m5_df_dmtp_mode(eng);
         const bool auto_dmtp = !m5_df_dmtp_explicit(eng);
         const bool want_dmtp = kd >= 2u && (cfg_dmtp != M5_DMTP_OFF) && allow_mtp && (pre_pos > 0u) &&
                                mtp->ready && (sp_in.presence_penalty == 0.0f) &&
                                (is_greedy || is_fast_gpu_stoch) &&
-                               m5_df::seed_cycle(auto_dmtp, is_sparse_ctx_pre, pre_probing, is_greedy) &&
+                               m5_df::seed_cycle(auto_dmtp, sparse_ctx, pre_probing, is_greedy) &&
                                (!dmtp_gate || dmtp_gate->want());
         const bool joint = want_dmtp && is_greedy && kd <= 7u && m5_df_joint_head(eng);
         bool stoch_sps_uploaded = false;
@@ -13082,19 +12924,19 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
     // Checkpoints are indexed physically. Session and MTP cursors count
     // only the contiguous logical inputs, never padding or rejected siblings.
     mtp->slot_pos[sess] = pre_pos + stage_base + accepted_in_len;
-    const bool is_sparse_ctx_obs = (eng->cfg.index_topk > 0u && !eng->opts.disable_sdsa &&
-                                    pre_pos > eng->cfg.index_topk);
+    const uint64_t dt_ns = df_depth
+        ? (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now() - df_started).count()
+        : 0ull;
+    const float dt_ms = float(double(dt_ns) * 1.e-6);
+    const bool complete_df = !eos_truncated && (tree || actual_kd == df_depth);
     if (use_df) {
         m5_df_observe(eng, sess, df_proposed, df_accepted, tree, path.alternate,
                       out_count ? out_tokens[0] : -1);
         if (dmtp_ran) m5_df_note_dmtp_cycle(eng, dmtp_agree, dmtp_mtp_win, dmtp_df2_win);
     }
-    const uint64_t dt_ns = df_depth
-        ? (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
-              std::chrono::steady_clock::now() - df_started).count()
-        : 0ull;
-    if (dmtp_gate && tree && !eos_truncated && !is_sparse_ctx_obs && !pre_probing) {
-        dmtp_gate->observe(dmtp_ran, dmtp_gain, float(out_count), float(double(dt_ns) * 1.e-6));
+    if (dmtp_gate && tree && !eos_truncated && !sparse_ctx && !pre_probing) {
+        dmtp_gate->observe(dmtp_ran, dmtp_gain, float(out_count), dt_ms);
     }
     if (auto* g = m5_df_dmtp_gate(eng)) {
         for (uint32_t i = 0u; i < out_count; ++i) {
@@ -13108,13 +12950,12 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         const bool suffix_promote = suffix_hot && used_suffix && n_acc >= 4u;
         const bool complete = !eos_truncated &&
                               ((!used_suffix && !used_suffix_ext) || suffix_promote) &&
-                              (!use_df || tree || actual_kd == df_depth);
-        const float dt_ms = float(double(dt_ns) * 1.e-6);
+                              (!use_df || complete_df);
         const unsigned obs_prop = use_df ? df_proposed : actual_kd;
         const unsigned obs_acc  = use_df ? df_accepted : n_acc;
         m5_df_note_arbiter_regime(eng, pre_regime);
         arbiter->observe_timed(use_df, obs_prop, obs_acc, out_count, dt_ms, complete,
-                               suffix_promote, is_sparse_ctx_obs);
+                               suffix_promote, sparse_ctx);
         if (out_count > 0u) arbiter->prompt(out_tokens, out_count);
     }
     if (df_depth) {
@@ -14190,14 +14031,14 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
 
     /* Track 8C / Wave 22B: Packed batched MTP-3 metadata & staging buffers */
     constexpr uint32_t MB = M5MtpModule::MAX_BATCH_SPEC;
-    mtp->d_batch_pre_pack    = mtp->alloc_gpu<uint32_t>(7u * MB);
+    mtp->d_batch_pre_pack    = mtp->alloc_gpu<uint32_t>(11u * MB);
     if (mtp->d_batch_pre_pack) {
         mtp->d_batch_meta       = mtp->d_batch_pre_pack + 0u * MB;
         mtp->d_batch_slot_ids   = mtp->d_batch_pre_pack + 2u * MB;
-        mtp->d_batch_draft_toks = reinterpret_cast<int32_t*>(mtp->d_batch_pre_pack + 3u * MB);
+        mtp->d_batch_copy_seq   = reinterpret_cast<int32_t*>(mtp->d_batch_pre_pack + 3u * MB);
+        mtp->d_batch_draft_toks = reinterpret_cast<int32_t*>(mtp->d_batch_pre_pack + 7u * MB);
     }
     mtp->d_batch_verify_seq  = mtp->alloc_gpu<int32_t>(4u * MB);
-    mtp->d_batch_copy_seq    = mtp->alloc_gpu<int32_t>(4u * MB);
     mtp->d_batch_verify_toks = mtp->alloc_gpu<int32_t>(4u * MB);
     mtp->d_batch_draft_sps   = mtp->alloc_gpu<M5SamplingParams>(4u * MB);
     mtp->d_batch_verify_sps  = mtp->alloc_gpu<M5SamplingParams>(MB);
@@ -14223,14 +14064,14 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
             for (size_t i = 0u; i < count; ++i) ptr[i] = ElemT{};
         }
     };
-    alloc_pin_zero(mtp->h_batch_pre_pack,    7u * MB);
+    alloc_pin_zero(mtp->h_batch_pre_pack,    11u * MB);
     if (mtp->h_batch_pre_pack) {
         mtp->h_batch_meta       = mtp->h_batch_pre_pack + 0u * MB;
         mtp->h_batch_slot_ids   = mtp->h_batch_pre_pack + 2u * MB;
-        mtp->h_batch_draft_toks = reinterpret_cast<int32_t*>(mtp->h_batch_pre_pack + 3u * MB);
+        mtp->h_batch_copy_seq   = reinterpret_cast<int32_t*>(mtp->h_batch_pre_pack + 3u * MB);
+        mtp->h_batch_draft_toks = reinterpret_cast<int32_t*>(mtp->h_batch_pre_pack + 7u * MB);
     }
     alloc_pin_zero(mtp->h_batch_verify_seq,  4u * MB);
-    alloc_pin_zero(mtp->h_batch_copy_seq,    4u * MB);
     alloc_pin_zero(mtp->h_batch_verify_toks, 4u * MB);
     alloc_pin_zero(mtp->h_batch_draft_sps,   4u * MB);
     alloc_pin_zero(mtp->h_batch_verify_sps,  MB);
@@ -14247,9 +14088,8 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
         mtp->h_ref_rel_pos = mtp->h_ref_pack + 12u * MB;
     }
 
-    if (mtp->d_batch_pre_pack)    cudaMemset(mtp->d_batch_pre_pack,    0, 7u * MB * sizeof(uint32_t));
+    if (mtp->d_batch_pre_pack)    cudaMemset(mtp->d_batch_pre_pack,    0, 11u * MB * sizeof(uint32_t));
     if (mtp->d_batch_verify_seq)  cudaMemset(mtp->d_batch_verify_seq,  0, 4u * MB * sizeof(int32_t));
-    if (mtp->d_batch_copy_seq)    cudaMemset(mtp->d_batch_copy_seq,    0, 4u * MB * sizeof(int32_t));
     if (mtp->d_batch_verify_toks) cudaMemset(mtp->d_batch_verify_toks, 0, 4u * MB * sizeof(int32_t));
     if (mtp->d_batch_max_acc)     cudaMemset(mtp->d_batch_max_acc,     0, MB * sizeof(uint32_t));
     if (mtp->d_commit_pack)       cudaMemset(mtp->d_commit_pack,       0, 28u * MB * sizeof(uint32_t));
@@ -14546,7 +14386,7 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
     mtp->batch_c2_den.assign(mtp->max_batch, 2.0f);
     mtp->batch_c3_num.assign(mtp->max_batch, 0.35f * 2.0f);
     mtp->batch_c3_den.assign(mtp->max_batch, 2.0f);
-    mtp_init_batch_lat_priors(mtp);
+    for (auto& bucket : mtp->batch_probe_cd) std::fill_n(bucket, 9u, 8u);
     for (uint32_t i = 0u; i <= M5_MTP_MAX_DEPTH; ++i) {
         mtp->depth_hist[i].store(0ull, std::memory_order_relaxed);
     }
@@ -14633,7 +14473,7 @@ void m5_mtp_destroy(M5MtpModule* mtp) {
     mtp->h_batch_slot_ids   = nullptr;
     mtp->h_batch_draft_toks = nullptr;
     free_pin(mtp->h_batch_verify_seq);
-    free_pin(mtp->h_batch_copy_seq);
+    mtp->h_batch_copy_seq = nullptr;
     free_pin(mtp->h_batch_verify_toks);
     free_pin(mtp->h_batch_draft_sps);
     free_pin(mtp->h_batch_verify_sps);
