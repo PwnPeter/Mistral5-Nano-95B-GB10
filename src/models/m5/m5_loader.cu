@@ -3683,6 +3683,7 @@ M5Engine* m5_engine_create(const char* model_dir,
     eng->sess_pos.assign(eng->opts.max_batch, 0u);
     eng->slot_last_logits_stale.assign(eng->opts.max_batch, 0u);
     eng->h_vocab_mask_active.assign(eng->opts.max_batch, 0u);
+    eng->slot_spec_stop_tok.assign(eng->opts.max_batch, -1);
     eng->suffix_indices.resize(eng->opts.max_batch);
 
     /* Scratch buffers: persistent cross-layer/cross-step buffers + 256B-aligned
@@ -4379,12 +4380,19 @@ uint64_t m5_engine_snapshot_fingerprint(const M5Engine* eng) {
     uint64_t h = 14695981039346656037ull;
     h = fnv1a_update(h, eng->cfg.hidden_size);
     h = fnv1a_update(h, eng->cfg.num_hidden_layers);
+    h = fnv1a_update(h, eng->cfg.vocab_size);
     h = fnv1a_update(h, eng->cfg.gdp_num_heads);
     h = fnv1a_update(h, eng->cfg.num_attention_heads);
     h = fnv1a_update(h, eng->cfg.index_topk);
     h = fnv1a_update(h, eng->kv_fp8 ? 1ull : 0ull);
     h = fnv1a_update(h, eng->idx_fp8 ? 1ull : 0ull);
     h = fnv1a_update(h, m5_engine_has_mtp(eng) ? 1ull : 0ull);
+    h = fnv1a_update(h, static_cast<uint64_t>(eng->opts.dense_mode));
+    h = fnv1a_update(h, eng->opts.quantize_experts_nvfp4 ? 1ull : 0ull);
+    for (unsigned char c : eng->model_dir) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ull;
+    }
     return h;
 }
 
@@ -4438,17 +4446,23 @@ bool m5_engine_serialize_checkpoint(M5Engine* eng,
         const int32_t pid = pages[i];
         if (pid < 0 || (uint32_t)pid >= eng->kv_pool_pages) return false;
         for (uint32_t a = 0u; a < eng->num_attn_layers; ++a) {
-            cudaMemcpy(p, static_cast<const uint8_t*>(eng->k_pools[a]) + (size_t)pid * data_b, data_b, cudaMemcpyDeviceToHost); p += data_b;
-            cudaMemcpy(p, static_cast<const uint8_t*>(eng->v_pools[a]) + (size_t)pid * data_b, data_b, cudaMemcpyDeviceToHost); p += data_b;
+            if (cudaMemcpy(p, static_cast<const uint8_t*>(eng->k_pools[a]) + (size_t)pid * data_b, data_b, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+            p += data_b;
+            if (cudaMemcpy(p, static_cast<const uint8_t*>(eng->v_pools[a]) + (size_t)pid * data_b, data_b, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+            p += data_b;
             if (scale_b > 0u) {
-                cudaMemcpy(p, reinterpret_cast<const uint8_t*>(eng->k_scale_pools[a]) + (size_t)pid * scale_b, scale_b, cudaMemcpyDeviceToHost); p += scale_b;
-                cudaMemcpy(p, reinterpret_cast<const uint8_t*>(eng->v_scale_pools[a]) + (size_t)pid * scale_b, scale_b, cudaMemcpyDeviceToHost); p += scale_b;
+                if (cudaMemcpy(p, reinterpret_cast<const uint8_t*>(eng->k_scale_pools[a]) + (size_t)pid * scale_b, scale_b, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+                p += scale_b;
+                if (cudaMemcpy(p, reinterpret_cast<const uint8_t*>(eng->v_scale_pools[a]) + (size_t)pid * scale_b, scale_b, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+                p += scale_b;
             }
             if (idx_b > 0u) {
-                cudaMemcpy(p, static_cast<const uint8_t*>(eng->idx_k_pools[a]) + (size_t)pid * idx_b, idx_b, cudaMemcpyDeviceToHost); p += idx_b;
+                if (cudaMemcpy(p, static_cast<const uint8_t*>(eng->idx_k_pools[a]) + (size_t)pid * idx_b, idx_b, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+                p += idx_b;
             }
             if (idx_scale_b > 0u) {
-                cudaMemcpy(p, reinterpret_cast<const uint8_t*>(eng->idx_k_scale_pools[a]) + (size_t)pid * idx_scale_b, idx_scale_b, cudaMemcpyDeviceToHost); p += idx_scale_b;
+                if (cudaMemcpy(p, reinterpret_cast<const uint8_t*>(eng->idx_k_scale_pools[a]) + (size_t)pid * idx_scale_b, idx_scale_b, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+                p += idx_scale_b;
             }
         }
     }
@@ -4529,17 +4543,23 @@ bool m5_engine_deserialize_checkpoint(M5Engine* eng,
         const int32_t pid = dst_pages[i];
         if (pid < 0 || (uint32_t)pid >= eng->kv_pool_pages) return false;
         for (uint32_t a = 0u; a < eng->num_attn_layers; ++a) {
-            cudaMemcpy(static_cast<uint8_t*>(eng->k_pools[a]) + (size_t)pid * data_b, p, data_b, cudaMemcpyHostToDevice); p += data_b;
-            cudaMemcpy(static_cast<uint8_t*>(eng->v_pools[a]) + (size_t)pid * data_b, p, data_b, cudaMemcpyHostToDevice); p += data_b;
+            if (cudaMemcpy(static_cast<uint8_t*>(eng->k_pools[a]) + (size_t)pid * data_b, p, data_b, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+            p += data_b;
+            if (cudaMemcpy(static_cast<uint8_t*>(eng->v_pools[a]) + (size_t)pid * data_b, p, data_b, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+            p += data_b;
             if (scale_b > 0u) {
-                cudaMemcpy(reinterpret_cast<uint8_t*>(eng->k_scale_pools[a]) + (size_t)pid * scale_b, p, scale_b, cudaMemcpyHostToDevice); p += scale_b;
-                cudaMemcpy(reinterpret_cast<uint8_t*>(eng->v_scale_pools[a]) + (size_t)pid * scale_b, p, scale_b, cudaMemcpyHostToDevice); p += scale_b;
+                if (cudaMemcpy(reinterpret_cast<uint8_t*>(eng->k_scale_pools[a]) + (size_t)pid * scale_b, p, scale_b, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+                p += scale_b;
+                if (cudaMemcpy(reinterpret_cast<uint8_t*>(eng->v_scale_pools[a]) + (size_t)pid * scale_b, p, scale_b, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+                p += scale_b;
             }
             if (idx_b > 0u) {
-                cudaMemcpy(static_cast<uint8_t*>(eng->idx_k_pools[a]) + (size_t)pid * idx_b, p, idx_b, cudaMemcpyHostToDevice); p += idx_b;
+                if (cudaMemcpy(static_cast<uint8_t*>(eng->idx_k_pools[a]) + (size_t)pid * idx_b, p, idx_b, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+                p += idx_b;
             }
             if (idx_scale_b > 0u) {
-                cudaMemcpy(reinterpret_cast<uint8_t*>(eng->idx_k_scale_pools[a]) + (size_t)pid * idx_scale_b, p, idx_scale_b, cudaMemcpyHostToDevice); p += idx_scale_b;
+                if (cudaMemcpy(reinterpret_cast<uint8_t*>(eng->idx_k_scale_pools[a]) + (size_t)pid * idx_scale_b, p, idx_scale_b, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+                p += idx_scale_b;
             }
         }
     }

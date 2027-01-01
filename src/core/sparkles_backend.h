@@ -352,6 +352,15 @@ public:
     virtual void suffix_set_views_slot(uint32_t sess, const std::vector<std::vector<int32_t>>& views) {
         (void)sess; (void)views;
     }
+    virtual void suffix_mark_prompt_end_slot(uint32_t sess, uint32_t prompt_len) {
+        (void)sess; (void)prompt_len;
+    }
+    /* Optional per-slot speculative stop token (e.g. [TOOL_CALLS] when declared-tool guard is active):
+     * instructs transactional speculative verify to truncate inclusively at stop_tok before committing
+     * any subsequent draft tokens into KV/recurrent/MTP state (-1 disables). */
+    virtual void set_slot_spec_stop_token(uint32_t sess, int32_t stop_tok) {
+        (void)sess; (void)stop_tok;
+    }
     virtual bool suffix_batch_has_match(uint32_t B, const uint32_t* slot_ids) const {
         (void)B; (void)slot_ids; return false;
     }

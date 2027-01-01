@@ -10940,9 +10940,13 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
              * and roll back GDP/KV/sess_pos/slot_hidden/MTP state to pre-EOS ckpt_idx = j
              * so scheduler sees exact_eos_end == true and preserves the warm slot & prefix cache! */
             const bool slot_ignore_eos = (ignore_eos_mask != nullptr && ignore_eos_mask[b] != 0u);
-            if (!slot_ignore_eos && eos_id >= 0) {
+            const int32_t stop_b = (slot_ids[b] < eng->slot_spec_stop_tok.size())
+                ? eng->slot_spec_stop_tok[slot_ids[b]]
+                : -1;
+            if ((!slot_ignore_eos && eos_id >= 0) || stop_b >= 0) {
                 for (uint32_t k = 0u; k < acc; ++k) {
-                    if (out_b[k] == eos_id) {
+                    if ((!slot_ignore_eos && eos_id >= 0 && out_b[k] == eos_id) ||
+                        (stop_b >= 0 && out_b[k] == stop_b)) {
                         eos_truncated[b] = true;
                         eos_trunc_idx[b] = k;
                         acc = k;
@@ -10982,6 +10986,7 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
             int32_t*       out_b = out_tokens_stride8 + (size_t)b * 8u;
             const uint32_t lim   = max_acc_slot[b];
             const bool slot_ignore_eos = (ignore_eos_mask != nullptr && ignore_eos_mask[b] != 0u);
+            const int32_t stop_b = (s < eng->slot_spec_stop_tok.size()) ? eng->slot_spec_stop_tok[s] : -1;
             uint32_t cnt = 0u;
             uint32_t acc = 0u;
 
@@ -10999,7 +11004,8 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                     cudaStreamSynchronize(st);
                     if (tgt == h_seq[1u + d]) {
                         out_b[cnt++] = tgt;
-                        if (!slot_ignore_eos && eos_id >= 0 && tgt == eos_id) {
+                        if ((!slot_ignore_eos && eos_id >= 0 && tgt == eos_id) ||
+                            (stop_b >= 0 && tgt == stop_b)) {
                             eos_truncated[b] = true;
                             eos_trunc_idx[b] = d;
                             rejected = true;
@@ -11041,7 +11047,8 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                     if (u < accept_prob) {
                         out_b[cnt++] = xd;
                         if (slot_mask) launch_mark_seen_token(slot_mask, V, xd, st);
-                        if (!slot_ignore_eos && eos_id >= 0 && xd == eos_id) {
+                        if ((!slot_ignore_eos && eos_id >= 0 && xd == eos_id) ||
+                            (stop_b >= 0 && xd == stop_b)) {
                             eos_truncated[b] = true;
                             eos_trunc_idx[b] = d;
                             rejected = true;
@@ -11169,9 +11176,13 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                 uint32_t eff_acc = acc;
                 uint32_t eff_cnt = cnt;
                 const bool slot_ignore_eos = (ignore_eos_mask != nullptr && ignore_eos_mask[b] != 0u);
-                if (!slot_ignore_eos && eos_id >= 0) {
+                const int32_t stop_b = (slot_ids[b] < eng->slot_spec_stop_tok.size())
+                    ? eng->slot_spec_stop_tok[slot_ids[b]]
+                    : -1;
+                if ((!slot_ignore_eos && eos_id >= 0) || stop_b >= 0) {
                     for (uint32_t k = 0u; k < eff_acc; ++k) {
-                        if (out_b[k] == eos_id) {
+                        if ((!slot_ignore_eos && eos_id >= 0 && out_b[k] == eos_id) ||
+                            (stop_b >= 0 && out_b[k] == stop_b)) {
                             eos_truncated[b] = true;
                             eos_trunc_idx[b] = k;
                             eff_acc = k;
@@ -11645,8 +11656,9 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
             for (uint32_t i = 0u; i < actual_kd; ++i) verify_seq[1u + i] = copy_prop.tokens[i];
             used_suffix = true;
             /* Preserve Wave 21A Big-Jump K=16/32/64 on ultra-long raw verbatim spans, gated via
-             * renewal-reward p_bj EMA so short edit hunks stay in fast Fork-Join CopySuffix K=8. */
-            if (!copy_prop.from_view && copy_prop.strong_consensus && avail_bj_kd >= 15u) {
+             * renewal-reward p_bj EMA so short edit hunks stay in fast Fork-Join CopySuffix K=8.
+             * Never overwrite PromptViews or Rename-Aware proposals with unrenamed verbatim tokens! */
+            if (!copy_prop.from_view && !copy_prop.from_rename && copy_prop.strong_consensus && avail_bj_kd >= 15u) {
                 const auto bj_m = eng->lookup_slot_suffix(sess, nullptr, 0, (int)avail_bj_kd, /*allow_2gram=*/true);
                 const bool in_bj_cool = (mtp->b1_bj_cooldown[sess] > 0u);
                 const float bjd  = mtp->b1_bj_den_ema[sess];
@@ -12276,6 +12288,7 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
     bool     dmtp_mtp_win  = false;
     bool     dmtp_df2_win  = false;
     const int32_t eos_id   = mtp->eos_token_id;
+    const int32_t spec_stop_tok = (sess < eng->slot_spec_stop_tok.size()) ? eng->slot_spec_stop_tok[sess] : -1;
     if (plain_greedy) {
         if (draft_on_device_unsynced) {
             for (uint32_t d = 0u; d < actual_kd; ++d) {
@@ -12314,7 +12327,8 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
             if (h_tgt[d] == verify_seq[1u + d]) {
                 out_tokens[out_count++] = verify_seq[1u + d];
                 ++n_acc;
-                if (staged && !ignore_eos && eos_id >= 0 && h_tgt[d] == eos_id) break;
+                if (staged && ((!ignore_eos && eos_id >= 0 && h_tgt[d] == eos_id) ||
+                               (spec_stop_tok >= 0 && h_tgt[d] == spec_stop_tok))) break;
             } else {
                 out_tokens[out_count++] = h_tgt[d]; /* Bonus corrected token */
                 break;
@@ -12353,7 +12367,8 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
             cudaStreamSynchronize(st);
             if (tgt == verify_seq[1u + d]) {
                 out_tokens[out_count++] = tgt;
-                if (!ignore_eos && eos_id >= 0 && tgt == eos_id) {
+                if ((!ignore_eos && eos_id >= 0 && tgt == eos_id) ||
+                    (spec_stop_tok >= 0 && tgt == spec_stop_tok)) {
                     eos_truncated = true;
                     eos_trunc_idx = d;
                     rejected = true;
@@ -12470,7 +12485,8 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                 if (u < accept_prob) {
                     out_tokens[out_count++] = xd;
                     if (slot_mask) launch_mark_seen_token(slot_mask, V, xd, st);
-                    if (!ignore_eos && eos_id >= 0 && xd == eos_id) {
+                    if ((!ignore_eos && eos_id >= 0 && xd == eos_id) ||
+                        (spec_stop_tok >= 0 && xd == spec_stop_tok)) {
                         eos_truncated = true;
                         eos_trunc_idx = d;
                         rejected = true;
@@ -12511,13 +12527,15 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         }
     }
 
-    /* Unified transactional EOS truncation across greedy & Leviathan stochastic paths:
-     * when !ignore_eos and an accepted draft token j (0 <= j < n_acc) equals eos_id,
-     * truncate strictly at j so out_tokens[j] == eos_id is the FINAL emitted token and
-     * GDP/KV/sess_pos/slot_hidden/MTP state roll back to pre-EOS ckpt_idx = j! */
-    if (!ignore_eos && eos_id >= 0 && !eos_truncated) {
+    /* Unified transactional EOS / spec-stop truncation across greedy & Leviathan stochastic paths:
+     * when an accepted draft token j (0 <= j < n_acc) equals eos_id (with !ignore_eos) OR
+     * slot_spec_stop_tok (e.g. [TOOL_CALLS] when declared-tool guard is active), truncate strictly
+     * at j so out_tokens[j] is the FINAL emitted token and GDP/KV/sess_pos/slot_hidden/MTP state
+     * roll back to ckpt_idx = j! */
+    if (!eos_truncated && ((!ignore_eos && eos_id >= 0) || spec_stop_tok >= 0)) {
         for (uint32_t k = 0u; k < n_acc; ++k) {
-            if (out_tokens[k] == eos_id) {
+            if ((!ignore_eos && eos_id >= 0 && out_tokens[k] == eos_id) ||
+                (spec_stop_tok >= 0 && out_tokens[k] == spec_stop_tok)) {
                 eos_truncated = true;
                 eos_trunc_idx = k;
                 n_acc         = k;

@@ -450,6 +450,8 @@ void m5_engine_suffix_observe_slot(M5Engine* eng, uint32_t sess,
                                    int start_pos, const int32_t* tokens, uint32_t n);
 void m5_engine_suffix_set_views_slot(M5Engine* eng, uint32_t sess,
                                      const std::vector<std::vector<int32_t>>& views);
+void m5_engine_suffix_mark_prompt_end_slot(M5Engine* eng, uint32_t sess, uint32_t prompt_len);
+void m5_engine_set_slot_spec_stop_token(M5Engine* eng, uint32_t sess, int32_t stop_tok);
 bool m5_engine_suffix_batch_has_match(const M5Engine* eng, uint32_t B, const uint32_t* slot_ids);
 
 /* Runtime .svec activation steering (zero overhead when unloaded) */

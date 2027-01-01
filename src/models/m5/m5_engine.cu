@@ -5569,7 +5569,18 @@ void m5_engine_reset_session(M5Engine* eng, uint32_t sess) {
                             cudaMemcpyHostToDevice, eng->stream);
         }
     }
+    if (sess < eng->slot_spec_stop_tok.size()) {
+        eng->slot_spec_stop_tok[sess] = -1;
+    }
     if (eng->mtp) m5_mtp_reset_slot(eng->mtp, sess);
+}
+
+void m5_engine_set_slot_spec_stop_token(M5Engine* eng, uint32_t sess, int32_t stop_tok) {
+    if (!eng || sess >= eng->opts.max_batch) return;
+    if (sess >= eng->slot_spec_stop_tok.size()) {
+        eng->slot_spec_stop_tok.resize(eng->opts.max_batch, -1);
+    }
+    eng->slot_spec_stop_tok[sess] = stop_tok;
 }
 
 bool m5_engine_set_slot_vocab_mask(M5Engine* eng, uint32_t sess, const uint32_t* mask_words, uint32_t num_words) {
@@ -5817,6 +5828,9 @@ bool run_exact_replay_hit(M5Engine* eng,
 
     eng->sess_pos[sess] = start_pos + 1u;
     eng->observe_slot_suffix_span(sess, start_pos, &tok_last, 1u);
+    if (compute_next_token) {
+        eng->mark_slot_suffix_prompt_end(sess, start_pos + 1u);
+    }
 
     __nv_bfloat16* d_slot_h = eng->d_slot_hidden + (size_t)sess * c.hidden_size;
     M5DecodeGraphCache& gc = eng->decode_graphs;
@@ -6123,6 +6137,11 @@ void m5_engine_suffix_set_views_slot(M5Engine* eng, uint32_t sess, const std::ve
         eng->set_slot_suffix_views(sess, views);
     }
 }
+void m5_engine_suffix_mark_prompt_end_slot(M5Engine* eng, uint32_t sess, uint32_t prompt_len) {
+    if (eng && sess < eng->opts.max_batch) {
+        eng->mark_slot_suffix_prompt_end(sess, prompt_len);
+    }
+}
 bool m5_engine_suffix_batch_has_match(const M5Engine* eng, uint32_t B, const uint32_t* slot_ids) {
     if (!eng || !eng->suffix_runtime_enabled() || !slot_ids) return false;
     for (uint32_t i = 0u; i < B; ++i) {
@@ -6190,6 +6209,9 @@ bool m5_engine_prefill_chunk_multimodal(M5Engine* eng,
             sp_exec.presence_reset = false;
         }
         int32_t tok = 0;
+        /* Mark prompt end at start_pos + 1 before decode_slots appends the tail + generated token #0. */
+        eng->observe_slot_suffix_span(sess, start_pos, tokens, 1u);
+        eng->mark_slot_suffix_prompt_end(sess, start_pos + 1u);
         if (!m5_engine_decode_slots(eng, 1u, &sess, tokens, &sp_exec, &tok)) {
             return false;
         }
@@ -6289,6 +6311,9 @@ bool m5_engine_prefill_chunk_multimodal(M5Engine* eng,
     }
     eng->sess_pos[sess] = start_pos + T;
     eng->observe_slot_suffix_span(sess, start_pos, tokens, T);
+    if (compute_next_token) {
+        eng->mark_slot_suffix_prompt_end(sess, start_pos + T);
+    }
 
     const __nv_bfloat16* d_last_h = eng->d_final_hidden + (size_t)(T - 1u) * c.hidden_size;
     cudaMemcpyAsync(eng->d_slot_hidden + (size_t)sess * c.hidden_size, d_last_h,
@@ -6474,6 +6499,9 @@ bool m5_engine_prefill_chunk_logprobs(M5Engine* eng,
     }
     eng->sess_pos[sess] = start_pos + T;
     eng->observe_slot_suffix_span(sess, start_pos, tokens, T);
+    if (compute_next_token) {
+        eng->mark_slot_suffix_prompt_end(sess, start_pos + T);
+    }
 
     const __nv_bfloat16* d_last_h = eng->d_final_hidden + (size_t)(T - 1u) * c.hidden_size;
     cudaMemcpyAsync(eng->d_slot_hidden + (size_t)sess * c.hidden_size, d_last_h,
@@ -7107,6 +7135,11 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
         }
         for (uint32_t b = 0u; b < B_comp; ++b) {
             const uint32_t s = comp_slots[b];
+            if (const M5ConsensusSuffix* cs = eng->get_slot_suffix_const(s)) {
+                if (!cs->prompt_locked()) {
+                    eng->mark_slot_suffix_prompt_end(s, eng->sess_pos[s]);
+                }
+            }
             eng->observe_slot_suffix_cur(s, eng->sess_pos[s], h_out[b]);
         }
     }

@@ -370,7 +370,10 @@ struct M5ConsensusSuffixMatch {
     int     count              = 0; /* consensus-approved continuation tokens */
     int     raw_count          = 0; /* total available continuation tokens */
     int     match_len          = 0; /* longest matched suffix length (2 or 3..64) */
+    int     raw_match_len      = 0; /* exact raw n-gram match length before numeric cycle synthesis */
     int     n_ties             = 0; /* number of tied longest matches */
+    int     best_end           = -1; /* hist_ index of newest compatible prompt-side tie (or -1) */
+    bool    from_cycle         = false; /* true when try_cycle_counter_predict synthesized/extended tokens */
 };
 
 /* Zero-VRAM CPU 2-gram + 3-gram consensus SuffixIndex tailored for hybrid MTP-7:
@@ -397,13 +400,27 @@ public:
         prev2_.clear();
         prev1_.clear();
         views_.clear();
-        origin_pos_ = 0;
-        next_pos_   = 0u;
-        last_tok_   = -1;
-        has_repeat_ = false;
+        origin_pos_    = 0;
+        next_pos_      = 0u;
+        last_tok_      = -1;
+        has_repeat_    = false;
+        prompt_end_    = 0u;
+        prompt_locked_ = false;
+        ++hist_rev_;
+        if (hist_rev_ == 0ull) hist_rev_ = 1ull;
         ++request_epoch_;
         if (request_epoch_ == 0ull) request_epoch_ = 1ull;
         if (!head3_.empty()) bump_gen();
+    }
+
+    void mark_prompt_end(uint32_t abs_pos) noexcept {
+        const int64_t rel = static_cast<int64_t>(abs_pos) - static_cast<int64_t>(origin_pos_);
+        if (rel <= 0) {
+            prompt_end_ = 0u;
+        } else {
+            prompt_end_ = std::min<size_t>(static_cast<size_t>(rel), hist_.size());
+        }
+        prompt_locked_ = true;
     }
 
     void set_copy_views(const std::vector<std::vector<int32_t>>& views) {
@@ -441,6 +458,12 @@ public:
         const size_t new_len = static_cast<size_t>(static_cast<int>(pos) - origin_pos_);
         if (new_len < hist_.size()) {
             hist_.resize(new_len);
+            if (prompt_end_ > new_len) {
+                prompt_end_ = new_len;
+                if (prompt_end_ == 0u) prompt_locked_ = false;
+            }
+            ++hist_rev_;
+            if (hist_rev_ == 0ull) hist_rev_ = 1ull;
             rebuild_index();
         }
         next_pos_ = pos;
@@ -459,10 +482,20 @@ public:
             prev3_.clear();
             prev2_.clear();
             prev1_.clear();
-            origin_pos_ = start_pos;
+            origin_pos_    = start_pos;
+            prompt_end_    = 0u;
+            prompt_locked_ = false;
+            ++hist_rev_;
+            if (hist_rev_ == 0ull) hist_rev_ = 1ull;
             bump_gen();
         } else if (rel < static_cast<int>(hist_.size())) {
             hist_.resize(static_cast<size_t>(rel));
+            if (prompt_end_ > hist_.size()) {
+                prompt_end_ = hist_.size();
+                if (prompt_end_ == 0u) prompt_locked_ = false;
+            }
+            ++hist_rev_;
+            if (hist_rev_ == 0ull) hist_rev_ = 1ull;
             rebuild_index();
         }
 
@@ -493,6 +526,11 @@ public:
             const int drop = static_cast<int>(hist_.size()) - keep;
             hist_.erase(hist_.begin(), hist_.begin() + drop);
             origin_pos_ += drop;
+            prompt_end_ = (prompt_end_ > static_cast<size_t>(drop))
+                ? (prompt_end_ - static_cast<size_t>(drop))
+                : 0u;
+            ++hist_rev_;
+            if (hist_rev_ == 0ull) hist_rev_ = 1ull;
             rebuild_index();
         }
         next_pos_ = static_cast<uint32_t>(start_pos) + static_cast<uint32_t>(n);
@@ -664,8 +702,9 @@ public:
         int div_k        = -1;
 
         if (best_ml >= 1 && n_ties > 0) {
-            out.match_len = best_ml;
-            out.n_ties    = n_ties;
+            out.match_len     = best_ml;
+            out.raw_match_len = best_ml;
+            out.n_ties        = n_ties;
 
             std::array<int, MAX_TIES> active = ties;
             int  n_active     = n_ties;
@@ -707,6 +746,22 @@ public:
                 const int     best_freq = freqs[static_cast<size_t>(best_u)];
                 out.tokens[k]           = pick;
                 out.raw_count           = k + 1;
+
+                if (k == 0 && best_ml >= 3) {
+                    /* Select newest prompt-side tie compatible with the consensus pick (P0-03). */
+                    const int p_lim = (prompt_locked_ && prompt_end_ > 0u)
+                        ? static_cast<int>(prompt_end_)
+                        : hlen;
+                    int compat_end = -1;
+                    for (int i = 0; i < n_active; ++i) {
+                        const int p = active[static_cast<size_t>(i)];
+                        if (p < p_lim && p + 1 < hlen && hist_[static_cast<size_t>(p + 1)] == pick) {
+                            compat_end = p;
+                            break;
+                        }
+                    }
+                    out.best_end = compat_end;
+                }
 
                 if (consensus_ok) {
                     bool step_ok = false;
@@ -753,17 +808,26 @@ public:
          *   Case A: Exact n-gram consensus diverged on an advancing numeric counter (e.g. "id": 1, 2, 3 -> 4).
          *   Case B: Query tail sits on or shortly after a novel advancing counter (e.g. "row_3" or "3. "). */
         if (num_tbl != nullptr && num_tbl->ready && out.count < cap && m5_suffix_cycle_enabled()) {
+            const int prev_cnt = out.count;
             try_cycle_counter_predict(extra, elen, hlen, qlen, max_p, cap, min_normal_tok,
                                       *num_tbl, best_ml, div_k, div_active, div_n_active, out);
+            if (out.count > prev_cnt) {
+                out.from_cycle = true;
+            }
         }
         return out;
     }
 
-    size_t   size() const noexcept { return hist_.size(); }
-    bool     has_repeat() const noexcept { return has_repeat_; }
-    uint64_t epoch() const noexcept { return request_epoch_; }
-    uint32_t next_pos() const noexcept { return next_pos_; }
-    int32_t  last_tok() const noexcept { return last_tok_; }
+    size_t         size() const noexcept { return hist_.size(); }
+    const int32_t* hist_data() const noexcept { return hist_.data(); }
+    int            origin_pos() const noexcept { return origin_pos_; }
+    size_t         prompt_end_rel() const noexcept { return prompt_end_; }
+    bool           prompt_locked() const noexcept { return prompt_locked_; }
+    uint64_t       hist_rev() const noexcept { return hist_rev_; }
+    bool           has_repeat() const noexcept { return has_repeat_; }
+    uint64_t       epoch() const noexcept { return request_epoch_; }
+    uint32_t       next_pos() const noexcept { return next_pos_; }
+    int32_t        last_tok() const noexcept { return last_tok_; }
 
 private:
     struct ParsedNum {
@@ -1199,6 +1263,9 @@ private:
     int                   origin_pos_    = 0;
     uint32_t              next_pos_      = 0u;
     uint64_t              request_epoch_ = 1ull;
+    uint64_t              hist_rev_      = 1ull;
+    size_t                prompt_end_    = 0u;
+    bool                  prompt_locked_ = false;
     int32_t               last_tok_   = -1;
     uint16_t              gen_        = 1u;
     bool                  has_repeat_ = false;
@@ -1622,6 +1689,13 @@ struct M5Engine {
         }
     }
 
+    inline void mark_slot_suffix_prompt_end(uint32_t sess, uint32_t prompt_len) {
+        if (!suffix_runtime_enabled()) return;
+        if (M5ConsensusSuffix* cs = get_slot_suffix(sess)) {
+            cs->mark_prompt_end(prompt_len);
+        }
+    }
+
     inline M5ConsensusSuffixMatch lookup_slot_suffix(uint32_t sess,
                                                      const int32_t* extra = nullptr,
                                                      int n_extra = 0,
@@ -1693,6 +1767,7 @@ struct M5Engine {
     uint8_t*             d_vocab_mask_active   = nullptr; /* [max_batch] */
     uint32_t             vocab_mask_words      = 0u;
     std::vector<uint8_t> h_vocab_mask_active;             /* [max_batch] */
+    std::vector<int32_t> slot_spec_stop_tok;              /* [max_batch] optional transactional spec stop (-1 = off) */
     uint32_t             active_vocab_mask_cnt = 0u;
 
     /* Wave 2 & Wave 3 optional modules + Sprint 3 Full-Step Decode CUDA Graphs */

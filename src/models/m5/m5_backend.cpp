@@ -496,6 +496,12 @@ public:
     void suffix_set_views_slot(uint32_t sess, const std::vector<std::vector<int32_t>>& views) override {
         m5_engine_suffix_set_views_slot(eng_, sess, views);
     }
+    void suffix_mark_prompt_end_slot(uint32_t sess, uint32_t prompt_len) override {
+        m5_engine_suffix_mark_prompt_end_slot(eng_, sess, prompt_len);
+    }
+    void set_slot_spec_stop_token(uint32_t sess, int32_t stop_tok) override {
+        m5_engine_set_slot_spec_stop_token(eng_, sess, stop_tok);
+    }
     bool suffix_batch_has_match(uint32_t B, const uint32_t* slot_ids) const override {
         return m5_engine_suffix_batch_has_match(eng_, B, slot_ids);
     }
