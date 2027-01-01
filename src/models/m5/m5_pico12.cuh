@@ -584,9 +584,11 @@ struct M5Pico12Tile {
 };
 
 /* Inline L2::evict_first policy + load so CUDA 13.0 sm_121a emits real L2::evict_first without
- * waiting for SPARKLES_HAS_L2_CACHE_HINT (CUDA 13.4+) and without keeping a 64-bit policy live. */
+ * waiting for SPARKLES_HAS_L2_CACHE_HINT (CUDA 13.4+) and without keeping a 64-bit policy live.
+ * Guarded on CUDA >= 12.9 (SmallTide fe147378, MIT) so older toolkits fall back cleanly. */
 __device__ __forceinline__ void m5_pico12_ld_evict_256b(const void* ptr, uint4& lo, uint4& hi) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && \
+    defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 9))
     asm volatile(
         "{ .reg .b64 policy; createpolicy.fractional.L2::evict_first.b64 policy, 1.0;\n"
         "  ld.global.nc.L1::no_allocate.L2::cache_hint.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8], policy; }"
@@ -599,7 +601,8 @@ __device__ __forceinline__ void m5_pico12_ld_evict_256b(const void* ptr, uint4& 
 }
 
 __device__ __forceinline__ uint4 m5_pico12_ld_evict_128b(const void* ptr) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && \
+    defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 9))
     uint4 v;
     asm volatile(
         "{ .reg .b64 policy; createpolicy.fractional.L2::evict_first.b64 policy, 1.0;\n"

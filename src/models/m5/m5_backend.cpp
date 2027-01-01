@@ -493,6 +493,9 @@ public:
     void suffix_observe_slot(uint32_t sess, int start_pos, const int32_t* tokens, uint32_t n) override {
         m5_engine_suffix_observe_slot(eng_, sess, start_pos, tokens, n);
     }
+    void suffix_set_views_slot(uint32_t sess, const std::vector<std::vector<int32_t>>& views) override {
+        m5_engine_suffix_set_views_slot(eng_, sess, views);
+    }
     bool suffix_batch_has_match(uint32_t B, const uint32_t* slot_ids) const override {
         return m5_engine_suffix_batch_has_match(eng_, B, slot_ids);
     }

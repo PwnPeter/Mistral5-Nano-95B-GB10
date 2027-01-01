@@ -133,6 +133,7 @@ struct RequestSpec {
     std::vector<KeyBoundary>      rendered_boundaries; /* Safe protocol boundaries in rendered_bytes (chat) */
     std::vector<KeyBoundary>      visible_boundaries;  /* Safe protocol boundaries in visible_bytes (chat) */
     std::vector<ImageSpanPayload> images;              /* Multimodal image spans aligned with prompt_tokens */
+    std::vector<std::vector<int32_t>> copy_views;      /* Optional per-request isolated PromptViews copy sources */
 
     uint32_t                 max_tokens = 256u;
     uint32_t                 thinking_budget_tokens = 0u; /* 0 = unlimited; >0 force-closes </think> at budget */
@@ -140,6 +141,7 @@ struct RequestSpec {
     SteeringParams           steering{};
     bool                     start_in_think = false;
     bool                     allow_think_before_grammar = true;
+    bool                     allow_tool_calls_with_grammar = false;
     bool                     ignore_eos = false;
     bool                     return_prompt_logprobs = false;
     bool                     return_gen_logprobs    = false;

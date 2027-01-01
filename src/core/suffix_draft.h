@@ -64,7 +64,8 @@ class SuffixIndex {
 public:
     static constexpr int MAX_MATCH = 64;
     static constexpr int BUCKETS   = 65536;
-    static constexpr int MAX_PROBE = 64;
+    static constexpr int MAX_PROBE = 128;
+    static constexpr int MAX_COMPARISONS = 4096;
     static constexpr int MAX_TIES  = 16;
     static constexpr int DEFAULT_CAP = 524288;
 
@@ -138,13 +139,15 @@ public:
         int best_ml = 0;
         int occ_ge4 = 0;
         int probed = 0;
+        int comparisons = 0;
 
-        for (int p = head_[h]; p >= 2 && probed < MAX_PROBE;
+        for (int p = head_[h]; p >= 2 && probed < MAX_PROBE && comparisons < MAX_COMPARISONS;
              p = prev_[static_cast<size_t>(p)], ++probed) {
             if (p > max_p) continue;
             if (hist_[static_cast<size_t>(p)] != t0 ||
                 hist_[static_cast<size_t>(p - 1)] != t1 ||
                 hist_[static_cast<size_t>(p - 2)] != t2) {
+                comparisons += 3;
                 continue;
             }
             const int max_back = std::min({MAX_MATCH, p + 1, static_cast<int>(qlen)});
@@ -154,6 +157,7 @@ public:
                        hist_[qlen - 1u - static_cast<size_t>(ml)]) {
                 ++ml;
             }
+            comparisons += ml;
             if (ml >= 4) ++occ_ge4;
             if (ml > best_ml) {
                 best_ml = ml;

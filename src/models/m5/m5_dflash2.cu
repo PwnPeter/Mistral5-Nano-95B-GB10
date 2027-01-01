@@ -562,7 +562,7 @@ bool m5_engine_dflash2_slot_valid(const M5Engine* eng, unsigned slot) {
 }
 
 void m5_df_observe(M5Engine* eng, unsigned slot, unsigned proposed, unsigned accepted,
-                   bool tree, bool alternate, int32_t first_emitted) {
+                   bool tree, bool alternate, int32_t first_emitted, bool sparse_linear) {
     auto& df = *eng->df;
     // Count first-token misses no prefix screen of this width can recover.
     // The host has the committed result, so this needs no GPU synchronization.
@@ -585,8 +585,8 @@ void m5_df_observe(M5Engine* eng, unsigned slot, unsigned proposed, unsigned acc
         if (alternate) df.tree_alternate.fetch_add(1, std::memory_order_relaxed);
         df.ranges[slot].observe_tree(accepted, alternate, qp_obs);
     } else if (!eng->opts.dflash2_draft_len) {
-        if (eng->opts.dflash2_tree) df.ranges[slot].observe_tree_burst_linear(accepted);
-        else df.ranges[slot].observe(proposed, accepted, qp_obs, bf16_mode);
+        if (eng->opts.dflash2_tree && !sparse_linear) df.ranges[slot].observe_tree_burst_linear(accepted);
+        else df.ranges[slot].observe(proposed, accepted, qp_obs, bf16_mode, sparse_linear);
     }
     df.cycles.fetch_add(1, std::memory_order_relaxed);
     for (unsigned i = 0; i < proposed; ++i) {

@@ -631,6 +631,91 @@ static void test_vocab_trie_exact_equivalence_and_sessions() {
         CHECK(!bit_set(mask, ID_THINK_OPEN), "thinking_disabled forbids [THINK]");
     }
 
+    /* Path E: response_format + tools coexistence (tool_call_open_id enabled vs disabled) */
+    {
+        /* Reuse a special token ID distinct from BOS/EOS/THINK_OPEN/THINK_END by appending one */
+        std::vector<std::string> vocab2 = vocab;
+        std::vector<bool> special2 = special;
+        const int32_t ID_TOOL_OPEN = (int32_t)vocab2.size();
+        vocab2.push_back("[TOOL_CALLS]");
+        special2.push_back(true);
+        auto trie2 = VocabTrieIndex::build(
+            (uint32_t)vocab2.size(),
+            [&](int32_t id) { return vocab2[(size_t)id]; },
+            [&](int32_t id) { return special2[(size_t)id]; });
+        CHECK(trie2 != nullptr, "build trie2 with [TOOL_CALLS]");
+        const int32_t ID_NL = 4 + (int32_t)'\n';
+        std::vector<uint32_t> mask(trie2->mask_words(), 0u);
+
+        /* E1: Step 0 allows [TOOL_CALLS], emits it directly -> TOOL_CALL (needs_mask == false) -> EOS -> DONE */
+        {
+            ConstrainedDecodeSession sess(g, trie2, {ID_EOS}, ID_THINK_OPEN, ID_THINK_END,
+                                          false, false, ID_TOOL_OPEN);
+            sess.fill_allowed_mask(mask.data(), trie2->mask_words());
+            CHECK(bit_set(mask, ID_TOOL_OPEN), "E1: step 0 allows [TOOL_CALLS]");
+            CHECK(bit_set(mask, ID_THINK_OPEN), "E1: step 0 still allows [THINK]");
+            CHECK(bit_set(mask, ID_LBRACE), "E1: step 0 still allows '{'");
+            CHECK(!bit_set(mask, ID_PROSE), "E1: step 0 still forbids prose");
+            sess.advance(ID_TOOL_OPEN);
+            CHECK(sess.phase() == ConstrainedDecodeSession::Phase::TOOL_CALL, "E1: entered TOOL_CALL");
+            CHECK(!sess.needs_mask(), "E1: TOOL_CALL needs NO mask");
+            sess.advance(ID_PROSE);
+            CHECK(sess.phase() == ConstrainedDecodeSession::Phase::TOOL_CALL, "E1: stays TOOL_CALL on args");
+            sess.advance(ID_EOS);
+            CHECK(sess.phase() == ConstrainedDecodeSession::Phase::DONE, "E1: EOS -> DONE");
+        }
+
+        /* E2: [THINK] -> prose -> [/THINK] -> [TOOL_CALLS] enters TOOL_CALL */
+        {
+            ConstrainedDecodeSession sess(g, trie2, {ID_EOS}, ID_THINK_OPEN, ID_THINK_END,
+                                          false, false, ID_TOOL_OPEN);
+            sess.advance(ID_THINK_OPEN);
+            sess.advance(ID_PROSE);
+            sess.advance(ID_THINK_END);
+            CHECK(sess.phase() == ConstrainedDecodeSession::Phase::JSON_BODY, "E2: post-think JSON_BODY");
+            sess.fill_allowed_mask(mask.data(), trie2->mask_words());
+            CHECK(bit_set(mask, ID_TOOL_OPEN), "E2: post-think allows [TOOL_CALLS]");
+            CHECK(bit_set(mask, ID_LBRACE), "E2: post-think allows '{'");
+            sess.advance(ID_TOOL_OPEN);
+            CHECK(sess.phase() == ConstrainedDecodeSession::Phase::TOOL_CALL, "E2: post-think -> TOOL_CALL");
+            CHECK(!sess.needs_mask(), "E2: post-think TOOL_CALL unconstrained");
+        }
+
+        /* E3: [/THINK] -> '\n' (leading whitespace before root starts) STILL allows [TOOL_CALLS] */
+        {
+            ConstrainedDecodeSession sess(g, trie2, {ID_EOS}, ID_THINK_OPEN, ID_THINK_END,
+                                          true, false, ID_TOOL_OPEN);
+            sess.advance(ID_THINK_END);
+            sess.advance(ID_NL);
+            sess.fill_allowed_mask(mask.data(), trie2->mask_words());
+            CHECK(bit_set(mask, ID_TOOL_OPEN), "E3: leading ws before root still allows [TOOL_CALLS]");
+            sess.advance(ID_TOOL_OPEN);
+            CHECK(sess.phase() == ConstrainedDecodeSession::Phase::TOOL_CALL, "E3: ws -> TOOL_CALL");
+        }
+
+        /* E4: Once '{' is emitted (root_started == true), [TOOL_CALLS] is forbidden mid-JSON */
+        {
+            ConstrainedDecodeSession sess(g, trie2, {ID_EOS}, ID_THINK_OPEN, ID_THINK_END,
+                                          false, false, ID_TOOL_OPEN);
+            sess.advance(ID_LBRACE);
+            CHECK(sess.phase() == ConstrainedDecodeSession::Phase::JSON_BODY, "E4: '{' enters JSON_BODY");
+            sess.fill_allowed_mask(mask.data(), trie2->mask_words());
+            CHECK(!bit_set(mask, ID_TOOL_OPEN), "E4: [TOOL_CALLS] forbidden once JSON root started");
+        }
+
+        /* E5: Default tool_call_open_id == -1 forbids [TOOL_CALLS] at step 0 and after [/THINK] */
+        {
+            ConstrainedDecodeSession sess(g, trie2, {ID_EOS}, ID_THINK_OPEN, ID_THINK_END,
+                                          false, false);
+            sess.fill_allowed_mask(mask.data(), trie2->mask_words());
+            CHECK(!bit_set(mask, ID_TOOL_OPEN), "E5: disabled tool_call_open_id forbids [TOOL_CALLS] at step 0");
+            sess.advance(ID_THINK_OPEN);
+            sess.advance(ID_THINK_END);
+            sess.fill_allowed_mask(mask.data(), trie2->mask_words());
+            CHECK(!bit_set(mask, ID_TOOL_OPEN), "E5: disabled tool_call_open_id forbids [TOOL_CALLS] post-think");
+        }
+    }
+
     std::printf("[PASS] test_vocab_trie_exact_equivalence_and_sessions\n");
 }
 

@@ -167,6 +167,9 @@ struct M5MtpModule {
     std::atomic<uint64_t> suf_bj32_cycles{0ull};
     std::atomic<uint64_t> suf_bj32_drafted{0ull};
     std::atomic<uint64_t> suf_bj32_accepted{0ull};
+    std::atomic<uint64_t> suf_bj64_cycles{0ull};
+    std::atomic<uint64_t> suf_bj64_drafted{0ull};
+    std::atomic<uint64_t> suf_bj64_accepted{0ull};
     std::atomic<uint64_t> suf_ext_cycles{0ull};
     std::atomic<uint64_t> suf_ext_drafted{0ull};
     std::atomic<uint64_t> suf_ext_accepted{0ull};
@@ -11462,6 +11465,8 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         eng->observe_slot_suffix_cur(sess, pre_pos, cur_tok);
     }
     const bool     is_nvfp4     = (eng->opts.dense_mode == M5_DENSE_NVFP4);
+    const bool     sparse_ctx   = eng->cfg.index_topk && !eng->opts.disable_sdsa && pre_pos > eng->cfg.index_topk;
+    const bool     sparse_linear_df = m5_df::prefer_sparse_linear_df2(sparse_ctx, pre_pos);
     const float    den_cur      = mtp->acc_den_ema[sess];
     const float    pb_cur       = (den_cur > 1e-4f) ? (mtp->acc_num_ema[sess] / den_cur) : 0.72f;
     const uint32_t max_d = std::min(mtp->max_depth, M5_MTP_MAX_DEPTH);
@@ -11512,8 +11517,8 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
             const float e3   = 1.0f + pb + pb2 + pb3;
             const float e5   = e3 + pb3 * (p5 + p5_2);
             const float e7   = e5 + pb3 * p5_2 * (p7 + p7 * p7);
-            const float kCost5  = is_nvfp4 ? 1.263f : 1.212f;
-            const float kCost7  = is_nvfp4 ? 1.459f : 1.347f;
+            const float kCost5  = m5_df::mtp_b1_deep_cost_ratio(is_nvfp4, sparse_ctx, 5u);
+            const float kCost7  = m5_df::mtp_b1_deep_cost_ratio(is_nvfp4, sparse_ctx, 7u);
             const float p5_gate = is_nvfp4 ? 0.88f  : 0.84f;
             const float r3  = e3;
             const float r5  = (max_d >= 5u) ? (e5 / kCost5) : 0.0f;
@@ -11555,7 +11560,7 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         // Keep explicit depths, stochastic distributions and tails linear.
         const bool tree_ok = deep_ok && eng->opts.dflash2_tree && !eng->opts.dflash2_draft_len &&
                              !req_kd && max_emit >= 5u && max_avail_kd >= 7u;
-        tree = tree_ok && m5_df_prefer_tree(eng, sess);
+        tree = tree_ok && !sparse_linear_df && m5_df_prefer_tree(eng, sess);
         if (tree) {
             kd = 7u;
         } else if (!eng->opts.dflash2_draft_len && req_kd == 0u) {
@@ -11639,21 +11644,15 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
             actual_kd = copy_prop.kd;
             for (uint32_t i = 0u; i < actual_kd; ++i) verify_seq[1u + i] = copy_prop.tokens[i];
             used_suffix = true;
-            /* Preserve Wave 21A Big-Jump K=16/32/64 on ultra-long verbatim spans (>= 12 tok match). */
-            if (copy_prop.strong_consensus && avail_bj_kd >= 15u) {
+            /* Preserve Wave 21A Big-Jump K=16/32/64 on ultra-long raw verbatim spans, gated via
+             * renewal-reward p_bj EMA so short edit hunks stay in fast Fork-Join CopySuffix K=8. */
+            if (!copy_prop.from_view && copy_prop.strong_consensus && avail_bj_kd >= 15u) {
                 const auto bj_m = eng->lookup_slot_suffix(sess, nullptr, 0, (int)avail_bj_kd, /*allow_2gram=*/true);
                 const bool in_bj_cool = (mtp->b1_bj_cooldown[sess] > 0u);
-                const bool allow_bj64 =
-                    (avail_bj_kd >= 63u) && (bj_m.match_len >= 20) && (bj_m.count >= 56) && (bj_m.raw_count >= 63) &&
-                    (!in_bj_cool || (bj_m.match_len >= 32 && bj_m.count >= 63));
-                const bool allow_bj32 =
-                    (avail_bj_kd >= 31u) && (bj_m.match_len >= 14) && (bj_m.count >= 24) && (bj_m.raw_count >= 31) &&
-                    (!in_bj_cool || (bj_m.match_len >= 24 && bj_m.count >= 31));
-                const bool allow_bj16 =
-                    (bj_m.count >= 15) &&
-                    ((bj_m.match_len >= 12) || (bj_m.match_len >= 10 && bj_m.n_ties >= 3)) &&
-                    (!in_bj_cool || (bj_m.match_len >= 20 && bj_m.count >= 15));
-                uint32_t pick_bj = allow_bj64 ? 63u : (allow_bj32 ? 31u : (allow_bj16 ? 15u : 0u));
+                const float bjd  = mtp->b1_bj_den_ema[sess];
+                const float p_bj = (bjd > 1e-4f) ? (mtp->b1_bj_num_ema[sess] / bjd) : 0.93f;
+                const uint32_t pick_bj = m5_df::select_copy_bigjump_kd(
+                    bj_m, avail_bj_kd, in_bj_cool, p_bj, is_nvfp4, copy_prop.kd);
                 if (pick_bj >= 15u) {
                     actual_kd = pick_bj;
                     for (uint32_t i = 0u; i < actual_kd; ++i) verify_seq[1u + i] = bj_m.tokens[i];
@@ -11808,7 +11807,6 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
     bool dmtp_ran                 = false;
     M5DmtpMode active_dmtp_mode   = M5_DMTP_OFF;
     auto* dmtp_gate = use_df && is_greedy && req_kd == 0u ? m5_df_dmtp_gate(eng) : nullptr;
-    const bool sparse_ctx = eng->cfg.index_topk && !eng->opts.disable_sdsa && pre_pos > eng->cfg.index_topk;
     const bool pre_probing = arbiter && arbiter->is_probing();
     float dmtp_gain               = 0.f;
     uint32_t draft_lane           = 0u;
@@ -12156,15 +12154,16 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         }
         mtp_draft_ran = (actual_kd > 0u);
 
-        /* Wave 16B Tier-1: Hybrid MTP-3 + Zero-Cost ConsensusSuffix Tail-Extension (kd=3 -> kd=5 or kd=7)!
-         * Crosses novel values/identifiers with MTP-3 (2.6 ms), then appends +2 or +4 unanimous structural/
-         * verbatim tokens in <0.01 ms CPU (ZERO extra MTP draft steps, pre-warmed K=6/K=8 verify graph!). */
+        /* Wave 16B Tier-1: Hybrid MTP-3 + Zero-Cost ConsensusSuffix Tail-Extension (kd=3 -> kd=5 or kd=7).
+         * Gated against sparse_ctx and equipped with miss-backoff so prose and 100K streams NEVER pay
+         * repeated mid-cycle cudaStreamSynchronize(st) stalls between MTP draft and target verify! */
         if (suffix_enabled && mtp_draft_ran && draft_on_device_unsynced && !used_fast_stoch_draft &&
             is_greedy && sp_in.presence_penalty == 0.0f &&
             actual_kd == 3u && max_avail_kd >= 5u &&
-            pb_cur >= 0.65f && mtp->b1_ext_cooldown[sess] == 0u &&
-            mtp->h_draft_seq != nullptr && eng->slot_suffix_has_repeat(sess) &&
-            eng->slot_suffix_size(sess) >= 16u) {
+            mtp->h_draft_seq != nullptr &&
+            m5_df::tier1_ext_probe_eligible(sparse_ctx, mtp->b1_spec_rounds[sess], pb_cur,
+                                            mtp->b1_ext_cooldown[sess], eng->slot_suffix_has_repeat(sess),
+                                            eng->slot_suffix_size(sess))) {
             if (cudaStreamSynchronize(st) == cudaSuccess) {
                 const uint32_t max_add = max_avail_kd - 3u;
                 const auto ext = eng->lookup_slot_suffix(
@@ -12201,6 +12200,9 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                         actual_kd       = cand_kd;
                         used_suffix_ext = true;
                     }
+                }
+                if (!used_suffix_ext) {
+                    m5_df::tier1_ext_record_miss(mtp->b1_ext_cooldown[sess], mtp->b1_ext_backoff[sess]);
                 }
             }
         }
@@ -12613,7 +12615,8 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         mtp->suf_b1_cycles.fetch_add(1ull, std::memory_order_relaxed);
         mtp->suf_b1_drafted.fetch_add(eval_d, std::memory_order_relaxed);
         mtp->suf_b1_accepted.fetch_add(eval_a, std::memory_order_relaxed);
-        mtp->copy_suffix.observe(sess, copy_prop.request_epoch, eval_d, eval_a, eos_truncated);
+        mtp->copy_suffix.observe(sess, copy_prop.request_epoch, eval_d, eval_a, eos_truncated,
+                                 copy_prop.from_view, copy_prop.view_start);
     } else {
         if (const M5ConsensusSuffix* cs = eng->get_slot_suffix_const(sess)) {
             mtp->copy_suffix.tick_non_copy_round(sess, cs->epoch());
@@ -12633,7 +12636,11 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         mtp->suf_b1_drafted.fetch_add(eval_d, std::memory_order_relaxed);
         mtp->suf_b1_accepted.fetch_add(eval_a, std::memory_order_relaxed);
         if (used_bigjump) {
-            if (K == 32u) {
+            if (K == 64u) {
+                mtp->suf_bj64_cycles.fetch_add(1ull, std::memory_order_relaxed);
+                mtp->suf_bj64_drafted.fetch_add(eval_d, std::memory_order_relaxed);
+                mtp->suf_bj64_accepted.fetch_add(eval_a, std::memory_order_relaxed);
+            } else if (K == 32u) {
                 mtp->suf_bj32_cycles.fetch_add(1ull, std::memory_order_relaxed);
                 mtp->suf_bj32_drafted.fetch_add(eval_d, std::memory_order_relaxed);
                 mtp->suf_bj32_accepted.fetch_add(eval_a, std::memory_order_relaxed);
@@ -12651,8 +12658,8 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                     mtp->b1_bj_num_ema[sess] *= sc;
                     mtp->b1_bj_den_ema[sess]  = 3.0f;
                 }
-                const uint32_t min_win = (K == 32u) ? 14u : 8u;
-                const uint32_t strong_win = (K == 32u) ? 22u : 12u;
+                uint32_t min_win = 8u, strong_win = 12u;
+                m5_df::bigjump_cooldown_thresholds(K, min_win, strong_win);
                 if (!eos_truncated && eval_a < min_win) {
                     mtp->b1_bj_cooldown[sess] = mtp->b1_bj_backoff[sess];
                     mtp->b1_bj_backoff[sess]  = std::min(32u, mtp->b1_bj_backoff[sess] * 2u);
@@ -13030,7 +13037,7 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
     const bool complete_df = !eos_truncated && (tree || actual_kd == df_depth);
     if (use_df) {
         m5_df_observe(eng, sess, df_proposed, df_accepted, tree, path.alternate,
-                      out_count ? out_tokens[0] : -1);
+                      out_count ? out_tokens[0] : -1, sparse_linear_df);
         if (dmtp_ran) m5_df_note_dmtp_cycle(eng, dmtp_agree, dmtp_mtp_win, dmtp_df2_win);
     }
     if (dmtp_gate && tree && !eos_truncated && !sparse_ctx && !pre_probing) {
@@ -14522,7 +14529,7 @@ void m5_mtp_destroy(M5MtpModule* mtp) {
     if (const char* v = std::getenv("SPARKLES_M5_SUFFIX_STATS");
         v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0) {
         std::fprintf(stderr,
-                     "[m5_suffix] tier0_b1=%llu (%llu/%llu) | bj16=%llu (%llu/%llu) | bj32=%llu (%llu/%llu) | tier1_ext=%llu (%llu/%llu) | tier2_batch=%llu (%llu/%llu)\n",
+                     "[m5_suffix] tier0_b1=%llu (%llu/%llu) | bj16=%llu (%llu/%llu) | bj32=%llu (%llu/%llu) | bj64=%llu (%llu/%llu) | tier1_ext=%llu (%llu/%llu) | tier2_batch=%llu (%llu/%llu)\n",
                      (unsigned long long)mtp->suf_b1_cycles.load(std::memory_order_relaxed),
                      (unsigned long long)mtp->suf_b1_accepted.load(std::memory_order_relaxed),
                      (unsigned long long)mtp->suf_b1_drafted.load(std::memory_order_relaxed),
@@ -14532,6 +14539,9 @@ void m5_mtp_destroy(M5MtpModule* mtp) {
                      (unsigned long long)mtp->suf_bj32_cycles.load(std::memory_order_relaxed),
                      (unsigned long long)mtp->suf_bj32_accepted.load(std::memory_order_relaxed),
                      (unsigned long long)mtp->suf_bj32_drafted.load(std::memory_order_relaxed),
+                     (unsigned long long)mtp->suf_bj64_cycles.load(std::memory_order_relaxed),
+                     (unsigned long long)mtp->suf_bj64_accepted.load(std::memory_order_relaxed),
+                     (unsigned long long)mtp->suf_bj64_drafted.load(std::memory_order_relaxed),
                      (unsigned long long)mtp->suf_ext_cycles.load(std::memory_order_relaxed),
                      (unsigned long long)mtp->suf_ext_accepted.load(std::memory_order_relaxed),
                      (unsigned long long)mtp->suf_ext_drafted.load(std::memory_order_relaxed),

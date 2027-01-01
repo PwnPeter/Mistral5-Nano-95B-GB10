@@ -349,6 +349,9 @@ public:
     virtual void suffix_observe_slot(uint32_t sess, int start_pos, const int32_t* tokens, uint32_t n) {
         (void)sess; (void)start_pos; (void)tokens; (void)n;
     }
+    virtual void suffix_set_views_slot(uint32_t sess, const std::vector<std::vector<int32_t>>& views) {
+        (void)sess; (void)views;
+    }
     virtual bool suffix_batch_has_match(uint32_t B, const uint32_t* slot_ids) const {
         (void)B; (void)slot_ids; return false;
     }

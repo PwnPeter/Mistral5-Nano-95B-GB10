@@ -2821,6 +2821,9 @@ struct SparklesScheduler::Impl {
         if (caps.has_suffix_spec) {
             backend->suffix_reset_slot(sl.slot_id);
             backend->suffix_observe_slot(sl.slot_id, 0, sl.live_tokens.data(), (uint32_t)sl.live_tokens.size());
+            if (!ar.spec.copy_views.empty()) {
+                backend->suffix_set_views_slot(sl.slot_id, ar.spec.copy_views);
+            }
         }
 
         if (ar.spec.max_tokens == 0u) {
@@ -4937,7 +4940,8 @@ std::shared_ptr<RequestHandle> SparklesScheduler::submit(RequestSpec spec) {
                 impl_->cfg.think_open_id,
                 impl_->cfg.think_close_id,
                 spec.start_in_think,
-                !spec.allow_think_before_grammar);
+                !spec.allow_think_before_grammar,
+                spec.allow_tool_calls_with_grammar ? impl_->cfg.tool_call_open_id : -1);
         }
         ar->spec        = std::move(spec);
         ar->handle      = handle;

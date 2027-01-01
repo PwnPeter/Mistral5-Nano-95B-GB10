@@ -282,17 +282,29 @@ bool resolve_exact_stoch_sample_outputs(M5Engine* eng,
             q2s->stoch_fallbacks.fetch_add(1ull, std::memory_order_relaxed);
             const __nv_bfloat16* d_row_h = d_hidden + (size_t)t * H;
             const uint32_t sid = slot_ids ? slot_ids[t] : t;
-            if (cudaMemcpyAsync(q2s->d_stoch_fb_sp,   &h_sp[t], sizeof(M5SamplingParams), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-                cudaMemcpyAsync(q2s->d_stoch_fb_slot, &sid,     sizeof(uint32_t),         cudaMemcpyHostToDevice, st) != cudaSuccess) {
+            M5DecodeGraphCache& gc = eng->decode_graphs;
+            const M5SamplingParams* h_sp_src = &h_sp[t];
+            const uint32_t*         h_sl_src = &sid;
+            int32_t*                h_tk_dst = &tok;
+            if (gc.h_sampling && gc.h_slot_ids && gc.h_out_tokens) {
+                gc.h_sampling[0] = h_sp[t];
+                gc.h_slot_ids[0] = sid;
+                h_sp_src         = gc.h_sampling;
+                h_sl_src         = gc.h_slot_ids;
+                h_tk_dst         = gc.h_out_tokens;
+            }
+            if (cudaMemcpyAsync(q2s->d_stoch_fb_sp,   h_sp_src, sizeof(M5SamplingParams), cudaMemcpyHostToDevice, st) != cudaSuccess ||
+                cudaMemcpyAsync(q2s->d_stoch_fb_slot, h_sl_src, sizeof(uint32_t),         cudaMemcpyHostToDevice, st) != cudaSuccess) {
                 return false;
             }
             launch_lm_head_fp32(d_row_h, eng->lm_head, eng->d_logits, 1u, st);
             launch_sample_tokens(eng->d_logits, 1u, V, q2s->d_stoch_fb_sp, eng->d_out_tokens, st,
                                  eng->d_seen_mask, q2s->d_stoch_fb_slot, eng->seen_mask_words);
-            if (cudaMemcpyAsync(&tok, eng->d_out_tokens, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            if (cudaMemcpyAsync(h_tk_dst, eng->d_out_tokens, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
                 cudaStreamSynchronize(st) != cudaSuccess) {
                 return false;
             }
+            if (h_tk_dst != &tok) tok = *h_tk_dst;
         }
         h_out_tokens[t] = tok;
     }
@@ -5807,10 +5819,16 @@ bool run_exact_replay_hit(M5Engine* eng,
     eng->observe_slot_suffix_span(sess, start_pos, &tok_last, 1u);
 
     __nv_bfloat16* d_slot_h = eng->d_slot_hidden + (size_t)sess * c.hidden_size;
+    M5DecodeGraphCache& gc = eng->decode_graphs;
     cudaMemcpyAsync(d_slot_h, s1.d_final_hidden,
                     (size_t)c.hidden_size * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, st);
     if (eng->mtp && m5_mtp_is_ready(eng->mtp)) {
-        cudaMemcpyAsync(eng->d_token_ids, &tok_last, sizeof(int32_t), cudaMemcpyHostToDevice, st);
+        if (gc.h_token_ids) {
+            gc.h_token_ids[0] = tok_last;
+            cudaMemcpyAsync(eng->d_token_ids, gc.h_token_ids, sizeof(int32_t), cudaMemcpyHostToDevice, st);
+        } else {
+            cudaMemcpyAsync(eng->d_token_ids, &tok_last, sizeof(int32_t), cudaMemcpyHostToDevice, st);
+        }
         if (!m5_mtp_ingest_prefill_chunk(eng, eng->mtp, sess, start_pos,
                                          eng->d_token_ids, d_slot_h, 1u)) {
             return false;
@@ -5855,7 +5873,12 @@ bool run_exact_replay_hit(M5Engine* eng,
             cudaMemcpyAsync(q2s->d_stoch_params, q2s->h_stoch_params,
                             sizeof(sparkles::sm121::lm_head_exact_stoch::StochSampleParams),
                             cudaMemcpyHostToDevice, st);
-            cudaMemcpyAsync(eng->d_slot_ids, &sess, sizeof(uint32_t), cudaMemcpyHostToDevice, st);
+            if (gc.h_slot_ids) {
+                gc.h_slot_ids[0] = sess;
+                cudaMemcpyAsync(eng->d_slot_ids, gc.h_slot_ids, sizeof(uint32_t), cudaMemcpyHostToDevice, st);
+            } else {
+                cudaMemcpyAsync(eng->d_slot_ids, &sess, sizeof(uint32_t), cudaMemcpyHostToDevice, st);
+            }
             if (enqueue_lm_head_exact_stoch_sample(eng, d_slot_h, 1u, st)) {
                 M5SamplingParams sp_no_reset = sp;
                 sp_no_reset.presence_reset = false;
@@ -5874,8 +5897,15 @@ bool run_exact_replay_hit(M5Engine* eng,
         cudaMemcpyAsync(eng->d_last_logits + (size_t)sess * c.vocab_size, eng->d_logits,
                         c.vocab_size * sizeof(float), cudaMemcpyDeviceToDevice, st);
         if (sess < eng->slot_last_logits_stale.size()) eng->slot_last_logits_stale[sess] = 0u;
-        cudaMemcpyAsync(eng->d_sampling, &sp, sizeof(M5SamplingParams), cudaMemcpyHostToDevice, st);
-        cudaMemcpyAsync(eng->d_slot_ids, &sess, sizeof(uint32_t), cudaMemcpyHostToDevice, st);
+        if (gc.h_sampling && gc.h_slot_ids) {
+            gc.h_sampling[0] = sp;
+            gc.h_slot_ids[0] = sess;
+            cudaMemcpyAsync(eng->d_sampling, gc.h_sampling, sizeof(M5SamplingParams), cudaMemcpyHostToDevice, st);
+            cudaMemcpyAsync(eng->d_slot_ids, gc.h_slot_ids, sizeof(uint32_t),         cudaMemcpyHostToDevice, st);
+        } else {
+            cudaMemcpyAsync(eng->d_sampling, &sp,   sizeof(M5SamplingParams), cudaMemcpyHostToDevice, st);
+            cudaMemcpyAsync(eng->d_slot_ids, &sess, sizeof(uint32_t),         cudaMemcpyHostToDevice, st);
+        }
         if (sess_masked && eng->d_vocab_masks && eng->d_vocab_mask_active) {
             launch_apply_vocab_bitmask(eng->d_logits, eng->d_vocab_masks, eng->d_vocab_mask_active,
                                        eng->d_slot_ids, 1u, c.vocab_size, eng->vocab_mask_words, st);
@@ -5883,8 +5913,10 @@ bool run_exact_replay_hit(M5Engine* eng,
         launch_sample_tokens(eng->d_logits, 1u, c.vocab_size, eng->d_sampling, eng->d_out_tokens, st,
                              eng->d_seen_mask, eng->d_slot_ids, eng->seen_mask_words);
         int32_t tok = 0;
-        cudaMemcpyAsync(&tok, eng->d_out_tokens, sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+        int32_t* h_tk_dst = gc.h_out_tokens ? gc.h_out_tokens : &tok;
+        cudaMemcpyAsync(h_tk_dst, eng->d_out_tokens, sizeof(int32_t), cudaMemcpyDeviceToHost, st);
         if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+        if (h_tk_dst != &tok) tok = *h_tk_dst;
         if (is_pure_greedy && !s1.has_greedy && !sess_masked) {
             s1.greedy_token = tok;
             s1.has_greedy   = true;
@@ -5926,29 +5958,47 @@ void record_exact_replay_step1(M5Engine* eng,
     const M5Step1KvLayout kvl = compute_step1_kv_layout(eng);
 
     if (snap->gdp_total_bytes > 0u && s1.post_gdp_bytes != snap->gdp_total_bytes) {
-        if (s1.d_post_gdp_bytes) { cudaFree(s1.d_post_gdp_bytes); s1.d_post_gdp_bytes = nullptr; }
-        s1.post_gdp_bytes = 0u;
-        if (cudaMalloc(reinterpret_cast<void**>(&s1.d_post_gdp_bytes), snap->gdp_total_bytes) != cudaSuccess) {
+        if (s1.d_post_gdp_bytes) {
+            eng->prefix_pool_free(s1.d_post_gdp_bytes, s1.post_gdp_pooled);
             s1.d_post_gdp_bytes = nullptr;
+            s1.post_gdp_pooled  = false;
+        }
+        s1.post_gdp_bytes = 0u;
+        if (eng->prefix_pool_alloc(reinterpret_cast<void**>(&s1.d_post_gdp_bytes),
+                                   snap->gdp_total_bytes, s1.post_gdp_pooled) != cudaSuccess) {
+            s1.d_post_gdp_bytes = nullptr;
+            s1.post_gdp_pooled  = false;
             return;
         }
         s1.post_gdp_bytes = snap->gdp_total_bytes;
     }
     if (kvl.total_b > 0u && s1.kv_slice_bytes != kvl.total_b) {
-        if (s1.d_kv_slice) { cudaFree(s1.d_kv_slice); s1.d_kv_slice = nullptr; }
+        if (s1.d_kv_slice) {
+            eng->prefix_pool_free(s1.d_kv_slice, s1.kv_slice_pooled);
+            s1.d_kv_slice      = nullptr;
+            s1.kv_slice_pooled = false;
+        }
         s1.kv_slice_bytes = 0u;
-        if (cudaMalloc(reinterpret_cast<void**>(&s1.d_kv_slice), kvl.total_b) != cudaSuccess) {
-            s1.d_kv_slice = nullptr;
+        if (eng->prefix_pool_alloc(reinterpret_cast<void**>(&s1.d_kv_slice),
+                                   kvl.total_b, s1.kv_slice_pooled) != cudaSuccess) {
+            s1.d_kv_slice      = nullptr;
+            s1.kv_slice_pooled = false;
             return;
         }
         s1.kv_slice_bytes = kvl.total_b;
     }
     if (s1.hidden_size != c.hidden_size) {
-        if (s1.d_final_hidden) { cudaFree(s1.d_final_hidden); s1.d_final_hidden = nullptr; }
+        if (s1.d_final_hidden) {
+            eng->prefix_pool_free(s1.d_final_hidden, s1.final_hidden_pooled);
+            s1.d_final_hidden      = nullptr;
+            s1.final_hidden_pooled = false;
+        }
         s1.hidden_size = 0u;
-        if (cudaMalloc(reinterpret_cast<void**>(&s1.d_final_hidden),
-                       (size_t)c.hidden_size * sizeof(__nv_bfloat16)) != cudaSuccess) {
-            s1.d_final_hidden = nullptr;
+        if (eng->prefix_pool_alloc(reinterpret_cast<void**>(&s1.d_final_hidden),
+                                   (size_t)c.hidden_size * sizeof(__nv_bfloat16),
+                                   s1.final_hidden_pooled) != cudaSuccess) {
+            s1.d_final_hidden      = nullptr;
+            s1.final_hidden_pooled = false;
             return;
         }
         s1.hidden_size = c.hidden_size;
@@ -6066,6 +6116,11 @@ void m5_engine_suffix_reset_slot(M5Engine* eng, uint32_t sess) {
 void m5_engine_suffix_observe_slot(M5Engine* eng, uint32_t sess, int start_pos, const int32_t* tokens, uint32_t n) {
     if (eng && sess < eng->opts.max_batch && start_pos >= 0) {
         eng->observe_slot_suffix_span(sess, (uint32_t)start_pos, tokens, n);
+    }
+}
+void m5_engine_suffix_set_views_slot(M5Engine* eng, uint32_t sess, const std::vector<std::vector<int32_t>>& views) {
+    if (eng && sess < eng->opts.max_batch) {
+        eng->set_slot_suffix_views(sess, views);
     }
 }
 bool m5_engine_suffix_batch_has_match(const M5Engine* eng, uint32_t B, const uint32_t* slot_ids) {

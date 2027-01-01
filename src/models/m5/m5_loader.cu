@@ -4036,9 +4036,42 @@ void m5_engine_free(M5Engine* eng) {
     if (!eng) return;
     if (eng->stream) cudaStreamSynchronize(eng->stream);
     for (M5StateSnapshot* snap : eng->live_snapshots) {
-        if (snap) snap->owner_eng = nullptr;
+        if (snap) {
+            if (snap->step1.d_post_gdp_bytes) {
+                eng->prefix_pool_free(snap->step1.d_post_gdp_bytes, snap->step1.post_gdp_pooled);
+                snap->step1.d_post_gdp_bytes = nullptr;
+            }
+            if (snap->step1.d_kv_slice) {
+                eng->prefix_pool_free(snap->step1.d_kv_slice, snap->step1.kv_slice_pooled);
+                snap->step1.d_kv_slice = nullptr;
+            }
+            if (snap->step1.d_final_hidden) {
+                eng->prefix_pool_free(snap->step1.d_final_hidden, snap->step1.final_hidden_pooled);
+                snap->step1.d_final_hidden = nullptr;
+            }
+            snap->step1.post_gdp_bytes      = 0u;
+            snap->step1.kv_slice_bytes      = 0u;
+            snap->step1.hidden_size         = 0u;
+            snap->step1.valid               = false;
+            snap->step1.has_greedy          = false;
+            snap->step1.post_gdp_pooled     = false;
+            snap->step1.kv_slice_pooled     = false;
+            snap->step1.final_hidden_pooled = false;
+            if (snap->d_gdp_bytes) {
+                eng->prefix_pool_free(snap->d_gdp_bytes, snap->from_mem_pool);
+                snap->d_gdp_bytes   = nullptr;
+                snap->from_mem_pool = false;
+            }
+            snap->owner_eng = nullptr;
+        }
     }
     eng->live_snapshots.clear();
+    if (eng->prefix_mem_pool) {
+        if (eng->stream) cudaStreamSynchronize(eng->stream);
+        (void)cudaMemPoolTrimTo(eng->prefix_mem_pool, 0u);
+        (void)cudaMemPoolDestroy(eng->prefix_mem_pool);
+        eng->prefix_mem_pool = nullptr;
+    }
     eng->decode_graphs.destroy();
     m5_df_free(eng);
     m5_engine_destroy_lm_head_q2(eng);
@@ -4124,15 +4157,23 @@ __global__ void __launch_bounds__(256) k_m5_gdp_snapshot_copy(
     }
 }
 
-void free_step1_replay_buffers(M5Step1ReplayCache& s1) {
-    if (s1.d_post_gdp_bytes) { cudaFree(s1.d_post_gdp_bytes); s1.d_post_gdp_bytes = nullptr; }
-    if (s1.d_kv_slice)       { cudaFree(s1.d_kv_slice);       s1.d_kv_slice       = nullptr; }
-    if (s1.d_final_hidden)   { cudaFree(s1.d_final_hidden);   s1.d_final_hidden   = nullptr; }
-    s1.post_gdp_bytes = 0u;
-    s1.kv_slice_bytes = 0u;
-    s1.hidden_size    = 0u;
-    s1.valid          = false;
-    s1.has_greedy     = false;
+void free_step1_replay_buffers(M5Engine* eng, M5Step1ReplayCache& s1) {
+    auto release = [&](void* ptr, bool pooled) {
+        if (!ptr) return;
+        if (eng) eng->prefix_pool_free(ptr, pooled);
+        else     (void)cudaFree(ptr);
+    };
+    if (s1.d_post_gdp_bytes) { release(s1.d_post_gdp_bytes, s1.post_gdp_pooled);     s1.d_post_gdp_bytes = nullptr; }
+    if (s1.d_kv_slice)       { release(s1.d_kv_slice,       s1.kv_slice_pooled);     s1.d_kv_slice       = nullptr; }
+    if (s1.d_final_hidden)   { release(s1.d_final_hidden,   s1.final_hidden_pooled); s1.d_final_hidden   = nullptr; }
+    s1.post_gdp_bytes      = 0u;
+    s1.kv_slice_bytes      = 0u;
+    s1.hidden_size         = 0u;
+    s1.valid               = false;
+    s1.has_greedy          = false;
+    s1.post_gdp_pooled     = false;
+    s1.kv_slice_pooled     = false;
+    s1.final_hidden_pooled = false;
 }
 
 } /* anonymous namespace */
@@ -4234,7 +4275,8 @@ M5StateSnapshot* m5_engine_alloc_snapshot(M5Engine* eng) {
     snap->ssm_bytes_per_layer  = (size_t)eng->cfg.gdp_num_heads * eng->cfg.gdp_key_head_dim * eng->cfg.gdp_head_dim * sizeof(float);
     snap->gdp_total_bytes      = (size_t)eng->num_gdp_layers * (snap->conv_bytes_per_layer + snap->ssm_bytes_per_layer);
     if (snap->gdp_total_bytes > 0u) {
-        if (cudaMalloc(reinterpret_cast<void**>(&snap->d_gdp_bytes), snap->gdp_total_bytes) != cudaSuccess) {
+        if (eng->prefix_pool_alloc(reinterpret_cast<void**>(&snap->d_gdp_bytes),
+                                   snap->gdp_total_bytes, snap->from_mem_pool) != cudaSuccess) {
             delete snap;
             return nullptr;
         }
@@ -4249,17 +4291,19 @@ M5StateSnapshot* m5_engine_alloc_snapshot(M5Engine* eng) {
 
 void m5_engine_free_snapshot(M5StateSnapshot* snap) {
     if (!snap) return;
-    if (snap->owner_eng) {
-        M5Engine* eng = snap->owner_eng;
+    M5Engine* eng = snap->owner_eng;
+    if (eng) {
         eng->clear_snap_links_for(snap);
         auto it = std::find(eng->live_snapshots.begin(), eng->live_snapshots.end(), snap);
         if (it != eng->live_snapshots.end()) eng->live_snapshots.erase(it);
         snap->owner_eng = nullptr;
     }
-    free_step1_replay_buffers(snap->step1);
+    free_step1_replay_buffers(eng, snap->step1);
     if (snap->d_gdp_bytes) {
-        cudaFree(snap->d_gdp_bytes);
-        snap->d_gdp_bytes = nullptr;
+        if (eng) eng->prefix_pool_free(snap->d_gdp_bytes, snap->from_mem_pool);
+        else     (void)cudaFree(snap->d_gdp_bytes);
+        snap->d_gdp_bytes   = nullptr;
+        snap->from_mem_pool = false;
     }
     delete snap;
 }

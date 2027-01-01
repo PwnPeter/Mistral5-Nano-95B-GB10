@@ -3734,12 +3734,14 @@ ConstrainedDecodeSession::ConstrainedDecodeSession(
     int32_t think_open_id,
     int32_t think_close_id,
     bool thinking_prefilled_open,
-    bool thinking_disabled)
+    bool thinking_disabled,
+    int32_t tool_call_open_id)
     : grammar_(std::move(grammar)),
       vocab_trie_(std::move(vocab_trie)),
       eos_token_ids_(std::move(eos_token_ids)),
       think_open_id_(think_open_id),
-      think_close_id_(think_close_id)
+      think_close_id_(think_close_id),
+      tool_call_open_id_(tool_call_open_id)
 {
     state_ = grammar_ ? grammar_->initial_state() : JsonSchemaGrammar::ParserState{};
     if (thinking_prefilled_open) {
@@ -3758,6 +3760,17 @@ bool ConstrainedDecodeSession::is_eos(int32_t token_id) const {
     return false;
 }
 
+bool ConstrainedDecodeSession::can_open_tool_call() const {
+    if (tool_call_open_id_ < 0) return false;
+    if (phase_ == Phase::THINK_MAY_OPEN) return true;
+    if (phase_ != Phase::JSON_BODY) return false;
+    if (state_.branches.empty()) return false;
+    for (const auto& br : state_.branches) {
+        if (br.root_started || br.root_done) return false;
+    }
+    return true;
+}
+
 void ConstrainedDecodeSession::set_eos_bits(uint32_t* mask_words, uint32_t num_words) const {
     for (int32_t e : eos_token_ids_) {
         if (e >= 0 && ((uint32_t)e >> 5) < num_words) {
@@ -3769,7 +3782,7 @@ void ConstrainedDecodeSession::set_eos_bits(uint32_t* mask_words, uint32_t num_w
 void ConstrainedDecodeSession::fill_allowed_mask(uint32_t* mask_words, uint32_t num_words) const {
     if (!mask_words || num_words == 0u) return;
 
-    if (phase_ == Phase::IN_THINK || phase_ == Phase::DONE) {
+    if (phase_ == Phase::IN_THINK || phase_ == Phase::TOOL_CALL || phase_ == Phase::DONE) {
         std::memset(mask_words, 0xFF, (size_t)num_words * sizeof(uint32_t));
         return;
     }
@@ -3796,6 +3809,10 @@ void ConstrainedDecodeSession::fill_allowed_mask(uint32_t* mask_words, uint32_t 
             set_eos_bits(mask_words, num_words);
         }
     }
+    if (can_open_tool_call() && ((uint32_t)tool_call_open_id_ >> 5) < num_words) {
+        mask_words[(uint32_t)tool_call_open_id_ >> 5] |=
+            (1u << ((uint32_t)tool_call_open_id_ & 31u));
+    }
 
     /* Completeness safety guard: NEVER return an all-zero mask! */
     uint32_t any_bit = 0u;
@@ -3817,7 +3834,11 @@ void ConstrainedDecodeSession::advance(int32_t token_id) {
             phase_ = Phase::IN_THINK;
             return;
         }
-        /* Non-thinking token emitted at step 0 -> lock into JSON mode */
+        if (tool_call_open_id_ >= 0 && token_id == tool_call_open_id_) {
+            phase_ = Phase::TOOL_CALL;
+            return;
+        }
+        /* Non-thinking, non-tool token emitted at step 0 -> lock into JSON mode */
         phase_ = Phase::JSON_BODY;
         /* fall through to advance JSON parser with this token */
     } else if (phase_ == Phase::IN_THINK) {
@@ -3825,11 +3846,15 @@ void ConstrainedDecodeSession::advance(int32_t token_id) {
             phase_ = Phase::JSON_BODY;
         }
         return;
-    } else if (phase_ == Phase::EXPECT_EOS) {
+    } else if (phase_ == Phase::TOOL_CALL || phase_ == Phase::EXPECT_EOS) {
         return;
     }
 
     /* JSON_BODY */
+    if (can_open_tool_call() && token_id == tool_call_open_id_) {
+        phase_ = Phase::TOOL_CALL;
+        return;
+    }
     if (!grammar_ || !vocab_trie_) return;
     if (vocab_trie_->is_special(token_id)) return;
     std::string_view bytes = vocab_trie_->token_bytes(token_id);

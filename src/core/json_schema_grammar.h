@@ -351,9 +351,10 @@ private:
 class ConstrainedDecodeSession {
 public:
     enum class Phase : uint8_t {
-        THINK_MAY_OPEN = 0, /* Step 0: allow think_open OR valid JSON start */
+        THINK_MAY_OPEN = 0, /* Step 0: allow think_open, optional tool_call_open, OR valid JSON start */
         IN_THINK,           /* Unconstrained thinking until think_close */
-        JSON_BODY,          /* Enforcing JsonSchemaGrammar */
+        JSON_BODY,          /* Enforcing JsonSchemaGrammar (allows tool_call_open before root starts) */
+        TOOL_CALL,          /* Unconstrained tool-call emission until EOS */
         EXPECT_EOS,         /* Root JSON complete -> allow ONLY EOS */
         DONE                /* EOS emitted */
     };
@@ -364,12 +365,13 @@ public:
                              int32_t think_open_id,
                              int32_t think_close_id,
                              bool thinking_prefilled_open,
-                             bool thinking_disabled);
+                             bool thinking_disabled,
+                             int32_t tool_call_open_id = -1);
 
     Phase phase() const { return phase_; }
 
     /* True iff logits MUST be masked on the upcoming sampling step.
-     * False during IN_THINK and DONE -> zero CPU/GPU masking overhead! */
+     * False during IN_THINK, TOOL_CALL, and DONE -> zero CPU/GPU masking overhead! */
     bool needs_mask() const {
         return phase_ == Phase::THINK_MAY_OPEN ||
                phase_ == Phase::JSON_BODY ||
@@ -387,14 +389,16 @@ public:
 
 private:
     bool is_eos(int32_t token_id) const;
+    bool can_open_tool_call() const;
     void set_eos_bits(uint32_t* mask_words, uint32_t num_words) const;
 
     std::shared_ptr<const JsonSchemaGrammar> grammar_;
     std::shared_ptr<const VocabTrieIndex>    vocab_trie_;
     std::vector<int32_t>                     eos_token_ids_;
-    int32_t                                  think_open_id_  = -1;
-    int32_t                                  think_close_id_ = -1;
-    Phase                                    phase_          = Phase::JSON_BODY;
+    int32_t                                  think_open_id_     = -1;
+    int32_t                                  think_close_id_    = -1;
+    int32_t                                  tool_call_open_id_ = -1;
+    Phase                                    phase_             = Phase::JSON_BODY;
     JsonSchemaGrammar::ParserState           state_;
 };
 

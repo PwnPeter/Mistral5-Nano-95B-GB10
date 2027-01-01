@@ -184,6 +184,51 @@ inline unsigned probe_interval_env() {
     return parsed > 128ul ? 128u : unsigned(parsed);
 }
 
+// Default-ON deep-context linear DFlash-2 preference (>= 16K sparse ctx):
+// Tree8 at 100K sparse executes two 4-row 100K SDSA indexer scans (24 scans/step) and
+// caps emission at 4 tokens; Linear6/Linear8 shares one 100K indexer scan (12 scans/step)
+// and unlocks d in {3, 5, 7} (100% EXACT_512 bit-exact, zero impact below 16K).
+inline constexpr unsigned SparseLinearMinPos = 16384u;
+
+inline bool sparse_linear_env_enabled() {
+    const char* v = std::getenv("SPARKLES_M5_DF2_SPARSE_LINEAR");
+    if (!v || !*v) return true;
+    return std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 &&
+           std::strcmp(v, "FALSE") != 0 && std::strcmp(v, "off") != 0;
+}
+
+inline bool prefer_sparse_linear_df2(bool sparse_ctx, uint32_t pre_pos,
+                                     bool env_enabled = sparse_linear_env_enabled()) noexcept {
+    return sparse_ctx && pre_pos >= SparseLinearMinPos && env_enabled;
+}
+
+// B==1 MTP deep-probe round cost ratio T_round(kd)/T_round(3):
+// Dense preserves exact Wave 14B+15D ratios; sparse reflects sequential 100K MTP SDSA passes
+// and the K=4 (M_TILES=1) -> K=6/8 (M_TILES=2) grouped-indexer cliff.
+inline float mtp_b1_deep_cost_ratio(bool is_nvfp4, bool sparse_ctx, uint32_t kd) noexcept {
+    if (kd <= 5u) {
+        if (sparse_ctx) return is_nvfp4 ? 1.42f : 1.36f;
+        return is_nvfp4 ? 1.263f : 1.212f;
+    }
+    if (sparse_ctx) return is_nvfp4 ? 1.68f : 1.58f;
+    return is_nvfp4 ? 1.459f : 1.347f;
+}
+
+// Tier-1 MTP-3 + Suffix tail-extension mid-cycle sync gate & miss backoff:
+// Prevents unconditional per-step cudaStreamSynchronize() stalls on prose and 100K sparse
+// streams where suffix tails almost never qualify.
+inline bool tier1_ext_probe_eligible(bool sparse_ctx, uint32_t spec_rounds, float pb_cur,
+                                     uint32_t cooldown, bool has_repeat, size_t suffix_size) noexcept {
+    return !sparse_ctx && spec_rounds >= 4u && pb_cur >= 0.72f &&
+           cooldown == 0u && has_repeat && suffix_size >= 16u;
+}
+
+inline void tier1_ext_record_miss(uint32_t& cooldown, uint32_t& backoff) noexcept {
+    const uint32_t cur = std::max(8u, backoff);
+    cooldown = cur;
+    backoff  = std::min(64u, cur * 2u);
+}
+
 // Auto DMTP skips sparse long contexts (where 100K Sparse DSA MTP-1 competes with
 // O(window) DFlash-2), arbiter probes (avoid distorting ProbeDFlash), and non-greedy
 // auto cycles (stochastic cannot use the zero-scan joint head). Explicit DMTP modes
@@ -731,12 +776,16 @@ private:
 struct DflLenCost {
     static constexpr float kSideScale = 0.37f;
     static constexpr float kTreeFixMs = 0.75f;
-    // Calibrated GB10 full-round ms for d in {3, 5, 7} (FP8 default vs Strict BF16).
+    // Calibrated GB10 full-round ms for d in {3, 5, 7} (FP8 default vs Strict BF16,
+    // dense vs deep sparse where the single 100K SDSA scan amortizes across K=4/6/8).
     float ms3 = 29.2f;
     float ms5 = 32.0f;
     float ms7 = 34.4f;
 
-    static constexpr DflLenCost for_mode(bool bf16_mode) noexcept {
+    static constexpr DflLenCost for_mode(bool bf16_mode, bool sparse_ctx = false) noexcept {
+        if (sparse_ctx) {
+            return bf16_mode ? DflLenCost{41.0f, 43.2f, 45.6f} : DflLenCost{33.5f, 35.2f, 37.2f};
+        }
         return bf16_mode ? DflLenCost{36.5f, 39.2f, 42.0f} : DflLenCost{29.2f, 32.0f, 34.4f};
     }
 
@@ -941,7 +990,8 @@ struct History {
             tree_full_streak = 0u;
         }
     }
-    void observe(unsigned proposed, unsigned accepted, const float* qp = nullptr, bool bf16_mode = false) {
+    void observe(unsigned proposed, unsigned accepted, const float* qp = nullptr,
+                 bool bf16_mode = false, bool sparse_ctx = false) {
         if (proposed != depth || accepted > proposed) return; // EOS/page/budget tail
         for (unsigned j = 0; j < (accepted < proposed ? 7u : proposed); ++j)
             survival[j] += .125f * (float(j < accepted) - survival[j]);
@@ -958,7 +1008,7 @@ struct History {
 
         // 3-tier adaptive depth d in {3, 5, 7} using dfl_conf32 + dfl_len expected-tokens/ms
         // over calibrated FP8/BF16 GB10 round costs, with streak>=2 jump to d=7.
-        const DflLenCost cost = DflLenCost::for_mode(bf16_mode);
+        const DflLenCost cost = DflLenCost::for_mode(bf16_mode, sparse_ctx);
         const float y3 = 1.f + survival[0] + survival[1] + survival[2];
         const float y5 = y3 + survival[3] + survival[4];
         const float y7 = y5 + survival[5] + survival[6];
@@ -977,7 +1027,8 @@ struct History {
         if (streak >= 2u && depth < 7u) {
             depth = 7u;
             streak = 0u;
-        } else if (best != depth && (have_conf || best_rate > current_rate * 1.015f)) {
+        } else if (best != depth && (best > depth || accepted < proposed) &&
+                   (have_conf || best_rate > current_rate * 1.015f)) {
             depth = best;
             streak = 0u;
         }

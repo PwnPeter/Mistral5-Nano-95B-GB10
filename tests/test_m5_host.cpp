@@ -5000,6 +5000,208 @@ int test_m5_graph_lru() {
     return 0;
 }
 
+int test_m5_w16_c1_sparse_and_sync_guard() {
+    using namespace m5_df;
+
+    // 1. Tier-1 mid-cycle sync guard: disabled on sparse_ctx, warmup < 4, low pb_cur, or active cooldown.
+    CHECK(!tier1_ext_probe_eligible(/*sparse=*/true, 10u, 0.90f, 0u, true, 100000u),
+          "sparse 100K context must never stall on Tier-1 mid-cycle sync");
+    CHECK(!tier1_ext_probe_eligible(false, 2u, 0.90f, 0u, true, 256u),
+          "Tier-1 probe waits for 4 warmup rounds");
+    CHECK(!tier1_ext_probe_eligible(false, 8u, 0.68f, 0u, true, 256u),
+          "Tier-1 probe requires pb_cur >= 0.72");
+    CHECK(tier1_ext_probe_eligible(false, 8u, 0.78f, 0u, true, 256u),
+          "Tier-1 probe eligible on dense high-p repeating stream");
+
+    // 2. Exponential miss backoff prevents repeated empty cudaStreamSynchronize() stalls on prose.
+    uint32_t cd = 0u, bo = 6u;
+    tier1_ext_record_miss(cd, bo);
+    CHECK(cd == 8u && bo == 16u, "first miss sets cooldown=8, backoff=16");
+    tier1_ext_record_miss(cd, bo);
+    CHECK(cd == 16u && bo == 32u, "second miss sets cooldown=16, backoff=32");
+    tier1_ext_record_miss(cd, bo);
+    CHECK(cd == 32u && bo == 64u, "third miss sets cooldown=32, backoff=64");
+    tier1_ext_record_miss(cd, bo);
+    CHECK(cd == 64u && bo == 64u, "miss backoff caps cleanly at 64");
+
+    // 3. Deep-context (>=16K) linear DFlash-2 preference halves 100K SDSA indexer scans (24 -> 12).
+    CHECK(sparse_linear_env_enabled(), "SPARKLES_M5_DF2_SPARSE_LINEAR defaults ON");
+    CHECK(!prefer_sparse_linear_df2(false, 100000u, true), "dense context keeps Tree8");
+    CHECK(!prefer_sparse_linear_df2(true, 4096u, true), "short sparse context (<16K) keeps Tree8");
+    CHECK(prefer_sparse_linear_df2(true, 16384u, true), ">=16K sparse context selects Linear6/Linear8");
+    CHECK(prefer_sparse_linear_df2(true, 100000u, true), "100K sparse context selects Linear6/Linear8");
+    CHECK(!prefer_sparse_linear_df2(true, 100000u, false), "env opt-out restores Tree8");
+
+    // 4. Sparse DflLenCost adapts depth cleanly across {3, 5, 7} in both FP8 and BF16.
+    const auto fp8_sp  = DflLenCost::for_mode(false, true);
+    const auto bf16_sp = DflLenCost::for_mode(true, true);
+    CHECK(fp8_sp.ms7 / fp8_sp.ms3 < DflLenCost::for_mode(false, false).ms7 / DflLenCost::for_mode(false, false).ms3,
+          "sparse 100K amortized indexer yields flatter ms7/ms3 cost ratio in FP8");
+    CHECK(bf16_sp.ms7 / bf16_sp.ms3 < DflLenCost::for_mode(true, false).ms7 / DflLenCost::for_mode(true, false).ms3,
+          "sparse 100K amortized indexer yields flatter ms7/ms3 cost ratio in BF16");
+    History h{};
+    const float lo_qp[7] = {0.35f, 0.28f, 0.20f, 0.15f, 0.10f, 0.08f, 0.05f};
+    for (int i = 0; i < 6; ++i) h.observe(h.depth, 1u, lo_qp, false, /*sparse_ctx=*/true);
+    CHECK(h.depth == 3u, "sparse linear DFlash-2 drops to d=3 on high-entropy tokens");
+    const float hi_qp[7] = {0.95f, 0.93f, 0.91f, 0.89f, 0.87f, 0.85f, 0.82f};
+    for (int i = 0; i < 4; ++i) h.observe(h.depth, h.depth, hi_qp, false, /*sparse_ctx=*/true);
+    CHECK(h.depth == 7u, "sparse linear DFlash-2 recovers to d=7 on high-predictability spans");
+
+    // 5. B==1 MTP deep cost ratios preserve exact dense calibration while pricing 100K sparse passes.
+    CHECK(std::fabs(mtp_b1_deep_cost_ratio(false, false, 5u) - 1.212f) < 1e-6f, "dense FP8 k=5 prior preserved");
+    CHECK(std::fabs(mtp_b1_deep_cost_ratio(false, false, 7u) - 1.347f) < 1e-6f, "dense FP8 k=7 prior preserved");
+    CHECK(mtp_b1_deep_cost_ratio(false, true, 5u) > mtp_b1_deep_cost_ratio(false, false, 5u),
+          "sparse 100K FP8 k=5 prices sequential sparse MTP passes higher");
+    CHECK(mtp_b1_deep_cost_ratio(false, true, 7u) > mtp_b1_deep_cost_ratio(false, false, 7u),
+          "sparse 100K FP8 k=7 prices sequential sparse MTP passes higher");
+
+    std::puts("[PASS] W16 C1 sync-stall elimination, 100K sparse-linear DFlash-2 & sparse MTP cost calibration");
+    return 0;
+}
+
+int test_m5_w16_prompt_views_and_bigjump() {
+    using namespace sparkles::m5;
+    using namespace m5_df;
+
+    // 1. Line-number prefix parsing across all supported tool formats ("12|", "12:", "12\t", "12->", "L12:").
+    {
+        uint64_t num = 0ull;
+        CHECK(prompt_view_line_number_len("   42|  int x = 1;\n", &num) == 6u && num == 42ull, "pipe format");
+        CHECK(prompt_view_line_number_len("L108: return 0;\n", &num) == 5u && num == 108ull, "L-colon format");
+        CHECK(prompt_view_line_number_len("  7\tfoo();\n", &num) == 4u && num == 7ull, "tab format");
+        CHECK(prompt_view_line_number_len(" 12\xE2\x86\x92    bar();\n", &num) == 6u && num == 12ull, "arrow format");
+        CHECK(prompt_view_line_number_len("not numbered\n", &num) == 0u, "plain line rejected");
+        CHECK(prompt_view_line_number_len("12 : spaced colon\n", &num) == 0u, "spaced colon rejected");
+    }
+
+    // 2. Numbered listing extraction, indentation preservation, CRLF normalization, plain prose fast-path & tool JSON views.
+    {
+        std::vector<std::string> views;
+        size_t rem = 65536u;
+        extract_prompt_view_texts_from_text("Just ordinary English prose without any line numbers at all.",
+                                            false, true, views, rem);
+        CHECK(views.empty(), "plain prose produces zero prompt views");
+
+        const std::string listing =
+            "Header\r\n"
+            "  10| def alpha(x):\r\n"
+            "  11|     return x + 1\r\n"
+            "  12| def beta(y):\r\n"
+            "  13|     return alpha(y) * 2\r\n";
+        extract_prompt_view_texts_from_text(listing, false, true, views, rem);
+        CHECK(views.size() == 2u, "numbered listing emits both bare and json-body views");
+        CHECK(views[0] == "def alpha(x):\n    return x + 1\ndef beta(y):\n    return alpha(y) * 2\n",
+              "bare view strips line numbers, normalizes CRLF, and preserves indentation");
+        CHECK(views[1].find("\\n    return x + 1\\n") != std::string::npos,
+              "json-body view escapes newlines for JSON tool-call edits");
+
+        std::vector<std::string> tool_views;
+        rem = 65536u;
+        const std::string plain_tool =
+            "{\"status\":\"ok\"}\nline_one_payload = \"hello\"\nline_two_payload = \"world\\path\"\n";
+        extract_prompt_view_texts_from_text(plain_tool, /*is_tool=*/true, /*emit_json=*/true, tool_views, rem);
+        CHECK(tool_views.size() == 1u && tool_views[0].find("\\\"hello\\\"") != std::string::npos,
+              "plain tool output emits escaped JSON-string view");
+    }
+
+    // 3. 128-probe deep scan finds a match past probe 64 while staying bounded by MAX_COMPARISONS=4096.
+    {
+        CHECK(M5ConsensusSuffix::MAX_PROBE == 128 && M5ConsensusSuffix::MAX_COMPARISONS == 4096,
+              "M5ConsensusSuffix widened to 128 probes with 4096-comparison bound");
+        M5ConsensusSuffix cs;
+        std::vector<int32_t> hist;
+        // Earliest long 14-token match at index 0..13 followed by target continuation 9001..9008
+        for (int i = 0; i < 14; ++i) hist.push_back(2000 + i);
+        for (int i = 0; i < 8; ++i)  hist.push_back(9001 + i);
+        // Push 80 short distractors sharing only the final 3-gram (2011, 2012, 2013) so the true match is at probe #81!
+        for (int d = 0; d < 80; ++d) {
+            hist.push_back(5000 + d);
+            hist.push_back(2011);
+            hist.push_back(2012);
+            hist.push_back(2013);
+            hist.push_back(6000 + d);
+        }
+        // Query tail matching all 14 tokens 2000..2013
+        for (int i = 0; i < 14; ++i) hist.push_back(2000 + i);
+        cs.observe_span(0u, hist.data(), static_cast<uint32_t>(hist.size()));
+        const auto m = cs.lookup_with_extra(nullptr, 0, 7, /*allow_2gram=*/false, 1000);
+        CHECK(m.match_len == 14 && m.count == 7 && m.tokens[0] == 9001 && m.tokens[6] == 9007,
+              "128-probe window recovers deep match at probe #81 past old 64-probe cutoff");
+    }
+
+    // 4. Per-request isolated PromptViews integration into CopySuffixController (hits, strong_consensus, resume, isolation, control barrier).
+    {
+        M5ConsensusSuffix cs_slot0, cs_slot1;
+        CopySuffixController ctrl;
+        ctrl.init(2u);
+
+        // Prompt view contains 20 stripped code tokens [3000..3019], then control token 50, then [3020..3030].
+        std::vector<int32_t> view;
+        for (int i = 0; i < 20; ++i) view.push_back(3000 + i);
+        view.push_back(50); /* control token barrier (< 1000) */
+        for (int i = 0; i < 11; ++i) view.push_back(3020 + i);
+
+        // Slot 0 history has NO raw repeat (only the 12-token prefix [3000..3011] being written now).
+        std::vector<int32_t> h0;
+        for (int i = 0; i < 12; ++i) h0.push_back(3000 + i);
+        cs_slot0.observe_span(0u, h0.data(), static_cast<uint32_t>(h0.size()));
+        cs_slot0.set_copy_views({view});
+        CHECK(!cs_slot0.has_repeat() && cs_slot0.has_copy_views(), "slot 0 has views without raw repeats");
+
+        // Slot 1 has identical prefix tokens but NO views -> must NOT see slot 0's views!
+        cs_slot1.observe_span(0u, h0.data(), static_cast<uint32_t>(h0.size()));
+        const auto p1 = ctrl.propose(1u, cs_slot1, 11u, 3011, 7u, false, 1000);
+        CHECK(!p1.active, "PromptViews strictly isolated per request slot");
+
+        const auto p0 = ctrl.propose(0u, cs_slot0, 11u, 3011, 7u, false, 1000);
+        CHECK(p0.active && p0.from_view && p0.strong_consensus && p0.kd == 7u &&
+              p0.tokens[0] == 3012 && p0.tokens[6] == 3018,
+              "12-token PromptViews match yields strong_consensus K=8 proposal");
+        // Verify control-token barrier: advancing to 3016 leaves only 3 tokens [3017,3018,3019] before control 50.
+        ctrl.observe(0u, p0.request_epoch, p0.kd, 5u, false, p0.from_view, p0.view_start);
+        CHECK(ctrl.slot_state(0u)->view_resume_valid, "accepted view proposal arms resume window");
+        const std::vector<int32_t> next5 = {3012, 3013, 3014, 3015, 3016};
+        cs_slot0.observe_emitted(11u, next5.data(), 5u);
+        const auto p0_bar = ctrl.propose(0u, cs_slot0, 16u, 3016, 7u, false, 1000);
+        CHECK(p0_bar.active && p0_bar.from_view && p0_bar.kd == 3u &&
+              p0_bar.tokens[0] == 3017 && p0_bar.tokens[2] == 3019,
+              "PromptViews stops strictly before control token (< 1000)");
+
+        // Resetting slot 0 wipes PromptViews completely (zero cross-user leakage on slot reuse).
+        cs_slot0.reset();
+        CHECK(!cs_slot0.has_copy_views(), "reset() clears PromptViews on slot reuse");
+    }
+
+    // 5. Big-Jump K=64 cooldown thresholds & EMA-gated selection under CopySuffix.
+    {
+        uint32_t min_w = 0u, strong_w = 0u;
+        bigjump_cooldown_thresholds(16u, min_w, strong_w);
+        CHECK(min_w == 8u && strong_w == 12u, "K=16 BigJump thresholds");
+        bigjump_cooldown_thresholds(32u, min_w, strong_w);
+        CHECK(min_w == 14u && strong_w == 22u, "K=32 BigJump thresholds");
+        bigjump_cooldown_thresholds(64u, min_w, strong_w);
+        CHECK(min_w == 28u && strong_w == 44u, "K=64 BigJump thresholds fixed (not 8/12)");
+
+        M5ConsensusSuffixMatch long_m{};
+        long_m.match_len = 24;
+        long_m.count     = 63;
+        long_m.raw_count = 63;
+        long_m.n_ties    = 1;
+        CHECK(select_copy_bigjump_kd(long_m, 63u, false, 0.96f, false, 7u) == 63u,
+              "ultra-long 24-tok match with warm EMA selects K=64 BigJump");
+        M5ConsensusSuffixMatch short_m{};
+        short_m.match_len = 12;
+        short_m.count     = 15;
+        short_m.raw_count = 15;
+        short_m.n_ties    = 1;
+        CHECK(select_copy_bigjump_kd(short_m, 63u, /*in_cool=*/true, 0.85f, false, 7u) == 0u,
+              "BigJump cooldown keeps short 12-tok match in fast Fork-Join CopySuffix K=8");
+    }
+
+    std::puts("[PASS] W16 PromptViews dual-view copy sources, 128-probe bounded scan & K=64 BigJump hardening");
+    return 0;
+}
+
 } /* anonymous namespace */
 
 int main(int argc, char** argv) {
@@ -5026,6 +5228,8 @@ int main(int argc, char** argv) {
     if (rc == 0 && test_m5_w14_dispatch() != 0) rc = 1;
     if (rc == 0 && test_m5_w15_screen_bound() != 0) rc = 1;
     if (rc == 0 && test_m5_w15_copy_suffix() != 0) rc = 1;
+    if (rc == 0 && test_m5_w16_c1_sparse_and_sync_guard() != 0) rc = 1;
+    if (rc == 0 && test_m5_w16_prompt_views_and_bigjump() != 0) rc = 1;
     if (rc == 0 && test_m5_graph_lru() != 0) rc = 1;
     if (rc == 0 && test_m5_dflash2() != 0) rc = 1;
     if (rc == 0 && test_nano_flash_patterns_and_config(tmp_dir) != 0) rc = 1;

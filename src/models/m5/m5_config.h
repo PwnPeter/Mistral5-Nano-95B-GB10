@@ -448,6 +448,8 @@ bool     m5_engine_copy_kv_page(M5Engine* eng, int32_t dst_page, int32_t src_pag
 void m5_engine_suffix_reset_slot(M5Engine* eng, uint32_t sess);
 void m5_engine_suffix_observe_slot(M5Engine* eng, uint32_t sess,
                                    int start_pos, const int32_t* tokens, uint32_t n);
+void m5_engine_suffix_set_views_slot(M5Engine* eng, uint32_t sess,
+                                     const std::vector<std::vector<int32_t>>& views);
 bool m5_engine_suffix_batch_has_match(const M5Engine* eng, uint32_t B, const uint32_t* slot_ids);
 
 /* Runtime .svec activation steering (zero overhead when unloaded) */

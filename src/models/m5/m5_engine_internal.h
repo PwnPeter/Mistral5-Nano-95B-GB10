@@ -15,6 +15,8 @@
 #include <utility>
 #include <vector>
 
+#include "core/prompt_views.h"
+
 #ifndef M5_CONSENSUS_SUFFIX_HOST_ONLY
 #include "m5_config.h"
 #include "m5_graph_lru.h"
@@ -379,11 +381,12 @@ struct M5ConsensusSuffixMatch {
  *   - Lazy hash-table allocation (0 bytes for idle slots) + O(1) duplicate suppression. */
 class M5ConsensusSuffix {
 public:
-    static constexpr int MAX_MATCH   = 64;
-    static constexpr int BUCKETS     = 65536;
-    static constexpr int MAX_PROBE   = 64;
-    static constexpr int MAX_TIES    = 16;
-    static constexpr int DEFAULT_CAP = 131072;
+    static constexpr int MAX_MATCH       = 64;
+    static constexpr int BUCKETS         = 65536;
+    static constexpr int MAX_PROBE       = 128;
+    static constexpr int MAX_COMPARISONS = 4096;
+    static constexpr int MAX_TIES        = 16;
+    static constexpr int DEFAULT_CAP     = 131072;
 
     explicit M5ConsensusSuffix(int cap_tokens = DEFAULT_CAP)
         : cap_tokens_(std::max(cap_tokens, 64)) {}
@@ -393,6 +396,7 @@ public:
         prev3_.clear();
         prev2_.clear();
         prev1_.clear();
+        views_.clear();
         origin_pos_ = 0;
         next_pos_   = 0u;
         last_tok_   = -1;
@@ -400,6 +404,32 @@ public:
         ++request_epoch_;
         if (request_epoch_ == 0ull) request_epoch_ = 1ull;
         if (!head3_.empty()) bump_gen();
+    }
+
+    void set_copy_views(const std::vector<std::vector<int32_t>>& views) {
+        views_.set_views(views);
+    }
+
+    void clear_copy_views() noexcept {
+        views_.clear();
+    }
+
+    bool has_copy_views() const noexcept {
+        return !views_.empty();
+    }
+
+    size_t copy_view_tokens() const noexcept {
+        return views_.token_count();
+    }
+
+    sparkles::m5::M5PromptViewMatch lookup_copy_views(const int32_t* extra, int n_extra,
+                                                      int max_tokens, int32_t min_normal_tok,
+                                                      bool has_resume = false,
+                                                      uint32_t resume_pos = 0u) const noexcept {
+        if (views_.empty() || hist_.empty()) return sparkles::m5::M5PromptViewMatch{};
+        return views_.lookup(hist_.data(), static_cast<int>(hist_.size()),
+                             extra, n_extra, max_tokens, min_normal_tok,
+                             has_resume, resume_pos);
     }
 
     void truncate_to(uint32_t pos) noexcept {
@@ -545,18 +575,20 @@ public:
         int n_ties  = 0;
         int best_ml = 0;
 
-        /* 1. Longest 3+-gram match */
+        /* 1. Longest 3+-gram match (128-probe deep scan with 4096-comparison bound -> < 5 us ceiling) */
         if (qlen >= 4 && max_p >= 2) {
             const int32_t  t2 = qget(qlen - 3);
             const uint32_t h3 = hash3(t2, t1, t0) & static_cast<uint32_t>(BUCKETS - 1);
             if (head3_gen_[h3] == gen_) {
                 int probed = 0;
-                for (int p = head3_[h3]; p >= 2 && probed < MAX_PROBE;
+                int comparisons = 0;
+                for (int p = head3_[h3]; p >= 2 && probed < MAX_PROBE && comparisons < MAX_COMPARISONS;
                      p = prev3_[static_cast<size_t>(p)], ++probed) {
                     if (p > max_p) continue;
                     if (hist_[static_cast<size_t>(p)] != t0 ||
                         hist_[static_cast<size_t>(p - 1)] != t1 ||
                         hist_[static_cast<size_t>(p - 2)] != t2) {
+                        comparisons += 3;
                         continue;
                     }
                     const int max_back = std::min({MAX_MATCH, p + 1, qlen});
@@ -565,6 +597,7 @@ public:
                            hist_[static_cast<size_t>(p - ml)] == qget(qlen - 1 - ml)) {
                         ++ml;
                     }
+                    comparisons += ml;
                     if (ml > best_ml) {
                         best_ml = ml;
                         ties[0] = p;
@@ -1177,8 +1210,9 @@ private:
     std::vector<uint16_t> head3_gen_;
     std::vector<int32_t>  head2_;
     std::vector<uint16_t> head2_gen_;
-    std::vector<int32_t>  head1_;
-    std::vector<uint16_t> head1_gen_;
+    std::vector<int32_t>            head1_;
+    std::vector<uint16_t>           head1_gen_;
+    sparkles::m5::M5PromptViewIndex views_;
 };
 
 #ifndef M5_CONSENSUS_SUFFIX_HOST_ONLY
@@ -1257,8 +1291,11 @@ struct M5Step1ReplayCache {
     size_t         post_gdp_bytes   = 0u;
     uint8_t*       d_kv_slice       = nullptr;
     size_t         kv_slice_bytes   = 0u;
-    __nv_bfloat16* d_final_hidden   = nullptr;
-    uint32_t       hidden_size      = 0u;
+    __nv_bfloat16* d_final_hidden      = nullptr;
+    uint32_t       hidden_size         = 0u;
+    bool           post_gdp_pooled     = false;
+    bool           kv_slice_pooled     = false;
+    bool           final_hidden_pooled = false;
 };
 
 struct M5StateSnapshot {
@@ -1270,6 +1307,7 @@ struct M5StateSnapshot {
     size_t                gdp_total_bytes      = 0u;
     /* Contiguous device allocation for 1-launch GPU gather/scatter (replaces pageable vector). */
     uint8_t*              d_gdp_bytes          = nullptr;
+    bool                  from_mem_pool        = false;
     bool                  has_mtp              = false;
     std::vector<uint8_t>  mtp_bytes;
     /* Track 7A: contiguous MTP KV + DSA indexer history for lossless prefix-cache hits */
@@ -1577,6 +1615,13 @@ struct M5Engine {
         }
     }
 
+    inline void set_slot_suffix_views(uint32_t sess, const std::vector<std::vector<int32_t>>& views) {
+        if (!suffix_runtime_enabled()) return;
+        if (M5ConsensusSuffix* cs = get_slot_suffix(sess)) {
+            cs->set_copy_views(views);
+        }
+    }
+
     inline M5ConsensusSuffixMatch lookup_slot_suffix(uint32_t sess,
                                                      const int32_t* extra = nullptr,
                                                      int n_extra = 0,
@@ -1811,9 +1856,65 @@ struct M5Engine {
     std::vector<M5SlotSnapLink>   sess_restored_snap;
     std::vector<M5StateSnapshot*> live_snapshots;
     uint64_t                      next_snap_content_gen = 1ull;
+    cudaMemPool_t                 prefix_mem_pool        = nullptr;
+    bool                          prefix_mem_pool_inited = false;
     std::atomic<uint64_t>         exact_replay_hits{0ull};
     std::atomic<uint64_t>         exact_replay_greedy_skips{0ull};
     std::atomic<uint64_t>         exact_replay_captures{0ull};
+
+    /* Async CUDA stream-ordered memory pool for prefix snapshots & step-1 replay buffers
+     * (adapted from Infernix 002a27a1, Apache-2.0): eliminates synchronous driver-wide
+     * cudaMalloc/cudaFree stalls during checkpoint allocation and eviction. */
+    inline void ensure_prefix_mem_pool() noexcept {
+        if (prefix_mem_pool_inited) return;
+        prefix_mem_pool_inited = true;
+        const char* env = std::getenv("SPARKLES_M5_PREFIX_MEMPOOL");
+        if (env && *env && (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 ||
+                            std::strcmp(env, "FALSE") == 0 || std::strcmp(env, "off") == 0)) {
+            return;
+        }
+        int mempool_ok = 0;
+        if (cudaDeviceGetAttribute(&mempool_ok, cudaDevAttrMemoryPoolsSupported, 0) != cudaSuccess ||
+            mempool_ok == 0) {
+            (void)cudaGetLastError();
+            return;
+        }
+        cudaMemPoolProps props{};
+        props.allocType     = cudaMemAllocationTypePinned;
+        props.handleTypes   = cudaMemHandleTypeNone;
+        props.location.type = cudaMemLocationTypeDevice;
+        props.location.id   = 0;
+        if (cudaMemPoolCreate(&prefix_mem_pool, &props) == cudaSuccess) {
+            uint64_t threshold = (uint64_t)2ull << 30; /* retain up to 2 GiB pooled for instant reuse */
+            (void)cudaMemPoolSetAttribute(prefix_mem_pool, cudaMemPoolAttrReleaseThreshold, &threshold);
+        } else {
+            (void)cudaGetLastError();
+            prefix_mem_pool = nullptr;
+        }
+    }
+
+    inline cudaError_t prefix_pool_alloc(void** ptr, size_t bytes, bool& from_pool) noexcept {
+        ensure_prefix_mem_pool();
+        if (prefix_mem_pool && stream) {
+            const cudaError_t err = cudaMallocFromPoolAsync(ptr, bytes, prefix_mem_pool, stream);
+            if (err == cudaSuccess) {
+                from_pool = true;
+                return cudaSuccess;
+            }
+            (void)cudaGetLastError();
+        }
+        from_pool = false;
+        return cudaMalloc(ptr, bytes);
+    }
+
+    inline void prefix_pool_free(void* ptr, bool from_pool) noexcept {
+        if (!ptr) return;
+        if (from_pool && stream) {
+            (void)cudaFreeAsync(ptr, stream);
+        } else {
+            (void)cudaFree(ptr);
+        }
+    }
 
     inline void clear_slot_snap_links(uint32_t sess) noexcept {
         if (sess < sess_last_saved_snap.size()) sess_last_saved_snap[sess] = M5SlotSnapLink{};
@@ -1984,7 +2085,8 @@ void m5_df_note_prefill_bypass(M5Engine* eng);
 void m5_df_prompt(M5Engine* eng, uint32_t slot, const int32_t* tokens, uint32_t count);
 void m5_df_account_cycle(M5Engine* eng, uint32_t slot, bool df, uint32_t emitted, uint64_t ns);
 void m5_df_observe(M5Engine* eng, uint32_t slot, uint32_t proposed, uint32_t accepted,
-                   bool tree = false, bool alternate = false, int32_t first_emitted = -1);
+                   bool tree = false, bool alternate = false, int32_t first_emitted = -1,
+                   bool sparse_linear = false);
 bool m5_df_hybrid_mtp_enabled(const M5Engine* eng);
 bool m5_df_should_use_mtp(M5Engine* eng, uint32_t slot);
 void m5_df_observe_mtp(M5Engine* eng, uint32_t slot, uint32_t proposed, uint32_t accepted);

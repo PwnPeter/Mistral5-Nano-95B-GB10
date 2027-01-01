@@ -41,17 +41,31 @@ Upstream & Third-Party Credits
   L2::128B streaming (src/models/m5/kernels_moe.cu), and 16-warp 48-CTA cooperative
   fused conv+GDP prefill kernel (src/models/m5/kernels_gdp.cu). Full MIT license
   notices are preserved in the corresponding source files.
-- Selected Speculative Decoding Techniques (Apache License, Version 2.0):
+- Selected Speculative Decoding & Serving Techniques (Apache License, Version 2.0):
   PlusTen-AI/Mistral-5-Nano-TP1-2 (https://github.com/PlusTen-AI/Mistral-5-Nano-TP1-2,
-  commit 847ab48) — warp-32 dfl_conf32 confidence softmax and dfl_len expected-tok/ms
-  depth/spine heuristics (src/models/m5/m5_df_kernels.cuh, m5_dflash2.h, m5_dflash2.cu),
-  SE-gated statistical arbiter probe extension (src/models/m5/m5_dflash2.h), and
-  per-slot shared-round copy drafting (src/models/m5/m5_mtp.cu). Licensed under the
-  Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+  commits 847ab48 & 3b43182) — warp-32 dfl_conf32 confidence softmax and dfl_len
+  expected-tok/ms depth/spine heuristics (src/models/m5/m5_df_kernels.cuh,
+  m5_dflash2.h, m5_dflash2.cu), SE-gated statistical arbiter probe extension
+  (src/models/m5/m5_dflash2.h), per-slot shared-round copy drafting
+  (src/models/m5/m5_mtp.cu), and response_format + tools coexistence in constrained
+  decoding (src/core/json_schema_grammar.h/.cpp, src/sparkles_server.cpp).
+  Licensed under the Apache License, Version 2.0
+  (http://www.apache.org/licenses/LICENSE-2.0).
 - Selected Serving Techniques (MIT License):
   andginja/spark.cu (https://github.com/andginja/spark.cu, commit 7163a1df) —
   chat_template_kwargs.thinking immediate visible-TTFT handling
   (src/sparkles_server.cpp).
+- Selected Wide-Residual Kernel Techniques (MIT License):
+  jesdga95/basalt (https://github.com/jesdga95/basalt, commit 81234d48) —
+  warp-lane parallel residual gate evaluation for Mistral 5 R=3 wide streams
+  (src/models/m5/kernels_core.cu).
+- Selected Per-Request PromptViews & Tool Copy-Source Techniques:
+  gufo-org/gufo (MIT License, Copyright (c) gufo contributors, PRs #2664 & #2696)
+  and eugene-kamenev/Infernix-dgx-spark-gb10 (Apache License, Version 2.0,
+  commits b896a969 & 002a27a1) — per-request isolated line-number-stripped and
+  JSON-escaped copy sources with bounded 4-gram resume lookup (src/core/prompt_views.h,
+  src/models/m5/m5_copy_suffix.h, src/sparkles_server.cpp) and async cudaMemPool_t
+  prefix snapshot pooling (src/models/m5/m5_engine_internal.h, m5_loader.cu, m5_engine.cu).
 - Selected CUDA Graph Cache Eviction Policy (Apache License, Version 2.0):
   MiaAI-Lab/NemoChonk-Engine (https://github.com/MiaAI-Lab/NemoChonk-Engine,
   PR #116) — optional LRU cap on captured CUDA graphs

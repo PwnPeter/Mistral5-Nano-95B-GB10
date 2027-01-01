@@ -26,16 +26,16 @@
       <text x="166" y="242" fill="#8b949e">SmallTide v0.4.4 BF16</text>
     </g>
 
-    <!-- 6785/7000*154=149.3, 3171/7000*154=69.8, 5480/7000*154=120.6, 2848/7000*154=62.7 -->
-    <rect x="176" y="124" width="149.3" height="20" rx="4" fill="#3fb950"/>
+    <!-- 6818/7000*154=150.0, 3171/7000*154=69.8, 5461/7000*154=120.1, 2848/7000*154=62.7 -->
+    <rect x="176" y="124" width="150.0" height="20" rx="4" fill="#3fb950"/>
     <rect x="176" y="154" width="69.8" height="20" rx="4" fill="#6e7681"/>
-    <rect x="176" y="198" width="120.6" height="20" rx="4" fill="#58a6ff"/>
+    <rect x="176" y="198" width="120.1" height="20" rx="4" fill="#58a6ff"/>
     <rect x="176" y="228" width="62.7" height="20" rx="4" fill="#6e7681"/>
 
     <g font-size="12" font-weight="500">
-      <text x="333" y="138" fill="#f0f6fc"><tspan font-weight="700">6,785</tspan><tspan dx="6" fill="#3fb950">2.14&#215;</tspan></text>
+      <text x="334" y="138" fill="#f0f6fc"><tspan font-weight="700">6,818</tspan><tspan dx="6" fill="#3fb950">2.15&#215;</tspan></text>
       <text x="254" y="168" fill="#8b949e">3,171</text>
-      <text x="305" y="212" fill="#f0f6fc"><tspan font-weight="700">5,480</tspan><tspan dx="6" fill="#58a6ff">1.92&#215;</tspan></text>
+      <text x="304" y="212" fill="#f0f6fc"><tspan font-weight="700">5,461</tspan><tspan dx="6" fill="#58a6ff">1.92&#215;</tspan></text>
       <text x="247" y="242" fill="#8b949e">2,848</text>
     </g>
 
@@ -45,7 +45,7 @@
       <text x="330" y="276">7,000</text>
     </g>
 
-    <!-- Right panel: Decode 8 Users (scale: 0..260 -> x=604..758, width=154) -->
+    <!-- Right panel: Decode 8 Users (scale: 0..280 -> x=604..758, width=154) -->
     <text x="466" y="108" font-size="10.5" font-weight="600" letter-spacing="0.6" fill="#8b949e">DECODE 8 USERS (tok/s)</text>
     <line x1="681" y1="118" x2="681" y2="262" stroke="#1b2028" stroke-width="1"/>
     <line x1="604" y1="118" x2="604" y2="262" stroke="#30363d" stroke-width="1"/>
@@ -57,25 +57,25 @@
       <text x="594" y="242" fill="#8b949e">SmallTide v0.4.4 BF16</text>
     </g>
 
-    <!-- 254.4/260*154=150.7, 213.1/260*154=126.2, 217.6/260*154=128.9, 180.2/260*154=106.7 -->
-    <rect x="604" y="124" width="150.7" height="20" rx="4" fill="#3fb950"/>
-    <rect x="604" y="154" width="126.2" height="20" rx="4" fill="#6e7681"/>
-    <rect x="604" y="198" width="128.9" height="20" rx="4" fill="#58a6ff"/>
-    <rect x="604" y="228" width="106.7" height="20" rx="4" fill="#6e7681"/>
+    <!-- 259.0/280*154=142.5, 213.1/280*154=117.2, 219.0/280*154=120.5, 180.2/280*154=99.1 -->
+    <rect x="604" y="124" width="142.5" height="20" rx="4" fill="#3fb950"/>
+    <rect x="604" y="154" width="117.2" height="20" rx="4" fill="#6e7681"/>
+    <rect x="604" y="198" width="120.5" height="20" rx="4" fill="#58a6ff"/>
+    <rect x="604" y="228" width="99.1" height="20" rx="4" fill="#6e7681"/>
 
     <g font-size="12" font-weight="500">
-      <text x="763" y="138" fill="#f0f6fc"><tspan font-weight="700">254.4</tspan><tspan dx="6" fill="#3fb950">+19.4%</tspan></text>
-      <text x="738" y="168" fill="#8b949e">213.1</text>
-      <text x="741" y="212" fill="#f0f6fc"><tspan font-weight="700">217.6</tspan><tspan dx="6" fill="#58a6ff">+20.8%</tspan></text>
-      <text x="719" y="242" fill="#8b949e">180.2</text>
+      <text x="755" y="138" fill="#f0f6fc"><tspan font-weight="700">259.0</tspan><tspan dx="6" fill="#3fb950">+21.5%</tspan></text>
+      <text x="729" y="168" fill="#8b949e">213.1</text>
+      <text x="733" y="212" fill="#f0f6fc"><tspan font-weight="700">219.0</tspan><tspan dx="6" fill="#58a6ff">+21.5%</tspan></text>
+      <text x="711" y="242" fill="#8b949e">180.2</text>
     </g>
 
     <g font-size="10.5" fill="#6e7681" text-anchor="middle">
       <text x="604" y="276">0</text>
-      <text x="681" y="276">130</text>
-      <text x="758" y="276">260</text>
+      <text x="681" y="276">140</text>
+      <text x="758" y="276">280</text>
     </g>
 
-    <text x="28" y="300" font-size="11" fill="#6e7681">Pixtral Vision: 0.52 s vs 1.27 s (FP8, 2.44&#215;) &#183; 0.56 s vs 1.36 s (BF16, 2.43&#215;) &#183; Hybrid MTP &#8596; DFlash-2 / CopySuffix</text>
+    <text x="28" y="300" font-size="11" fill="#6e7681">Pixtral Vision: 0.55 s vs 1.27 s (FP8, 2.31&#215;) &#183; 0.56 s vs 1.36 s (BF16, 2.43&#215;) &#183; Hybrid MTP &#8596; DFlash-2 / CopySuffix &amp; PromptViews</text>
   </g>
 </svg>

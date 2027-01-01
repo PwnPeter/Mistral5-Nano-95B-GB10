@@ -164,6 +164,86 @@ __device__ __forceinline__ void m5_core_ld_nc_256b(const void* ptr, uint4& lo, u
                  : "l"(ptr));
 }
 
+/* Default-ON toggle for 1-pass 256-bit zero-SMEM wide-residual short-decode path (T < 64).
+ * Set SPARKLES_M5_WIDE_SHORT_V8=0/false/off to fall back to the 128-bit SMEM exact kernel. */
+inline bool m5_wide_short_v8_enabled() {
+    static const bool enabled = []() -> bool {
+        const char* env = std::getenv("SPARKLES_M5_WIDE_SHORT_V8");
+        if (!env || env[0] == '\0') return true;
+        return std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0 &&
+               std::strcmp(env, "FALSE") != 0 && std::strcmp(env, "off") != 0;
+    }();
+    return enabled;
+}
+
+/* Parallel warp-lane evaluation of R=3 write & retention gates (inspired by basalt 81234d48, MIT):
+ * lanes 0..2 evaluate write_logit[0..2] while lanes 4..6 evaluate -retention_logit[0..2] in a
+ * single SIMT sigmoid wave, then broadcast via __shfl_sync (0-ULP identical to serial lane 0). */
+__device__ __forceinline__ void m5_wide_load_write_gates_r3(
+    uint32_t lane,
+    const float* __restrict__ write_logit,
+    const float* __restrict__ retention_logit,
+    float max_forget,
+    float& w0, float& w1, float& w2,
+    float& g0, float& g1, float& g2)
+{
+    const uint32_t idx    = lane & 3u;
+    const bool     is_ret = (lane >= 4u);
+    float x = 0.0f;
+    if (lane < 7u && idx < 3u) {
+        if (!is_ret) {
+            x = write_logit[idx];
+        } else if (retention_logit != nullptr) {
+            x = -retention_logit[idx];
+        }
+    }
+    const float sig = fast_sigmoid_f32(x);
+    const float val = !is_ret
+        ? (2.0f * sig)
+        : ((retention_logit != nullptr) ? (1.0f - max_forget * sig) : 1.0f);
+    w0 = __shfl_sync(0xffffffffu, val, 0);
+    w1 = __shfl_sync(0xffffffffu, val, 1);
+    w2 = __shfl_sync(0xffffffffu, val, 2);
+    g0 = __shfl_sync(0xffffffffu, val, 4);
+    g1 = __shfl_sync(0xffffffffu, val, 5);
+    g2 = __shfl_sync(0xffffffffu, val, 6);
+}
+
+/* Parallel warp-lane evaluation of R=3 read gate(s) (1 or 2 reads in a single SIMT sigmoid wave). */
+template <bool DUAL_READ>
+__device__ __forceinline__ void m5_wide_load_read_gates_r3(
+    uint32_t lane,
+    const float* __restrict__ read_logit_a,
+    const float* __restrict__ read_logit_b,
+    float& fa0, float& fa1, float& fa2,
+    float& fb0, float& fb1, float& fb2)
+{
+    const uint32_t idx  = lane & 3u;
+    const bool     is_b = DUAL_READ && (lane >= 4u);
+    float x = 0.0f;
+    if (idx < 3u && (lane < 3u || (DUAL_READ && lane >= 4u && lane < 7u))) {
+        x = is_b ? read_logit_b[idx] : read_logit_a[idx];
+    }
+    const float val = wide_read_factor(x);
+    fa0 = __shfl_sync(0xffffffffu, val, 0);
+    fa1 = __shfl_sync(0xffffffffu, val, 1);
+    fa2 = __shfl_sync(0xffffffffu, val, 2);
+    if constexpr (DUAL_READ) {
+        fb0 = __shfl_sync(0xffffffffu, val, 4);
+        fb1 = __shfl_sync(0xffffffffu, val, 5);
+        fb2 = __shfl_sync(0xffffffffu, val, 6);
+    }
+}
+
+__device__ __forceinline__ void m5_wide_load_read_gates_r3_single(
+    uint32_t lane,
+    const float* __restrict__ read_logit,
+    float& f0, float& f1, float& f2)
+{
+    float dummy0 = 0.0f, dummy1 = 0.0f, dummy2 = 0.0f;
+    m5_wide_load_read_gates_r3<false>(lane, read_logit, nullptr, f0, f1, f2, dummy0, dummy1, dummy2);
+}
+
 __device__ __forceinline__ uint4 m5_core_ld_nc_128b(const void* ptr) {
     uint4 v;
     asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];"
@@ -194,13 +274,13 @@ __device__ __forceinline__ void m5_core_st_ef_128b(void* ptr, uint64_t l2_pol, c
 #endif
 }
 
-/* Single-pass zero-SMEM 256-bit streaming Wide-Residual Read + RMSNorm for R == 3 BF16 prefill (T >= 64):
+/* Single-pass zero-SMEM 256-bit Wide-Residual Read + RMSNorm for R == 3 BF16:
  *   - 192 threads (H=3072, 6 warps) or 352 threads (H=5632, 11 warps) -> 0 dead threads, 8 CTAs/SM.
- *   - Reverse token order (T-1 -> 0): hits the L2-warm tail of ascending wide_write AND leaves
- *     out[0..~3800] (~23 MiB) hot in L2 for the immediately following ascending k_m5_quant_bf16_to_mxfp8!
- *   - 3x 256-bit L1::no_allocate + L2::evict_first loads on streams, 1x cached 256-bit load on norm_w,
- *     1x normal-L2 256-bit store on out; only 1 __syncthreads(), REG:40, STACK:0. */
-template <uint32_t H>
+ *   - STREAM_EF=true (prefill T >= 64): reverse token order + L2::evict_first stream loads.
+ *   - STREAM_EF=false (decode/verify T < 64): ascending order + normal-L2 loads keeping small
+ *     decode streams L2-resident and 0-ULP bit-exact to k_wide_write_and_read_rmsnorm_r3_bf16_v8!
+ *   - Parallel warp-lane read-gate evaluation; only 1 __syncthreads(), REG:40, STACK:0. */
+template <uint32_t H, bool STREAM_EF = true>
 __global__ void __launch_bounds__(H >> 4, (H <= 3072u ? 8 : 4)) k_wide_read_rmsnorm_r3_bf16_v8_1pass(
     const __nv_bfloat16* __restrict__ streams,
     const float* __restrict__ read_logit,
@@ -214,31 +294,31 @@ __global__ void __launch_bounds__(H >> 4, (H <= 3072u ? 8 : 4)) k_wide_read_rmsn
 
     const uint32_t bidx = blockIdx.x;
     if (bidx >= T) return;
-    const uint32_t t    = T - 1u - bidx;
+    const uint32_t t    = STREAM_EF ? (T - 1u - bidx) : bidx;
     const uint32_t tid  = threadIdx.x;
     const uint32_t lane = tid & 31u;
 
-    const uint64_t l2_pol = l2_evict_first_policy();
+    const uint64_t l2_pol = STREAM_EF ? l2_evict_first_policy() : 0ull;
+    (void)l2_pol;
     const uint8_t* s_base = reinterpret_cast<const uint8_t*>(streams + (uint64_t)t * (3ull * H)) + (tid << 5);
 
-    /* Compute read_logit factors BEFORE m5_pdl_wait() so expf/rcp hides behind producer tail! */
+    /* Compute read_logit factors in parallel across lanes 0..2 BEFORE m5_pdl_wait(). */
     float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f;
-    if (lane == 0u) {
-        f0 = wide_read_factor(read_logit[0]);
-        f1 = wide_read_factor(read_logit[1]);
-        f2 = wide_read_factor(read_logit[2]);
-    }
-    f0 = __shfl_sync(0xffffffffu, f0, 0);
-    f1 = __shfl_sync(0xffffffffu, f1, 0);
-    f2 = __shfl_sync(0xffffffffu, f2, 0);
+    m5_wide_load_read_gates_r3_single(lane, read_logit, f0, f1, f2);
 
     m5_pdl_wait_fenced((uint32_t)(T == 0xFFFFFFFFu));
 
     /* Coherent 256-bit stream loads (NEVER .nc on PDL-dependent streams!). */
     uint4 s0a, s0b, s1a, s1b, s2a, s2b;
-    m5_core_ld_rw_ef_256b(s_base + 0ull * STR_BYTES, l2_pol, s0a, s0b);
-    m5_core_ld_rw_ef_256b(s_base + 1ull * STR_BYTES, l2_pol, s1a, s1b);
-    m5_core_ld_rw_ef_256b(s_base + 2ull * STR_BYTES, l2_pol, s2a, s2b);
+    if constexpr (STREAM_EF) {
+        m5_core_ld_rw_ef_256b(s_base + 0ull * STR_BYTES, l2_pol, s0a, s0b);
+        m5_core_ld_rw_ef_256b(s_base + 1ull * STR_BYTES, l2_pol, s1a, s1b);
+        m5_core_ld_rw_ef_256b(s_base + 2ull * STR_BYTES, l2_pol, s2a, s2b);
+    } else {
+        m5_core_ld_rw_na_256b(s_base + 0ull * STR_BYTES, s0a, s0b);
+        m5_core_ld_rw_na_256b(s_base + 1ull * STR_BYTES, s1a, s1b);
+        m5_core_ld_rw_na_256b(s_base + 2ull * STR_BYTES, s2a, s2b);
+    }
 
     auto comb4 = [&](uint32_t a0, uint32_t a1, uint32_t a2, uint32_t b0, uint32_t b1, uint32_t b2) -> uint2 {
         return pack_bf16x4(make_float4(
@@ -306,14 +386,7 @@ __global__ void __launch_bounds__(256) k_wide_read_rmsnorm_r3_bf16_exact(
     const uint32_t lane = tid & 31u;
 
     float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f;
-    if (lane == 0u) {
-        f0 = wide_read_factor(read_logit[0]);
-        f1 = wide_read_factor(read_logit[1]);
-        f2 = wide_read_factor(read_logit[2]);
-    }
-    f0 = __shfl_sync(0xffffffffu, f0, 0);
-    f1 = __shfl_sync(0xffffffffu, f1, 0);
-    f2 = __shfl_sync(0xffffffffu, f2, 0);
+    m5_wide_load_read_gates_r3_single(lane, read_logit, f0, f1, f2);
 
     __shared__ __align__(16) __nv_bfloat16 s_x[H];
     __shared__ float s_red[8];
@@ -572,24 +645,10 @@ __global__ void __launch_bounds__(H >> 4) k_wide_write_r3_bf16_v8(
 
     float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f;
     float g0 = 1.0f, g1 = 1.0f, g2 = 1.0f;
-    if (lane == 0u) {
-        w0 = wide_write_factor(write_logit[0]);
-        w1 = wide_write_factor(write_logit[1]);
-        w2 = wide_write_factor(write_logit[2]);
-        if (retention_logit) {
-            g0 = wide_retention_factor(retention_logit[0], max_forget);
-            g1 = wide_retention_factor(retention_logit[1], max_forget);
-            g2 = wide_retention_factor(retention_logit[2], max_forget);
-        }
-    }
-    w0 = __shfl_sync(0xffffffffu, w0, 0);
-    w1 = __shfl_sync(0xffffffffu, w1, 0);
-    w2 = __shfl_sync(0xffffffffu, w2, 0);
-    g0 = __shfl_sync(0xffffffffu, g0, 0);
-    g1 = __shfl_sync(0xffffffffu, g1, 0);
-    g2 = __shfl_sync(0xffffffffu, g2, 0);
+    m5_wide_load_write_gates_r3(lane, write_logit, retention_logit, max_forget, w0, w1, w2, g0, g1, g2);
 
-    const uint64_t l2_pol = l2_evict_first_policy();
+    const uint64_t l2_pol = STREAM_EF ? l2_evict_first_policy() : 0ull;
+    (void)l2_pol;
     const uint8_t* u_ptr  = reinterpret_cast<const uint8_t*>(update + (uint64_t)t * H) + (tid << 5);
     uint8_t*       s_base = reinterpret_cast<uint8_t*>(streams + (uint64_t)t * (3ull * H)) + (tid << 5);
 
@@ -806,24 +865,10 @@ __global__ void __launch_bounds__(H >> 4) k_wide_write_r3_bf16_v8_add(
 
     float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f;
     float g0 = 1.0f, g1 = 1.0f, g2 = 1.0f;
-    if (lane == 0u) {
-        w0 = wide_write_factor(write_logit[0]);
-        w1 = wide_write_factor(write_logit[1]);
-        w2 = wide_write_factor(write_logit[2]);
-        if (retention_logit) {
-            g0 = wide_retention_factor(retention_logit[0], max_forget);
-            g1 = wide_retention_factor(retention_logit[1], max_forget);
-            g2 = wide_retention_factor(retention_logit[2], max_forget);
-        }
-    }
-    w0 = __shfl_sync(0xffffffffu, w0, 0);
-    w1 = __shfl_sync(0xffffffffu, w1, 0);
-    w2 = __shfl_sync(0xffffffffu, w2, 0);
-    g0 = __shfl_sync(0xffffffffu, g0, 0);
-    g1 = __shfl_sync(0xffffffffu, g1, 0);
-    g2 = __shfl_sync(0xffffffffu, g2, 0);
+    m5_wide_load_write_gates_r3(lane, write_logit, retention_logit, max_forget, w0, w1, w2, g0, g1, g2);
 
-    const uint64_t l2_pol = l2_evict_first_policy();
+    const uint64_t l2_pol = STREAM_EF ? l2_evict_first_policy() : 0ull;
+    (void)l2_pol;
     const uint8_t* a_ptr  = reinterpret_cast<const uint8_t*>(update_a + (uint64_t)t * H) + (tid << 5);
     const uint8_t* b_ptr  = reinterpret_cast<const uint8_t*>(update_b + (uint64_t)t * H) + (tid << 5);
     uint8_t*       s_base = reinterpret_cast<uint8_t*>(streams + (uint64_t)t * (3ull * H)) + (tid << 5);
@@ -1074,24 +1119,10 @@ __global__ void __launch_bounds__(H >> 4) k_wide_write_r3_bf16_v8_add_f32(
 
     float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f;
     float g0 = 1.0f, g1 = 1.0f, g2 = 1.0f;
-    if (lane == 0u) {
-        w0 = wide_write_factor(write_logit[0]);
-        w1 = wide_write_factor(write_logit[1]);
-        w2 = wide_write_factor(write_logit[2]);
-        if (retention_logit) {
-            g0 = wide_retention_factor(retention_logit[0], max_forget);
-            g1 = wide_retention_factor(retention_logit[1], max_forget);
-            g2 = wide_retention_factor(retention_logit[2], max_forget);
-        }
-    }
-    w0 = __shfl_sync(0xffffffffu, w0, 0);
-    w1 = __shfl_sync(0xffffffffu, w1, 0);
-    w2 = __shfl_sync(0xffffffffu, w2, 0);
-    g0 = __shfl_sync(0xffffffffu, g0, 0);
-    g1 = __shfl_sync(0xffffffffu, g1, 0);
-    g2 = __shfl_sync(0xffffffffu, g2, 0);
+    m5_wide_load_write_gates_r3(lane, write_logit, retention_logit, max_forget, w0, w1, w2, g0, g1, g2);
 
-    const uint64_t l2_pol = l2_evict_first_policy();
+    const uint64_t l2_pol = STREAM_EF ? l2_evict_first_policy() : 0ull;
+    (void)l2_pol;
     const uint8_t* a_ptr  = reinterpret_cast<const uint8_t*>(update_bf16 + (uint64_t)t * H) + (tid << 5);
     const uint8_t* b_ptr  = reinterpret_cast<const uint8_t*>(update_f32  + (uint64_t)t * H) + (tid << 6);
     uint8_t*       s_base = reinterpret_cast<uint8_t*>(streams + (uint64_t)t * (3ull * H)) + (tid << 5);
@@ -1348,7 +1379,7 @@ template <uint32_t H, int MODE, bool DUAL_READ, bool STREAM_EF, bool PACK_MXFP8 
           bool PACK_A_MXFP8 = false, bool DF_TAP = false>
 __global__ void __launch_bounds__(
     H >> 4,
-    ((DUAL_READ || DF_TAP) ? (H <= 3072u ? 3 : 1) : (H <= 3072u ? 4 : 2)))
+    ((DUAL_READ || DF_TAP || PACK_MXFP8) ? (H <= 3072u ? 3 : 1) : (H <= 3072u ? 4 : 2)))
 k_wide_write_and_read_rmsnorm_r3_bf16_v8(
     __nv_bfloat16* __restrict__ streams,
     const __nv_bfloat16* __restrict__ update_a,
@@ -1372,33 +1403,19 @@ k_wide_write_and_read_rmsnorm_r3_bf16_v8(
 
     const uint32_t bidx = blockIdx.x;
     if (bidx >= T) return;
-    const uint32_t t    = T - 1u - bidx;
+    const uint32_t t    = STREAM_EF ? (T - 1u - bidx) : bidx;
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
 
-    /* Compute write/retention scalars BEFORE fenced PDL wait; defer read_logit scalars
-     * until after the stream burst-load/update/store to keep peak register pressure <= 48! */
+    /* Compute write/retention scalars in parallel across lanes 0..6 BEFORE fenced PDL wait;
+     * defer read_logit scalars until after the stream burst-load/update/store to keep peak regs <= 48! */
     float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f;
     float g0 = 1.0f, g1 = 1.0f, g2 = 1.0f;
-    if (lane == 0u) {
-        w0 = wide_write_factor(write_logit[0]);
-        w1 = wide_write_factor(write_logit[1]);
-        w2 = wide_write_factor(write_logit[2]);
-        if (retention_logit) {
-            g0 = wide_retention_factor(retention_logit[0], max_forget);
-            g1 = wide_retention_factor(retention_logit[1], max_forget);
-            g2 = wide_retention_factor(retention_logit[2], max_forget);
-        }
-    }
-    w0 = __shfl_sync(0xffffffffu, w0, 0);
-    w1 = __shfl_sync(0xffffffffu, w1, 0);
-    w2 = __shfl_sync(0xffffffffu, w2, 0);
-    g0 = __shfl_sync(0xffffffffu, g0, 0);
-    g1 = __shfl_sync(0xffffffffu, g1, 0);
-    g2 = __shfl_sync(0xffffffffu, g2, 0);
+    m5_wide_load_write_gates_r3(lane, write_logit, retention_logit, max_forget, w0, w1, w2, g0, g1, g2);
 
-    const uint64_t l2_pol = l2_evict_first_policy();
+    const uint64_t l2_pol = STREAM_EF ? l2_evict_first_policy() : 0ull;
+    (void)l2_pol;
     uint8_t* s_base = reinterpret_cast<uint8_t*>(streams + (uint64_t)t * (3ull * H)) + (tid << 5);
 
     m5_pdl_wait_fenced((uint32_t)(T == 0xFFFFFFFFu));
@@ -1509,24 +1526,7 @@ k_wide_write_and_read_rmsnorm_r3_bf16_v8(
      *    persistent FP32 accumulators (cuts live regs by 16-32 vs streaming accumulation!) */
     float fa0 = 0.0f, fa1 = 0.0f, fa2 = 0.0f;
     float fb0 = 0.0f, fb1 = 0.0f, fb2 = 0.0f;
-    if (lane == 0u) {
-        fa0 = wide_read_factor(read_logit_a[0]);
-        fa1 = wide_read_factor(read_logit_a[1]);
-        fa2 = wide_read_factor(read_logit_a[2]);
-        if constexpr (DUAL_READ) {
-            fb0 = wide_read_factor(read_logit_b[0]);
-            fb1 = wide_read_factor(read_logit_b[1]);
-            fb2 = wide_read_factor(read_logit_b[2]);
-        }
-    }
-    fa0 = __shfl_sync(0xffffffffu, fa0, 0);
-    fa1 = __shfl_sync(0xffffffffu, fa1, 0);
-    fa2 = __shfl_sync(0xffffffffu, fa2, 0);
-    if constexpr (DUAL_READ) {
-        fb0 = __shfl_sync(0xffffffffu, fb0, 0);
-        fb1 = __shfl_sync(0xffffffffu, fb1, 0);
-        fb2 = __shfl_sync(0xffffffffu, fb2, 0);
-    }
+    m5_wide_load_read_gates_r3<DUAL_READ>(lane, read_logit_a, read_logit_b, fa0, fa1, fa2, fb0, fb1, fb2);
 
     auto comb4 = [](uint32_t a0, uint32_t a1, uint32_t a2,
                     uint32_t b0, uint32_t b1, uint32_t b2,
@@ -1587,7 +1587,11 @@ k_wide_write_and_read_rmsnorm_r3_bf16_v8(
         inv_rms_b = rsqrtf(tot_b * (1.0f / (float)H) + eps);
     }
 
-    m5_pdl_launch_dependents();
+    /* For decode/verify DUAL_READ (STREAM_EF=false, MoE boundary immediately preceding ev_fork),
+     * skip early PREEXIT so Track A gdp_in_proj does not jump ahead of cross-stream ev_fork! */
+    if constexpr (!DUAL_READ || STREAM_EF) {
+        m5_pdl_launch_dependents();
+    }
 
     auto norm4 = [](const uint2& xv, uint32_t nw0, uint32_t nw1, float irms) -> uint2 {
         return pack_bf16x4(make_float4(
@@ -1688,38 +1692,8 @@ __global__ void __launch_bounds__(256) k_wide_write_and_read_rmsnorm_r3_bf16_exa
     float g0 = 1.0f, g1 = 1.0f, g2 = 1.0f;
     float fa0 = 0.0f, fa1 = 0.0f, fa2 = 0.0f;
     float fb0 = 0.0f, fb1 = 0.0f, fb2 = 0.0f;
-    if (lane == 0u) {
-        w0 = wide_write_factor(write_logit[0]);
-        w1 = wide_write_factor(write_logit[1]);
-        w2 = wide_write_factor(write_logit[2]);
-        if (retention_logit) {
-            g0 = wide_retention_factor(retention_logit[0], max_forget);
-            g1 = wide_retention_factor(retention_logit[1], max_forget);
-            g2 = wide_retention_factor(retention_logit[2], max_forget);
-        }
-        fa0 = wide_read_factor(read_logit_a[0]);
-        fa1 = wide_read_factor(read_logit_a[1]);
-        fa2 = wide_read_factor(read_logit_a[2]);
-        if constexpr (DUAL_READ) {
-            fb0 = wide_read_factor(read_logit_b[0]);
-            fb1 = wide_read_factor(read_logit_b[1]);
-            fb2 = wide_read_factor(read_logit_b[2]);
-        }
-    }
-    w0  = __shfl_sync(0xffffffffu, w0, 0);
-    w1  = __shfl_sync(0xffffffffu, w1, 0);
-    w2  = __shfl_sync(0xffffffffu, w2, 0);
-    g0  = __shfl_sync(0xffffffffu, g0, 0);
-    g1  = __shfl_sync(0xffffffffu, g1, 0);
-    g2  = __shfl_sync(0xffffffffu, g2, 0);
-    fa0 = __shfl_sync(0xffffffffu, fa0, 0);
-    fa1 = __shfl_sync(0xffffffffu, fa1, 0);
-    fa2 = __shfl_sync(0xffffffffu, fa2, 0);
-    if constexpr (DUAL_READ) {
-        fb0 = __shfl_sync(0xffffffffu, fb0, 0);
-        fb1 = __shfl_sync(0xffffffffu, fb1, 0);
-        fb2 = __shfl_sync(0xffffffffu, fb2, 0);
-    }
+    m5_wide_load_write_gates_r3(lane, write_logit, retention_logit, max_forget, w0, w1, w2, g0, g1, g2);
+    m5_wide_load_read_gates_r3<DUAL_READ>(lane, read_logit_a, read_logit_b, fa0, fa1, fa2, fb0, fb1, fb2);
 
     __shared__ __align__(16) __nv_bfloat16 s_xa[H];
     __shared__ __align__(16) __nv_bfloat16 s_xb[DUAL_READ ? H : 8];
@@ -8787,17 +8761,27 @@ void launch_wide_read_rmsnorm(
     const bool aligned32 = ((((uintptr_t)streams | (uintptr_t)norm_w | (uintptr_t)out) & 31u) == 0u);
     if (R == 3u && aligned16) {
         if (!residual_fp32) {
-            /* Keep T < 64 on 0-ULP bit-exact SMEM kernel (preserves golden logprobs & MTP-3 == AR parity).
-             * Dispatch prefill (T >= 64) to zero-SMEM 256-bit streaming 1-pass kernel. */
-            if (T >= 64u && aligned32) {
+            /* Dispatch aligned 32B decode/verify (T < 64) to zero-SMEM 256-bit L2-resident 1-pass v8
+             * (matching prefill T >= 64 reduction order -> 0-ULP consistent across AR/verify/prefill!). */
+            if (aligned32 && (T >= 64u || m5_wide_short_v8_enabled())) {
                 if (H == 3072u) {
-                    m5_launch_pdl(k_wide_read_rmsnorm_r3_bf16_v8_1pass<3072u>, dim3(T), dim3(192u), 0, stream,
-                        reinterpret_cast<const __nv_bfloat16*>(streams), read_logit, norm_w, out, T, eps);
+                    if (T >= 64u) {
+                        m5_launch_pdl(k_wide_read_rmsnorm_r3_bf16_v8_1pass<3072u, true>, dim3(T), dim3(192u), 0, stream,
+                            reinterpret_cast<const __nv_bfloat16*>(streams), read_logit, norm_w, out, T, eps);
+                    } else {
+                        m5_launch_pdl(k_wide_read_rmsnorm_r3_bf16_v8_1pass<3072u, false>, dim3(T), dim3(192u), 0, stream,
+                            reinterpret_cast<const __nv_bfloat16*>(streams), read_logit, norm_w, out, T, eps);
+                    }
                     return;
                 }
                 if (H == 5632u) {
-                    m5_launch_pdl(k_wide_read_rmsnorm_r3_bf16_v8_1pass<5632u>, dim3(T), dim3(352u), 0, stream,
-                        reinterpret_cast<const __nv_bfloat16*>(streams), read_logit, norm_w, out, T, eps);
+                    if (T >= 64u) {
+                        m5_launch_pdl(k_wide_read_rmsnorm_r3_bf16_v8_1pass<5632u, true>, dim3(T), dim3(352u), 0, stream,
+                            reinterpret_cast<const __nv_bfloat16*>(streams), read_logit, norm_w, out, T, eps);
+                    } else {
+                        m5_launch_pdl(k_wide_read_rmsnorm_r3_bf16_v8_1pass<5632u, false>, dim3(T), dim3(352u), 0, stream,
+                            reinterpret_cast<const __nv_bfloat16*>(streams), read_logit, norm_w, out, T, eps);
+                    }
                     return;
                 }
             }
@@ -9050,32 +9034,61 @@ inline bool try_launch_wide_write_and_read_rmsnorm_fast(
     if (!aligned16) return false;
 
     __nv_bfloat16* s_bf16 = reinterpret_cast<__nv_bfloat16*>(streams);
-    if (T >= 64u && aligned32) {
+    if (aligned32 && (T >= 64u || m5_wide_short_v8_enabled())) {
+        const bool stream_ef = (T >= 64u);
         if (H == 3072u) {
-            if (dual) {
-                m5_launch_pdl(k_wide_write_and_read_rmsnorm_r3_bf16_v8<3072u, MODE, true, true>,
-                    dim3(T), dim3(192u), 0, stream,
-                    s_bf16, update_a, update_b, update_f32, write_logit, retention_logit, max_forget,
-                    read_logit_a, norm_w_a, out_a, read_logit_b, norm_w_b, out_b, T, eps, (uint8_t*)nullptr, (uint8_t*)nullptr);
+            if (stream_ef) {
+                if (dual) {
+                    m5_launch_pdl(k_wide_write_and_read_rmsnorm_r3_bf16_v8<3072u, MODE, true, true>,
+                        dim3(T), dim3(192u), 0, stream,
+                        s_bf16, update_a, update_b, update_f32, write_logit, retention_logit, max_forget,
+                        read_logit_a, norm_w_a, out_a, read_logit_b, norm_w_b, out_b, T, eps, (uint8_t*)nullptr, (uint8_t*)nullptr);
+                } else {
+                    m5_launch_pdl(k_wide_write_and_read_rmsnorm_r3_bf16_v8<3072u, MODE, false, true>,
+                        dim3(T), dim3(192u), 0, stream,
+                        s_bf16, update_a, update_b, update_f32, write_logit, retention_logit, max_forget,
+                        read_logit_a, norm_w_a, out_a, read_logit_b, norm_w_b, out_b, T, eps, (uint8_t*)nullptr, (uint8_t*)nullptr);
+                }
             } else {
-                m5_launch_pdl(k_wide_write_and_read_rmsnorm_r3_bf16_v8<3072u, MODE, false, true>,
-                    dim3(T), dim3(192u), 0, stream,
-                    s_bf16, update_a, update_b, update_f32, write_logit, retention_logit, max_forget,
-                    read_logit_a, norm_w_a, out_a, read_logit_b, norm_w_b, out_b, T, eps, (uint8_t*)nullptr, (uint8_t*)nullptr);
+                if (dual) {
+                    m5_launch_pdl(k_wide_write_and_read_rmsnorm_r3_bf16_v8<3072u, MODE, true, false>,
+                        dim3(T), dim3(192u), 0, stream,
+                        s_bf16, update_a, update_b, update_f32, write_logit, retention_logit, max_forget,
+                        read_logit_a, norm_w_a, out_a, read_logit_b, norm_w_b, out_b, T, eps, (uint8_t*)nullptr, (uint8_t*)nullptr);
+                } else {
+                    m5_launch_pdl(k_wide_write_and_read_rmsnorm_r3_bf16_v8<3072u, MODE, false, false>,
+                        dim3(T), dim3(192u), 0, stream,
+                        s_bf16, update_a, update_b, update_f32, write_logit, retention_logit, max_forget,
+                        read_logit_a, norm_w_a, out_a, read_logit_b, norm_w_b, out_b, T, eps, (uint8_t*)nullptr, (uint8_t*)nullptr);
+                }
             }
             return true;
         }
         if (H == 5632u) {
-            if (dual) {
-                m5_launch_pdl(k_wide_write_and_read_rmsnorm_r3_bf16_v8<5632u, MODE, true, true>,
-                    dim3(T), dim3(352u), 0, stream,
-                    s_bf16, update_a, update_b, update_f32, write_logit, retention_logit, max_forget,
-                    read_logit_a, norm_w_a, out_a, read_logit_b, norm_w_b, out_b, T, eps, (uint8_t*)nullptr, (uint8_t*)nullptr);
+            if (stream_ef) {
+                if (dual) {
+                    m5_launch_pdl(k_wide_write_and_read_rmsnorm_r3_bf16_v8<5632u, MODE, true, true>,
+                        dim3(T), dim3(352u), 0, stream,
+                        s_bf16, update_a, update_b, update_f32, write_logit, retention_logit, max_forget,
+                        read_logit_a, norm_w_a, out_a, read_logit_b, norm_w_b, out_b, T, eps, (uint8_t*)nullptr, (uint8_t*)nullptr);
+                } else {
+                    m5_launch_pdl(k_wide_write_and_read_rmsnorm_r3_bf16_v8<5632u, MODE, false, true>,
+                        dim3(T), dim3(352u), 0, stream,
+                        s_bf16, update_a, update_b, update_f32, write_logit, retention_logit, max_forget,
+                        read_logit_a, norm_w_a, out_a, read_logit_b, norm_w_b, out_b, T, eps, (uint8_t*)nullptr, (uint8_t*)nullptr);
+                }
             } else {
-                m5_launch_pdl(k_wide_write_and_read_rmsnorm_r3_bf16_v8<5632u, MODE, false, true>,
-                    dim3(T), dim3(352u), 0, stream,
-                    s_bf16, update_a, update_b, update_f32, write_logit, retention_logit, max_forget,
-                    read_logit_a, norm_w_a, out_a, read_logit_b, norm_w_b, out_b, T, eps, (uint8_t*)nullptr, (uint8_t*)nullptr);
+                if (dual) {
+                    m5_launch_pdl(k_wide_write_and_read_rmsnorm_r3_bf16_v8<5632u, MODE, true, false>,
+                        dim3(T), dim3(352u), 0, stream,
+                        s_bf16, update_a, update_b, update_f32, write_logit, retention_logit, max_forget,
+                        read_logit_a, norm_w_a, out_a, read_logit_b, norm_w_b, out_b, T, eps, (uint8_t*)nullptr, (uint8_t*)nullptr);
+                } else {
+                    m5_launch_pdl(k_wide_write_and_read_rmsnorm_r3_bf16_v8<5632u, MODE, false, false>,
+                        dim3(T), dim3(352u), 0, stream,
+                        s_bf16, update_a, update_b, update_f32, write_logit, retention_logit, max_forget,
+                        read_logit_a, norm_w_a, out_a, read_logit_b, norm_w_b, out_b, T, eps, (uint8_t*)nullptr, (uint8_t*)nullptr);
+                }
             }
             return true;
         }

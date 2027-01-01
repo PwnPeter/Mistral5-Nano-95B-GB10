@@ -20,6 +20,7 @@
  */
 
 #include "core/json_schema_grammar.h"
+#include "core/prompt_views.h"
 #include "core/sparkles_backend.h"
 #include "core/sparkles_cpu_affinity.h"
 #include "core/sparkles_image.h"
@@ -2394,6 +2395,31 @@ static bool render_via_jinja(const ServerContext& ctx,
 
 using ReleaseFdFn = std::function<void(int)>;
 
+/* Build per-request isolated PromptViews copy sources (numbered-line-stripped & JSON-escaped
+ * tool views) strictly for backends advertising suffix speculation. Zero work on plain prose. */
+static void build_tokenized_copy_views(const ServerContext& ctx,
+                                       const std::vector<ChatMessage>& messages,
+                                       bool emit_json_views,
+                                       std::vector<std::vector<int32_t>>& out) {
+    out.clear();
+    if (!ctx.backend || !ctx.tokenizer || !ctx.backend->caps().has_suffix_spec) return;
+    const auto view_texts = sparkles::m5::extract_chat_prompt_view_texts(messages, emit_json_views);
+    if (view_texts.empty()) return;
+    size_t rem_tokens = 32768u;
+    out.reserve(view_texts.size());
+    for (const std::string& vt : view_texts) {
+        if (rem_tokens <= 4u) break;
+        std::vector<int32_t> ids;
+        if (!ctx.tokenizer->encode_bounded(vt, /*allow_special=*/false, rem_tokens, ids) && ids.empty()) {
+            continue;
+        }
+        if (ids.size() <= 4u) continue;
+        if (ids.size() > rem_tokens) ids.resize(rem_tokens);
+        rem_tokens -= ids.size();
+        out.push_back(std::move(ids));
+    }
+}
+
 /* Shared CPU-only chat message/tool/thinking parser & template renderer used by both
  * POST /v1/chat/completions and POST /tokenize (messages mode).
  * token_limit_ctx == 0 disables the max_ctx token-count cap (bounded by max_prompt_bytes). */
@@ -2407,7 +2433,8 @@ static bool parse_and_render_chat_messages(const JsonValue& body,
                                            std::string& err,
                                            uint32_t* out_thinking_budget_tokens = nullptr,
                                            std::shared_ptr<const JsonSchemaGrammar>* out_grammar = nullptr,
-                                           bool* out_allow_think_before_grammar = nullptr) {
+                                           bool* out_allow_think_before_grammar = nullptr,
+                                           std::vector<std::vector<int32_t>>* out_copy_views = nullptr) {
     if (out_thinking_budget_tokens) *out_thinking_budget_tokens = 0u;
     if (out_grammar) out_grammar->reset();
     if (out_allow_think_before_grammar) *out_allow_think_before_grammar = true;
@@ -2711,6 +2738,9 @@ static bool parse_and_render_chat_messages(const JsonValue& body,
         const size_t token_limit = (token_limit_ctx > 0u) ? ((size_t)token_limit_ctx - 1u) : 0u;
         rendered = ctx.tokenizer->apply_chat_template(messages, topts, token_limit);
     }
+    if (out_copy_views && !rendered.truncated_by_limit) {
+        build_tokenized_copy_views(ctx, messages, !ptools.normalized_tools.empty(), *out_copy_views);
+    }
     return true;
 }
 
@@ -2731,12 +2761,14 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
     uint32_t thinking_budget_tokens = 0u;
     std::shared_ptr<const JsonSchemaGrammar> compiled_grammar;
     bool allow_think_before_grammar = true;
+    std::vector<std::vector<int32_t>> copy_views;
     if (!parse_and_render_chat_messages(body, ctx, max_prompt_bytes, max_ctx,
                                         /*allow_add_generation_prompt=*/false,
                                         ptools, rendered, chat_err,
                                         &thinking_budget_tokens,
                                         &compiled_grammar,
-                                        &allow_think_before_grammar)) {
+                                        &allow_think_before_grammar,
+                                        &copy_views)) {
         send_error(fd, 400, "Bad Request", chat_err);
         return;
     }
@@ -2822,16 +2854,22 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         spec.visible_boundaries.push_back(KeyBoundary{b.key_byte_offset, b.token_offset});
     }
     spec.images            = std::move(rendered.images);
+    spec.copy_views        = std::move(copy_views);
     spec.max_tokens             = max_tokens;
     spec.thinking_budget_tokens = thinking_budget_tokens;
     spec.sampling               = sp;
     spec.steering               = steer_p;
     spec.start_in_think         = rendered.thinking_prefilled_open;
     spec.ignore_eos             = body.bool_or("ignore_eos", false);
-    if (compiled_grammar) {
-        spec.grammar                    = std::move(compiled_grammar);
-        spec.vocab_trie                 = VocabTrieIndex::get_or_build(*ctx.tokenizer);
-        spec.allow_think_before_grammar = allow_think_before_grammar;
+    const bool force_tool_turn =
+        ptools.parse_tool_calls &&
+        (ptools.policy.mode == ToolChoiceMode::REQUIRED ||
+         ptools.policy.mode == ToolChoiceMode::NAMED);
+    if (compiled_grammar && !force_tool_turn) {
+        spec.grammar                       = std::move(compiled_grammar);
+        spec.vocab_trie                    = VocabTrieIndex::get_or_build(*ctx.tokenizer);
+        spec.allow_think_before_grammar    = allow_think_before_grammar;
+        spec.allow_tool_calls_with_grammar = ptools.parse_tool_calls;
     }
 
     const SparklesTokenizer* tok = ctx.tokenizer;
@@ -3587,6 +3625,7 @@ static void handle_anthropic_messages(int fd, const HttpRequest& req, const Serv
         spec.visible_boundaries.push_back(KeyBoundary{b.key_byte_offset, b.token_offset});
     }
     spec.images            = std::move(rendered.images);
+    build_tokenized_copy_views(ctx, areq.messages, !ptools.normalized_tools.empty(), spec.copy_views);
     spec.max_tokens             = areq.max_tokens;
     spec.thinking_budget_tokens = areq.thinking_budget_tokens;
     spec.sampling               = sp;
@@ -3839,16 +3878,22 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
         spec.visible_boundaries.push_back(KeyBoundary{b.key_byte_offset, b.token_offset});
     }
     spec.images            = std::move(rendered.images);
+    build_tokenized_copy_views(ctx, rreq.messages, !ptools.normalized_tools.empty(), spec.copy_views);
     spec.max_tokens             = rreq.max_output_tokens;
     spec.thinking_budget_tokens = rreq.thinking_budget_tokens;
     spec.sampling               = sp;
     spec.steering               = steer_p;
     spec.start_in_think         = rendered.thinking_prefilled_open;
     spec.ignore_eos             = rreq.ignore_eos;
-    if (rreq.grammar) {
-        spec.grammar                    = std::move(rreq.grammar);
-        spec.vocab_trie                 = VocabTrieIndex::get_or_build(*ctx.tokenizer);
-        spec.allow_think_before_grammar = rreq.allow_think_before_grammar;
+    const bool force_tool_turn =
+        ptools.parse_tool_calls &&
+        (ptools.policy.mode == ToolChoiceMode::REQUIRED ||
+         ptools.policy.mode == ToolChoiceMode::NAMED);
+    if (rreq.grammar && !force_tool_turn) {
+        spec.grammar                       = std::move(rreq.grammar);
+        spec.vocab_trie                    = VocabTrieIndex::get_or_build(*ctx.tokenizer);
+        spec.allow_think_before_grammar    = rreq.allow_think_before_grammar;
+        spec.allow_tool_calls_with_grammar = ptools.parse_tool_calls;
     }
 
     const SparklesTokenizer* tok = ctx.tokenizer;
