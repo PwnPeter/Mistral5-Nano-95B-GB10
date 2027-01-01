@@ -8,6 +8,7 @@
 
 #include "m5_tokenizer.h"
 #include "m5_unicode_tables.h"
+#include "core/tool_name_guard.h"
 #include "sparkles_json.h"
 
 #include <sys/stat.h>
@@ -612,7 +613,18 @@ struct M5JsonScanState {
 class M5StreamDecoder final : public SparklesStreamDecoder {
 public:
     M5StreamDecoder(const M5Tokenizer* tok, const StreamDecoderOptions& opts)
-        : tok_(tok), opts_(opts), in_think_(opts.start_in_think) {}
+        : tok_(tok), opts_(opts), in_think_(opts.start_in_think) {
+        if (opts_.tool_policy.mode == ToolChoiceMode::NAMED && !opts_.tool_policy.required_name.empty()) {
+            declared_tool_names_.push_back(opts_.tool_policy.required_name);
+        } else if (!opts_.tool_policy.allowed_names.empty()) {
+            declared_tool_names_.assign(opts_.tool_policy.allowed_names.begin(),
+                                        opts_.tool_policy.allowed_names.end());
+            std::sort(declared_tool_names_.begin(), declared_tool_names_.end());
+            declared_tool_names_.erase(
+                std::unique(declared_tool_names_.begin(), declared_tool_names_.end()),
+                declared_tool_names_.end());
+        }
+    }
 
     StreamDelta push_token(int32_t token_id) override {
         StreamDelta d{};
@@ -657,6 +669,16 @@ public:
                     }
                     in_tool_calls_ = false;
                     reset_tool_buffers();
+                    /* Forced tool calls (REQUIRED / NAMED) end cleanly at [THINK] instead of
+                     * rambling into post-call reasoning until max_tokens (MiaAI-Lab #125). */
+                    const bool forced_mode =
+                        (opts_.tool_policy.mode == ToolChoiceMode::REQUIRED ||
+                         opts_.tool_policy.mode == ToolChoiceMode::NAMED);
+                    if (forced_mode && !completed_calls_.empty()) {
+                        hit_stop_  = true;
+                        d.hit_stop = true;
+                        return d;
+                    }
                     if (hit_stop_) {
                         return d;
                     }
@@ -752,6 +774,7 @@ public:
     const std::vector<CompletedToolCall>& completed_tool_calls() const override {
         return completed_calls_;
     }
+    uint32_t rejected_tool_calls() const override { return rejected_tool_calls_; }
 
 private:
     void flush_utf8_into_active(StreamDelta& d, bool force_eof) {
@@ -858,9 +881,26 @@ private:
             if (!tool_name_buf_.empty() &&
                 JsonParser::parse(tool_args_buf_, parsed_args) &&
                 parsed_args.is_object()) {
+                std::string resolved_name = tool_name_buf_;
+                if (!declared_tool_names_.empty() && tool_name_guard_env_enabled()) {
+                    const int idx = resolve_declared_tool_name(tool_name_buf_, declared_tool_names_);
+                    if (idx < 0) {
+                        ++rejected_tool_calls_;
+                        std::string fallback = tool_name_buf_;
+                        if (!tool_args_buf_.empty()) {
+                            fallback.push_back(' ');
+                            fallback += tool_args_buf_;
+                        }
+                        emit_fallback_content(d, fallback);
+                        reset_tool_buffers();
+                        return;
+                    }
+                    resolved_name = declared_tool_names_[static_cast<size_t>(idx)];
+                }
+
                 CompletedToolCall tc{};
                 tc.index = (uint32_t)completed_calls_.size();
-                tc.name  = tool_name_buf_;
+                tc.name  = std::move(resolved_name);
                 if (!tool_call_id_buf_.empty()) {
                     tc.id = tool_call_id_buf_;
                 } else {
@@ -893,6 +933,7 @@ private:
             JsonParser::parse(tool_name_buf_, arr, &jerr) && arr.is_array()) {
             size_t emitted = 0u;
             std::string invalid_items_fallback;
+            const bool check_declared = !declared_tool_names_.empty() && tool_name_guard_env_enabled();
             for (const auto& item : arr.arr) {
                 bool valid_item = false;
                 std::string tc_name;
@@ -923,6 +964,15 @@ private:
                                 valid_item = true;
                             }
                         }
+                    }
+                }
+                if (valid_item && check_declared) {
+                    const int idx = resolve_declared_tool_name(tc_name, declared_tool_names_);
+                    if (idx < 0) {
+                        ++rejected_tool_calls_;
+                        valid_item = false;
+                    } else {
+                        tc_name = declared_tool_names_[static_cast<size_t>(idx)];
                     }
                 }
                 if (valid_item) {
@@ -963,6 +1013,8 @@ private:
     bool                            in_tool_calls_ = false;
     bool                            hit_stop_      = false;
     ToolStage                       tool_stage_    = ToolStage::NAME;
+    std::vector<std::string>        declared_tool_names_;
+    uint32_t                        rejected_tool_calls_ = 0u;
     std::string                     utf8_pending_;
     std::string                     acc_content_;
     std::string                     tool_name_buf_;
@@ -2170,6 +2222,20 @@ RenderedChat M5Tokenizer::apply_chat_template(const std::vector<ChatMessage>& me
     /* BOS */
     if (!emit_proto(id_bos, "<s>")) return rc;
 
+    /* Bounded reasoning replay (adapted from spark.cu PR #87 commit d38c5b1288):
+     * When preserve_thinking && reasoning_replay_turns > 0, keep the reasoning of only the
+     * most recent N assistant turns that carry non-empty reasoning (answers & tool calls stay
+     * intact; turns without reasoning do not count). Default 0 replays all turns identically. */
+    std::vector<uint8_t> replay_reasoning(messages.size(), 1u);
+    if (opts.preserve_thinking && opts.reasoning_replay_turns > 0u) {
+        size_t kept = 0u;
+        for (size_t k = messages.size(); k-- > 0u;) {
+            const ChatMessage& mk = messages[k];
+            if (mk.role != "assistant" || !mk.has_reasoning || mk.reasoning_content.empty()) continue;
+            replay_reasoning[k] = (++kept <= opts.reasoning_replay_turns) ? 1u : 0u;
+        }
+    }
+
     /* Render conversation turns in exact Mistral V15 order:
      *   <s> [SYSTEM_PROMPT]...[/SYSTEM_PROMPT]
      *       [AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS] [MODEL_SETTINGS]...[/MODEL_SETTINGS]
@@ -2263,13 +2329,15 @@ RenderedChat M5Tokenizer::apply_chat_template(const std::vector<ChatMessage>& me
             if (!emit_proto(id_end_inst, "[/INST]")) return rc;
         } else if (m.role == "assistant") {
             const bool has_nonempty_reasoning = m.has_reasoning && !m.reasoning_content.empty();
-            if (opts.preserve_thinking && has_nonempty_reasoning) {
+            const bool keep_this_reasoning =
+                opts.preserve_thinking && has_nonempty_reasoning && (replay_reasoning[mi] != 0u);
+            if (keep_this_reasoning) {
                 if (!emit_proto(id_begin_think, "[THINK]")) return rc;
                 if (!emit_data(m.reasoning_content, /*in_visible=*/true)) return rc;
                 if (!emit_proto(id_end_think, "[/THINK]")) return rc;
-            } else if (!opts.preserve_thinking && has_nonempty_reasoning) {
-                /* Mark stripped historical reasoning in visible_bytes so preserve_thinking=false
-                 * never aliases a cached hidden-reasoning Turn-1 KV state. */
+            } else if (has_nonempty_reasoning) {
+                /* Mark stripped historical reasoning in visible_bytes so stripped turns
+                 * never alias a cached hidden-reasoning Turn-1 KV state. */
                 append_framed_segment(rc.visible_bytes, 'S', "");
                 rc.visible_boundaries.push_back({(uint32_t)rc.visible_bytes.size(), (uint32_t)rc.token_ids.size()});
             }

@@ -57,7 +57,8 @@ CORE_HEADERS := \
 	src/core/sparkles_tokenizer.h \
 	src/core/sparkles_registry.h \
 	src/core/json_schema_grammar.h \
-	src/core/kv_disk_store.h
+	src/core/kv_disk_store.h \
+	src/core/tool_name_guard.h
 
 # Serving shell headers — strictly model-agnostic (ZERO model-specific includes allowed!)
 SERVING_HEADERS := \
@@ -152,7 +153,7 @@ $(CORE_BUILD)/json_schema_grammar.o: src/core/json_schema_grammar.cpp src/core/j
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 # Compiled with ONLY -Isrc (no -Isrc/models/*) to enforce model-agnostic serving shell isolation!
-$(BUILD_DIR)/sparkles_scheduler.o: src/sparkles_scheduler.cpp src/sparkles_scheduler.h src/sparkles_prefill_gang.h src/core/sparkles_types.h src/core/sparkles_backend.h src/core/json_schema_grammar.h src/core/kv_disk_store.h Makefile | $(BUILD_DIR)
+$(BUILD_DIR)/sparkles_scheduler.o: src/sparkles_scheduler.cpp src/sparkles_scheduler.h src/sparkles_prefill_gang.h src/core/sparkles_types.h src/core/sparkles_backend.h src/core/json_schema_grammar.h src/core/kv_disk_store.h src/core/tool_name_guard.h Makefile | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 SPARKLES_VERSION  ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
@@ -197,7 +198,7 @@ $(BUILD_DIR)/test_scheduler_gang: tests/test_scheduler_gang.cpp $(BUILD_DIR)/spa
 $(IMAGE_TEST_BIN): tests/test_sparkles_image.cpp src/core/sparkles_image.h $(CORE_HEADERS) Makefile | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-$(BUILD_DIR)/test_json_schema_grammar: tests/test_json_schema_grammar.cpp $(CORE_BUILD)/json_schema_grammar.o src/core/json_schema_grammar.h src/core/sparkles_tokenizer.h src/sparkles_json.h src/models/m5/m5_tokenizer.cpp src/models/m5/m5_tokenizer.h src/models/m5/m5_unicode_tables.h Makefile | $(BUILD_DIR)
+$(BUILD_DIR)/test_json_schema_grammar: tests/test_json_schema_grammar.cpp $(CORE_BUILD)/json_schema_grammar.o src/core/json_schema_grammar.h src/core/sparkles_tokenizer.h src/core/tool_name_guard.h src/sparkles_json.h src/models/m5/m5_tokenizer.cpp src/models/m5/m5_tokenizer.h src/models/m5/m5_unicode_tables.h Makefile | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -Isrc/models/m5 tests/test_json_schema_grammar.cpp $(CORE_BUILD)/json_schema_grammar.o src/models/m5/m5_tokenizer.cpp -o $@
 
 $(BUILD_DIR)/quant_helper: tools/quant_helper.cu src/models/qwen4/q4gb10_format.h Makefile | $(BUILD_DIR)

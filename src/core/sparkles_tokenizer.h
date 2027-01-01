@@ -53,12 +53,13 @@ struct ChatMessage {
 };
 
 struct ChatTemplateOptions {
-    bool        add_generation_prompt = true;
-    int         enable_thinking       = -1;   /* -1 = unset (default), 0 = false, 1 = true */
-    std::string reasoning_effort;             /* e.g. "", "xhigh", "high", "low", "off" */
-    bool        preserve_thinking     = true;
-    std::vector<std::string> tools_json;      /* Normalized tool specs serialized as JSON */
-    std::string response_format_json_schema;  /* Canonical JSON schema string for structured outputs, empty for text */
+    bool        add_generation_prompt  = true;
+    int         enable_thinking        = -1;   /* -1 = unset (default), 0 = false, 1 = true */
+    std::string reasoning_effort;              /* e.g. "", "xhigh", "high", "low", "off" */
+    bool        preserve_thinking      = true;
+    size_t      reasoning_replay_turns = 0u;   /* 0 = replay every turn; N > 0 = only most recent N reasoning turns */
+    std::vector<std::string> tools_json;       /* Normalized tool specs serialized as JSON */
+    std::string response_format_json_schema;   /* Canonical JSON schema string for structured outputs, empty for text */
 };
 
 struct ProtocolBoundary {
@@ -145,6 +146,7 @@ public:
     virtual bool has_tool_error() const = 0;
     virtual const std::string& tool_error() const = 0;
     virtual const std::vector<CompletedToolCall>& completed_tool_calls() const = 0;
+    virtual uint32_t rejected_tool_calls() const { return 0u; }
 };
 
 class SparklesTokenizer {
@@ -160,6 +162,8 @@ public:
     virtual int32_t  think_close_id() const { return -1; }
     virtual int32_t  tool_call_open_id() const { return -1; }
     virtual int32_t  tool_call_close_id() const { return -1; }
+    virtual int32_t  tool_args_id() const { return -1; }
+    virtual int32_t  tool_call_id_tok() const { return -1; }
 
     /* Human-readable startup log summary, e.g. "vocab=248320, eos=248046, ..." */
     virtual std::string summary_info() const = 0;

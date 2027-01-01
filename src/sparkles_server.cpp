@@ -26,6 +26,7 @@
 #include "core/sparkles_image.h"
 #include "core/sparkles_registry.h"
 #include "core/sparkles_tokenizer.h"
+#include "core/tool_name_guard.h"
 #include "sparkles_jinja.h"
 #include "sparkles_json.h"
 #include "sparkles_protocol_adapters.h"
@@ -2345,6 +2346,26 @@ static bool render_via_jinja(const ServerContext& ctx,
         }
         jmsgs.push_back(std::move(jm));
     }
+    if (topts.preserve_thinking && topts.reasoning_replay_turns > 0u) {
+        size_t kept = 0u;
+        for (size_t i = jmsgs.size(); i > 0u; --i) {
+            JinjaVal& jm = jmsgs[i - 1u];
+            if (jm.kind != JinjaVal::DICT || !jm.dval) continue;
+            const JinjaVal* role = jm.dval->find("role");
+            if (!role || role->kind != JinjaVal::STR || role->sval != "assistant") continue;
+            JinjaVal* rc = jm.dval->find_mut("reasoning_content");
+            JinjaVal* rs = jm.dval->find_mut("reasoning");
+            const bool has_rc = (rc && rc->kind == JinjaVal::STR && !rc->sval.empty());
+            const bool has_rs = (rs && rs->kind == JinjaVal::STR && !rs->sval.empty());
+            if (!has_rc && !has_rs) continue;
+            if (kept < topts.reasoning_replay_turns) {
+                ++kept;
+            } else {
+                if (has_rc) *rc = JinjaVal::make_none();
+                if (has_rs) *rs = JinjaVal::make_none();
+            }
+        }
+    }
     globals.set("messages", JinjaVal::make_list(std::move(jmsgs)));
 
     if (!ptools.normalized_tools.empty()) {
@@ -2366,6 +2387,7 @@ static bool render_via_jinja(const ServerContext& ctx,
     if (ctk && ctk->is_object()) {
         for (const auto& k : ctk->obj_keys) {
             if (k == "enable_thinking" || k == "reasoning_effort" || k == "preserve_thinking" ||
+                k == "reasoning_replay_turns" ||
                 k == "messages" || k == "tools" || k == "add_generation_prompt") continue;
             auto it = ctk->obj.find(k);
             if (it != ctk->obj.end()) globals.set(k, JinjaVal::from_json(it->second));
@@ -2394,6 +2416,29 @@ static bool render_via_jinja(const ServerContext& ctx,
 }
 
 using ReleaseFdFn = std::function<void(int)>;
+
+/* Populate RequestSpec::declared_tool_names & vocab_trie for decode-time [TOOL_CALLS]name[ARGS] guard.
+ * Enabled strictly for tokenizers exposing BOTH tool_call_open_id and tool_args_id (Mistral v13/v15),
+ * leaving XML-style tool tokenizers (e.g. Qwen4 <tool_call>\n<function=...>) and no-tools requests 100% untouched. */
+static void populate_declared_tool_guard(const ServerContext& ctx,
+                                         const ParsedTools& ptools,
+                                         RequestSpec& spec) {
+    if (!ptools.parse_tool_calls || !tool_name_guard_env_enabled()) return;
+    if (!ctx.tokenizer || ctx.tokenizer->tool_call_open_id() < 0 || ctx.tokenizer->tool_args_id() < 0) return;
+    if (ptools.policy.mode == ToolChoiceMode::NAMED && !ptools.policy.required_name.empty()) {
+        spec.declared_tool_names.push_back(ptools.policy.required_name);
+    } else if (!ptools.policy.allowed_names.empty()) {
+        spec.declared_tool_names.assign(ptools.policy.allowed_names.begin(),
+                                        ptools.policy.allowed_names.end());
+        std::sort(spec.declared_tool_names.begin(), spec.declared_tool_names.end());
+        spec.declared_tool_names.erase(
+            std::unique(spec.declared_tool_names.begin(), spec.declared_tool_names.end()),
+            spec.declared_tool_names.end());
+    }
+    if (!spec.declared_tool_names.empty() && !spec.vocab_trie && ctx.tokenizer) {
+        spec.vocab_trie = VocabTrieIndex::get_or_build(*ctx.tokenizer);
+    }
+}
 
 /* Build per-request isolated PromptViews copy sources (numbered-line-stripped & JSON-escaped
  * tool views) strictly for backends advertising suffix speculation. Zero work on plain prose. */
@@ -2543,6 +2588,7 @@ static bool parse_and_render_chat_messages(const JsonValue& body,
 
     ChatTemplateOptions topts{};
     topts.tools_json = ptools.tools_json;
+    topts.reasoning_replay_turns = proto::default_reasoning_replay_turns();
     auto valid_effort = [&](const std::string& e) -> bool {
         return ctx.tokenizer->is_valid_reasoning_effort(e);
     };
@@ -2598,6 +2644,11 @@ static bool parse_and_render_chat_messages(const JsonValue& body,
                     }
                     topts.preserve_thinking = pt2->bval;
                 }
+            }
+            if (!proto::parse_reasoning_replay_turns_field(
+                    ctk->get("reasoning_replay_turns"), "chat_template_kwargs.reasoning_replay_turns",
+                    topts.reasoning_replay_turns, err)) {
+                return false;
             }
             if (allow_add_generation_prompt) {
                 if (const JsonValue* agp2 = ctk->get("add_generation_prompt")) {
@@ -2700,6 +2751,11 @@ static bool parse_and_render_chat_messages(const JsonValue& body,
             }
             topts.preserve_thinking = pt->bval;
         }
+    }
+    if (!proto::parse_reasoning_replay_turns_field(
+            body.get("reasoning_replay_turns"), "reasoning_replay_turns",
+            topts.reasoning_replay_turns, err)) {
+        return false;
     }
     if (allow_add_generation_prompt) {
         if (const JsonValue* agp = body.get("add_generation_prompt")) {
@@ -2871,6 +2927,7 @@ static void handle_chat_completions(int fd, const HttpRequest& req, const Server
         spec.allow_think_before_grammar    = allow_think_before_grammar;
         spec.allow_tool_calls_with_grammar = ptools.parse_tool_calls;
     }
+    populate_declared_tool_guard(ctx, ptools, spec);
 
     const SparklesTokenizer* tok = ctx.tokenizer;
     const std::string vis_pre_gen = rendered.visible_prefix_before_gen;
@@ -3632,6 +3689,7 @@ static void handle_anthropic_messages(int fd, const HttpRequest& req, const Serv
     spec.steering               = steer_p;
     spec.start_in_think         = rendered.thinking_prefilled_open;
     spec.ignore_eos             = areq.ignore_eos;
+    populate_declared_tool_guard(ctx, ptools, spec);
 
     const SparklesTokenizer* tok = ctx.tokenizer;
     const std::string vis_pre_gen = rendered.visible_prefix_before_gen;
@@ -3895,6 +3953,7 @@ static void handle_openai_responses(int fd, const HttpRequest& req, const Server
         spec.allow_think_before_grammar    = rreq.allow_think_before_grammar;
         spec.allow_tool_calls_with_grammar = ptools.parse_tool_calls;
     }
+    populate_declared_tool_guard(ctx, ptools, spec);
 
     const SparklesTokenizer* tok = ctx.tokenizer;
     const std::string vis_pre_gen = rendered.visible_prefix_before_gen;
@@ -4463,6 +4522,17 @@ int main(int argc, char** argv) {
             common.kv_pool_pages = (uint32_t)strtoul(need(a), nullptr, 10);
         } else if (strcmp(a, "--prefix-cache-slots") == 0) {
             scfg.max_prefix_checkpoints = (uint32_t)strtoul(need(a), nullptr, 10);
+        } else if (strcmp(a, "--snapshot-budget-pages") == 0) {
+            const char* sval = need(a);
+            errno = 0;
+            char* end = nullptr;
+            const long parsed = strtol(sval, &end, 10);
+            if (end == sval || *end != '\0' || errno == ERANGE ||
+                parsed < -1L || parsed > (long)std::numeric_limits<int32_t>::max()) {
+                fprintf(stderr, "Error: invalid --snapshot-budget-pages value '%s' (expected integer >= -1)\n", sval);
+                return 1;
+            }
+            scfg.snapshot_budget_pages = (int32_t)parsed;
         } else if (strcmp(a, "--kv-disk-dir") == 0) {
             scfg.kv_disk_dir = need(a);
         } else if (strcmp(a, "--kv-disk-max-gb") == 0) {
@@ -4625,6 +4695,8 @@ int main(int argc, char** argv) {
     scfg.think_close_id     = tokenizer->think_close_id();
     scfg.tool_call_open_id  = tokenizer->tool_call_open_id();
     scfg.tool_call_close_id = tokenizer->tool_call_close_id();
+    scfg.tool_args_id       = tokenizer->tool_args_id();
+    scfg.tool_call_id_tok   = tokenizer->tool_call_id_tok();
     scfg.pin_pcores         = !no_pin_pcores;
 
     const PcoreTopology    pcore_topo  = no_pin_pcores ? PcoreTopology{} : detect_pcores();

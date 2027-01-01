@@ -23,6 +23,7 @@
 #include "m5_copy_suffix.h"
 #include "m5_graph_lru.h"
 #include "core/screen_bound.h"
+#include "core/tool_name_guard.h"
 #include "sparkles_json.h"
 #include "sparkles_protocol_adapters.h"
 
@@ -5202,6 +5203,641 @@ int test_m5_w16_prompt_views_and_bigjump() {
     return 0;
 }
 
+/* Shared helper to write a minimal synthetic Tekken v15 tokenizer (256 byte tokens + optional multi-byte merges) */
+static bool build_w17_tekken_tokenizer(const std::string& tok_dir,
+                                       const std::vector<std::string>& extra_merges,
+                                       sparkles::M5Tokenizer& out_tok) {
+    auto b64_enc = [](const std::string& in) -> std::string {
+        static const char* kTab = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        size_t i = 0u;
+        while (i < in.size()) {
+            uint32_t v = ((uint32_t)(uint8_t)in[i++]) << 16;
+            const bool has1 = (i < in.size());
+            if (has1) v |= ((uint32_t)(uint8_t)in[i++]) << 8;
+            const bool has2 = (i < in.size());
+            if (has2) v |= ((uint32_t)(uint8_t)in[i++]);
+            out.push_back(kTab[(v >> 18) & 63u]);
+            out.push_back(kTab[(v >> 12) & 63u]);
+            out.push_back(has1 ? kTab[(v >> 6) & 63u] : '=');
+            out.push_back(has2 ? kTab[v & 63u] : '=');
+        }
+        return out;
+    };
+    ::mkdir(tok_dir.c_str(), 0755);
+    const size_t vocab_sz = 1000u + 256u + extra_merges.size();
+    std::string json = "{\"config\":{\"default_num_special_tokens\":1000,\"default_vocab_size\":" +
+                       std::to_string(vocab_sz) + ",\"version\":\"v15\"},\"special_tokens\":[";
+    json += R"({"rank":0,"token_str":"<unk>","is_control":true},)";
+    json += R"({"rank":1,"token_str":"<s>","is_control":true},)";
+    json += R"({"rank":2,"token_str":"</s>","is_control":true},)";
+    json += R"({"rank":3,"token_str":"[INST]","is_control":true},)";
+    json += R"({"rank":4,"token_str":"[/INST]","is_control":true},)";
+    json += R"({"rank":5,"token_str":"[AVAILABLE_TOOLS]","is_control":true},)";
+    json += R"({"rank":6,"token_str":"[/AVAILABLE_TOOLS]","is_control":true},)";
+    json += R"({"rank":7,"token_str":"[TOOL_RESULTS]","is_control":true},)";
+    json += R"({"rank":8,"token_str":"[/TOOL_RESULTS]","is_control":true},)";
+    json += R"({"rank":9,"token_str":"[TOOL_CALLS]","is_control":true},)";
+    json += R"({"rank":17,"token_str":"[SYSTEM_PROMPT]","is_control":true},)";
+    json += R"({"rank":18,"token_str":"[/SYSTEM_PROMPT]","is_control":true},)";
+    json += R"({"rank":32,"token_str":"[ARGS]","is_control":true},)";
+    json += R"({"rank":33,"token_str":"[CALL_ID]","is_control":true},)";
+    json += R"({"rank":34,"token_str":"[THINK]","is_control":false},)";
+    json += R"({"rank":35,"token_str":"[/THINK]","is_control":false})";
+    json += R"(],"vocab":[)";
+    for (int b = 0; b < 256; ++b) {
+        if (b > 0) json += ",";
+        std::string s(1u, (char)b);
+        json += "{\"rank\":" + std::to_string(b) + ",\"token_bytes\":\"" + b64_enc(s) + "\"}";
+    }
+    for (size_t i = 0u; i < extra_merges.size(); ++i) {
+        json += ",{\"rank\":" + std::to_string(256u + i) + ",\"token_bytes\":\"" +
+                b64_enc(extra_merges[i]) + "\"}";
+    }
+    json += "]}";
+    if (!write_text(tok_dir + "/tekken.json", json)) return false;
+    return out_tok.load(tok_dir);
+}
+
+/* W17 Harvest #1: Rename-Aware CopySuffix 7-category regression corpus
+ * (jesdga95/basalt MIT b964be0f90..450076d75e + W16 PromptViews/BigJump preservation). */
+int test_m5_w17_rename_aware_copy_suffix(const std::string& tmp_dir) {
+    using namespace m5_df;
+    constexpr int32_t kMinNorm = 1000;
+
+    /* Category 1: Rename edits (multi-token rename, lookahead propose_after, whole-in-prompt,
+     * AND reply-self-copy negative control past prompt_end!). */
+    {
+        M5ConsensusSuffix cs;
+        CopySuffixController ctrl;
+        ctrl.init(2u);
+        /* Prompt contains two occurrences of old identifier [2001, 2002] surrounded by shared code: */
+        const std::vector<int32_t> prompt = {
+            1100, 1101, 1102, 1103, 2001, 2002, 1104, 1105, 1106, 1107,
+            2001, 2002, 1108, 1109, 1110, 1111, 2001, 2002, 1112, 1113, 1114
+        };
+        cs.observe_span(0u, prompt.data(), (uint32_t)prompt.size());
+        cs.mark_prompt_end((uint32_t)prompt.size());
+        CHECK(cs.prompt_locked() && cs.prompt_end_rel() == prompt.size(), "prompt_end locked");
+
+        /* Reply copies [1100..1103], renames [2001, 2002] -> [3009], then resyncs [1104, 1105, 1106]: */
+        const std::vector<int32_t> reply_prefix = {1100, 1101, 1102, 1103, 3009, 1104, 1105, 1106};
+        uint32_t pos = (uint32_t)prompt.size();
+        for (int32_t t : reply_prefix) {
+            cs.observe_cur(pos++, t);
+            (void)ctrl.propose(0u, cs, pos - 1u, t, 7u, false, kMinNorm);
+        }
+        /* Next proposal after 1106 (r_ml=3, cold EMA=0.80 < 0.85) starts at ProbeDraft=5
+         * and predicts [1107, 3009, 1108, 1109, 1110]! */
+        const auto prop = ctrl.propose(0u, cs, pos - 1u, 1106, 7u, false, kMinNorm);
+        CHECK(prop.active && prop.from_rename && prop.source == CopySuffixSource::Rename &&
+              !prop.from_view && prop.kd == 5u &&
+              prop.tokens[0] == 1107 && prop.tokens[1] == 3009 && prop.tokens[2] == 1108 &&
+              prop.tokens[3] == 1109 && prop.tokens[4] == 1110,
+              "Cat 1a: multi-token rename [2001,2002]->[3009] drafted accurately at ProbeDraft=5");
+
+        /* Non-mutating lookahead propose_rename_after() across the 5 drafted tokens chains
+         * right across the SECOND rename [2001,2002]->[3009]: [1111, 3009, 1112, 1113, 1114]! */
+        const int n_ren_before = ctrl.slot_state(0u)->rename.active_rename_count();
+        int32_t look_toks[8]{};
+        int look_ml = 0;
+        bool look_used_ren = false;
+        const int look_n = ctrl.propose_rename_after(
+            0u, cs, prop.tokens, prop.kd, 5, look_toks, kMinNorm, &look_ml, &look_used_ren);
+        CHECK(look_n == 5 && look_used_ren &&
+              look_toks[0] == 1111 && look_toks[1] == 3009 &&
+              look_toks[2] == 1112 && look_toks[3] == 1113 && look_toks[4] == 1114 &&
+              ctrl.slot_state(0u)->rename.active_rename_count() == n_ren_before,
+              "Cat 1b: non-mutating propose_rename_after() chains across second rename without mutating state");
+
+        /* Reply-self-copy negative control: a fresh reply repeating itself past prompt_end must NOT learn a rename. */
+        M5ConsensusSuffix cs_self;
+        CopySuffixController ctrl_self;
+        ctrl_self.init(1u);
+        const std::vector<int32_t> tiny_p = {1500, 1501, 1502, 1503};
+        cs_self.observe_span(0u, tiny_p.data(), (uint32_t)tiny_p.size());
+        cs_self.mark_prompt_end((uint32_t)tiny_p.size());
+        const std::vector<int32_t> self_rep = {
+            1600, 1601, 1602, 1603, 1650, 1604, 1605, 1606,
+            1600, 1601, 1602, 1603, 1699, 1604, 1605, 1606
+        };
+        uint32_t spos = (uint32_t)tiny_p.size();
+        for (int32_t t : self_rep) {
+            cs_self.observe_cur(spos++, t);
+            (void)ctrl_self.propose(0u, cs_self, spos - 1u, t, 7u, false, kMinNorm);
+        }
+        CHECK(ctrl_self.slot_state(0u)->rename.active_rename_count() == 0,
+              "Cat 1c: reply self-copy past prompt_end must NEVER learn a rename");
+    }
+
+    /* Category 2: Ordinary code negative control + W16 PromptViews preservation */
+    {
+        M5ConsensusSuffix cs;
+        CopySuffixController ctrl;
+        ctrl.init(1u);
+        std::vector<int32_t> code;
+        for (int i = 0; i < 40; ++i) code.push_back(4000 + i);
+        cs.observe_span(0u, code.data(), (uint32_t)code.size());
+        cs.mark_prompt_end((uint32_t)code.size());
+        /* Also attach a PromptView matching a different verbatim region */
+        std::vector<int32_t> view;
+        for (int i = 0; i < 20; ++i) view.push_back(5000 + i);
+        cs.set_copy_views({view});
+
+        uint32_t pos = (uint32_t)code.size();
+        for (int i = 0; i < 14; ++i) {
+            cs.observe_cur(pos++, 4000 + i);
+            (void)ctrl.propose(0u, cs, pos - 1u, 4000 + i, 7u, false, kMinNorm);
+        }
+        const auto p_raw = ctrl.propose(0u, cs, pos - 1u, 4013, 7u, false, kMinNorm);
+        CHECK(p_raw.active && !p_raw.from_rename && p_raw.source == CopySuffixSource::Raw &&
+              p_raw.strong_consensus && p_raw.tokens[0] == 4014 &&
+              ctrl.slot_state(0u)->rename.active_rename_count() == 0,
+              "Cat 2a: verbatim code stays on Raw CopySuffixSource (BigJump-eligible, 0 false renames)");
+
+        /* Switch to PromptViews tokens -> must select PromptView source cleanly */
+        for (int i = 0; i < 12; ++i) {
+            cs.observe_cur(pos++, 5000 + i);
+            (void)ctrl.propose(0u, cs, pos - 1u, 5000 + i, 7u, false, kMinNorm);
+        }
+        const auto p_view = ctrl.propose(0u, cs, pos - 1u, 5011, 7u, false, kMinNorm);
+        CHECK(p_view.active && p_view.from_view && !p_view.from_rename &&
+              p_view.source == CopySuffixSource::PromptView && p_view.tokens[0] == 5012,
+              "Cat 2b: W16 PromptViews preserved cleanly");
+    }
+
+    /* Category 3: Prose negative control (no spurious renames on unrelated natural prose) */
+    {
+        M5ConsensusSuffix cs;
+        CopySuffixController ctrl;
+        ctrl.init(1u);
+        std::vector<int32_t> prompt(64);
+        for (int i = 0; i < 64; ++i) prompt[i] = 6000 + i;
+        cs.observe_span(0u, prompt.data(), (uint32_t)prompt.size());
+        cs.mark_prompt_end((uint32_t)prompt.size());
+        uint32_t pos = (uint32_t)prompt.size();
+        for (int i = 0; i < 40; ++i) {
+            const int32_t t = 7000 + (i * 13) % 97;
+            cs.observe_cur(pos++, t);
+            const auto p = ctrl.propose(0u, cs, pos - 1u, t, 7u, false, kMinNorm);
+            CHECK(!p.from_rename, "Cat 3: unrelated prose must never trigger rename drafts");
+        }
+        CHECK(ctrl.slot_state(0u)->rename.active_rename_count() == 0, "Cat 3: 0 renames learned on prose");
+    }
+
+    /* Category 4: Overlapping prefixes — longest-prefix rule */
+    {
+        M5ConsensusSuffix cs;
+        CopySuffixController ctrl;
+        ctrl.init(1u);
+        /* Prompt has:
+         *   occurrence 1: [A, B, C, X, D, E, F]           (rename X -> Y)
+         *   occurrence 2: [G, H, I, X, Z, J, K, L]        (rename [X, Z] -> [W1, W2])
+         *   occurrence 3: [M, N, O, X, Z, P, Q, R, S]     (must apply [X, Z] -> [W1, W2], NOT [Y, Z]!) */
+        const std::vector<int32_t> prompt = {
+            8001, 8002, 8003, 8100,       8004, 8005, 8006,
+            8011, 8012, 8013, 8100, 8101, 8014, 8015, 8016,
+            8021, 8022, 8023, 8100, 8101, 8024, 8025, 8026, 8027
+        };
+        cs.observe_span(0u, prompt.data(), (uint32_t)prompt.size());
+        cs.mark_prompt_end((uint32_t)prompt.size());
+        const std::vector<int32_t> reply = {
+            8001, 8002, 8003, 8200,       8004, 8005, 8006,
+            8011, 8012, 8013, 8300, 8301, 8014, 8015, 8016,
+            8021, 8022, 8023
+        };
+        uint32_t pos = (uint32_t)prompt.size();
+        for (int32_t t : reply) {
+            cs.observe_cur(pos++, t);
+            (void)ctrl.propose(0u, cs, pos - 1u, t, 7u, false, kMinNorm);
+        }
+        const auto prop = ctrl.propose(0u, cs, pos - 1u, 8023, 6u, false, kMinNorm);
+        CHECK(prop.active && prop.from_rename && prop.kd >= 4u &&
+              prop.tokens[0] == 8300 && prop.tokens[1] == 8301 &&
+              prop.tokens[2] == 8024 && prop.tokens[3] == 8025,
+              "Cat 4: overlapping prefix [8100,8101]->[8300,8301] beats shorter [8100]->[8200]");
+    }
+
+    /* Category 5: Unicode UTF-8 identifiers via real synthetic M5Tokenizer (multi-byte π -> λ) */
+    {
+        sparkles::M5Tokenizer tok;
+        const std::string tdir = tmp_dir + "/w17_unicode_rename_tok";
+        CHECK(build_w17_tekken_tokenizer(tdir, {}, tok),
+              "Cat 5: load UTF-8 synthetic tokenizer");
+        /* Multi-byte UTF-8 Greek identifiers π (0xCF 0x80) -> λ (0xCE 0xBB): 2-byte -> 2-byte
+         * UTF-8 rename with distinct lead/trail bytes (within basalt's kName=8 ceiling). */
+        const std::string src_code =
+            "def f(x):\n"
+            "  a = \xCF\x80 + 1\n"
+            "  b = g(\xCF\x80, a)\n";
+        const std::string dst_prefix =
+            "def f(x):\n"
+            "  a = \xCE\xBB + 1\n"
+            "  b = g(";
+        const auto p_toks  = tok.encode(src_code, false);
+        const auto r_toks  = tok.encode(dst_prefix, false);
+        const auto exp_new = tok.encode("\xCE\xBB, a", false);
+        CHECK(!p_toks.empty() && !r_toks.empty() && exp_new.size() == 5u,
+              "Cat 5: encode UTF-8 code");
+
+        M5ConsensusSuffix cs;
+        CopySuffixController ctrl;
+        ctrl.init(1u);
+        cs.observe_span(0u, p_toks.data(), (uint32_t)p_toks.size());
+        cs.mark_prompt_end((uint32_t)p_toks.size());
+        uint32_t pos = (uint32_t)p_toks.size();
+        for (int32_t t : r_toks) {
+            cs.observe_cur(pos++, t);
+            (void)ctrl.propose(0u, cs, pos - 1u, t, 7u, false, kMinNorm);
+        }
+        const auto prop = ctrl.propose(0u, cs, pos - 1u, r_toks.back(), 7u, false, kMinNorm);
+        CHECK(prop.active && prop.from_rename && prop.kd >= 5u,
+              "Cat 5: Unicode UTF-8 identifier rename drafted");
+        std::string decoded;
+        for (uint32_t i = 0u; i < prop.kd; ++i) decoded += tok.decode_token_bytes(prop.tokens[i]);
+        CHECK(decoded.rfind("\xCE\xBB, a", 0u) == 0u,
+              "Cat 5: exact UTF-8 renamed tokens");
+    }
+
+    /* Category 6: Rejection rollback (reply keeps old name + truncate_to same-length regrow via hist_rev_) */
+    {
+        M5ConsensusSuffix cs;
+        CopySuffixController ctrl;
+        ctrl.init(1u);
+        const std::vector<int32_t> prompt = {
+            9100, 9101, 9102, 9103, 9200, 9104, 9105, 9106,
+            9107, 9200, 9108, 9109, 9110, 9111
+        };
+        cs.observe_span(0u, prompt.data(), (uint32_t)prompt.size());
+        cs.mark_prompt_end((uint32_t)prompt.size());
+        const std::vector<int32_t> r1 = {9100, 9101, 9102, 9103, 9300, 9104, 9105, 9106};
+        uint32_t pos = (uint32_t)prompt.size();
+        for (int32_t t : r1) {
+            cs.observe_cur(pos++, t);
+            (void)ctrl.propose(0u, cs, pos - 1u, t, 7u, false, kMinNorm);
+        }
+        const auto p_ren = ctrl.propose(0u, cs, pos - 1u, 9106, 5u, false, kMinNorm);
+        CHECK(p_ren.active && p_ren.from_rename && p_ren.tokens[0] == 9107 && p_ren.tokens[1] == 9300,
+              "Cat 6a: rename learned before rollback");
+        /* Simulate speculative rejection & truncate_to + same-length regrow with old name 9200 instead of 9300! */
+        const uint64_t rev_before = cs.hist_rev();
+        const uint32_t keep_pos = (uint32_t)prompt.size() + 4u; /* right before 9300 */
+        cs.truncate_to(keep_pos);
+        CHECK(cs.hist_rev() != rev_before, "Cat 6b: truncate_to bumps hist_rev_");
+        const std::vector<int32_t> r_old = {9200, 9104, 9105, 9106};
+        pos = keep_pos;
+        for (int32_t t : r_old) {
+            cs.observe_cur(pos++, t);
+            (void)ctrl.propose(0u, cs, pos - 1u, t, 7u, false, kMinNorm);
+        }
+        /* Must have cleared the rolled-back 9200->9300 rename and now draft original 9200! */
+        CHECK(ctrl.slot_state(0u)->rename.active_rename_count() == 0,
+              "Cat 6c: rollback + same-length regrow resets stale rename state via hist_rev_");
+        const auto p_after = ctrl.propose(0u, cs, pos - 1u, 9106, 5u, false, kMinNorm);
+        CHECK(!p_after.from_rename && (!p_after.active || p_after.tokens[1] == 9200),
+              "Cat 6d: no stale renamed token after rollback");
+    }
+
+    /* Category 7: Request-local session reset (zero cross-request / cross-slot leakage) */
+    {
+        M5ConsensusSuffix cs0, cs1;
+        CopySuffixController ctrl;
+        ctrl.init(2u);
+        const std::vector<int32_t> prompt = {
+            9500, 9501, 9502, 9503, 9600, 9504, 9505, 9506, 9507, 9600, 9508, 9509, 9510
+        };
+        cs0.observe_span(0u, prompt.data(), (uint32_t)prompt.size());
+        cs0.mark_prompt_end((uint32_t)prompt.size());
+        uint32_t pos = (uint32_t)prompt.size();
+        for (int32_t t : std::vector<int32_t>{9500, 9501, 9502, 9503, 9700, 9504, 9505, 9506}) {
+            cs0.observe_cur(pos++, t);
+            (void)ctrl.propose(0u, cs0, pos - 1u, t, 7u, false, kMinNorm);
+        }
+        CHECK(ctrl.slot_state(0u)->rename.active_rename_count() > 0, "Cat 7a: slot 0 learned rename");
+
+        /* Slot 1 with identical prompt must NOT see slot 0's renames */
+        cs1.observe_span(0u, prompt.data(), (uint32_t)prompt.size());
+        cs1.mark_prompt_end((uint32_t)prompt.size());
+        uint32_t pos1 = (uint32_t)prompt.size();
+        for (int32_t t : std::vector<int32_t>{9504, 9505, 9506}) {
+            cs1.observe_cur(pos1++, t);
+            (void)ctrl.propose(1u, cs1, pos1 - 1u, t, 7u, false, kMinNorm);
+        }
+        CHECK(ctrl.slot_state(1u)->rename.active_rename_count() == 0, "Cat 7b: slot 1 isolated from slot 0");
+
+        /* Resetting slot 0's M5ConsensusSuffix (new request epoch) wipes learned renames immediately! */
+        cs0.reset();
+        cs0.observe_span(0u, prompt.data(), (uint32_t)prompt.size());
+        cs0.mark_prompt_end((uint32_t)prompt.size());
+        uint32_t pos0b = (uint32_t)prompt.size();
+        for (int32_t t : std::vector<int32_t>{9504, 9505, 9506}) {
+            cs0.observe_cur(pos0b++, t);
+            const auto p0b = ctrl.propose(0u, cs0, pos0b - 1u, t, 7u, false, kMinNorm);
+            CHECK(!p0b.from_rename, "Cat 7c: new request on slot 0 must not inherit old rename");
+        }
+        CHECK(ctrl.slot_state(0u)->rename.active_rename_count() == 0, "Cat 7d: slot 0 renames cleared on request reset");
+    }
+
+    std::puts("[PASS] W17 Rename-Aware CopySuffix 7-category corpus (renames, code/PromptViews, prose, longest-prefix, UTF-8, rollback, isolation)");
+    return 0;
+}
+
+/* W17 Harvest #2B + MiaAI-Lab #125: Declared [TOOL_CALLS] Name Guard & Forced Tool [THINK] Termination */
+int test_m5_w17_tool_name_guard_and_mia125(const std::string& tmp_dir) {
+    using namespace sparkles;
+
+    /* 1. Pure resolve_declared_tool_name() rules */
+    {
+        const std::vector<std::string> tools = {"get_weather", "search_docs"};
+        CHECK(resolve_declared_tool_name("get_weather", tools) == 0, "exact declared name");
+        CHECK(resolve_declared_tool_name("Get_Weather", tools) == 0, "unique case-insensitive repair");
+        CHECK(resolve_declared_tool_name("functions.get_weather", tools) == 0, "dot namespace repair");
+        CHECK(resolve_declared_tool_name("default_api:search_docs", tools) == 1, "colon namespace repair");
+        CHECK(resolve_declared_tool_name("get_weather.v1", tools) == 0, "suffix repair");
+        CHECK(resolve_declared_tool_name("get weather", tools) == -1, "reject whitespace");
+        CHECK(resolve_declared_tool_name("hallucinated_tool", tools) == -1, "reject undeclared");
+        CHECK(resolve_declared_tool_name("functions.get_weather:search_docs", tools) == -1, "reject multi-match ambiguous");
+        const std::vector<std::string> ambig = {"Alpha", "alpha"};
+        CHECK(resolve_declared_tool_name("ALPHA", ambig) == -1, "reject ambiguous case-insensitive");
+    }
+
+    /* 2. ToolNameGuard lexical state, mask generation & speculative truncation */
+    {
+        constexpr int32_t T_THINK = 34, T_END_THINK = 35, T_TC = 9, T_ARGS = 32, T_CALL_ID = 33, T_EOS = 2;
+        const std::vector<std::string> vocab = {
+            "", "", "", "", "", "", "", "", "", "", /* 0..9 special */
+            "get_", "weather", "search_", "docs", "bogus", "\"", "{", "}", "x"
+        };
+        auto piece_of = [&](int32_t id) -> std::string_view {
+            if (id < 10 || (size_t)id >= vocab.size()) return {};
+            return vocab[(size_t)id];
+        };
+        auto is_spec = [&](int32_t id) -> bool { return id < 10 || id == T_ARGS || id == T_CALL_ID || id == T_THINK || id == T_END_THINK; };
+
+        auto two_tools = std::make_shared<std::vector<std::string>>(std::vector<std::string>{"get_weather", "search_docs"});
+        auto one_tool  = std::make_shared<std::vector<std::string>>(std::vector<std::string>{"get_weather"});
+
+        ToolNameGuard g;
+        g.reset(false);
+        /* [TOOL_CALLS] inside [THINK]...[/THINK] must NOT activate guard! */
+        g.observe_lexical(T_THINK, "", two_tools, T_THINK, T_END_THINK, T_TC, T_ARGS, T_CALL_ID, T_EOS);
+        g.observe_lexical(T_TC,    "", two_tools, T_THINK, T_END_THINK, T_TC, T_ARGS, T_CALL_ID, T_EOS);
+        CHECK(!g.active(), "guard ignores [TOOL_CALLS] inside [THINK]");
+        g.observe_lexical(T_END_THINK, "", two_tools, T_THINK, T_END_THINK, T_TC, T_ARGS, T_CALL_ID, T_EOS);
+
+        /* Real [TOOL_CALLS] outside [THINK] activates guard */
+        g.observe_lexical(T_TC, "", two_tools, T_THINK, T_END_THINK, T_TC, T_ARGS, T_CALL_ID, T_EOS);
+        CHECK(g.active() && g.may_redirect() && !g.name_complete(), "guard active at start of tool name");
+
+        uint32_t mask[2]{};
+        CHECK(g.fill_allowed_mask(40u, T_ARGS, piece_of, is_spec, mask, 2u), "mask non-empty");
+        CHECK((mask[0] & (1u << 10)) != 0u && (mask[0] & (1u << 12)) != 0u, "get_ and search_ allowed");
+        CHECK((mask[0] & (1u << 14)) == 0u, "bogus blocked");
+        CHECK((mask[1] & (1u << (T_ARGS - 32))) == 0u, "[ARGS] blocked before name complete");
+
+        /* Partial prefix with 2 tools: extends_name true, may_redirect false, unique_remainder = "weather" */
+        g.observe_lexical(10, piece_of(10), two_tools, T_THINK, T_END_THINK, T_TC, T_ARGS, T_CALL_ID, T_EOS);
+        CHECK(g.active() && !g.may_redirect() && !g.name_complete(), "multi-tool mid-name does not force-redirect");
+        std::string rem;
+        CHECK(g.unique_remainder(rem) && rem == "weather", "unique_remainder computes weather");
+
+        /* Complete name -> may_redirect true & [ARGS] allowed */
+        g.observe_lexical(11, piece_of(11), two_tools, T_THINK, T_END_THINK, T_TC, T_ARGS, T_CALL_ID, T_EOS);
+        CHECK(g.active() && g.name_complete() && g.may_redirect(), "name_complete re-enables mask for [ARGS]");
+        CHECK(g.fill_allowed_mask(40u, T_ARGS, piece_of, is_spec, mask, 2u), "mask allows [ARGS]");
+        CHECK((mask[1] & (1u << (T_ARGS - 32))) != 0u, "[ARGS] bit set");
+
+        /* Enter [ARGS] + JSON string containing literal [TOOL_CALLS]: must NOT falsely re-activate! */
+        g.observe_lexical(T_ARGS, "", two_tools, T_THINK, T_END_THINK, T_TC, T_ARGS, T_CALL_ID, T_EOS);
+        CHECK(!g.active(), "[ARGS] deactivates name guard");
+        g.observe_lexical(16, "{", two_tools, T_THINK, T_END_THINK, T_TC, T_ARGS, T_CALL_ID, T_EOS);
+        g.observe_lexical(15, "\"", two_tools, T_THINK, T_END_THINK, T_TC, T_ARGS, T_CALL_ID, T_EOS);
+        g.observe_lexical(T_TC, "", two_tools, T_THINK, T_END_THINK, T_TC, T_ARGS, T_CALL_ID, T_EOS);
+        CHECK(!g.active(), "literal [TOOL_CALLS] inside open JSON arg string does not trigger guard");
+
+        /* Single tool: may_redirect is true even mid-name; spec truncation stops before bogus token */
+        ToolNameGuard g1;
+        g1.reset(false);
+        const int32_t spec_burst[3] = {T_TC, 14 /* bogus */, T_ARGS};
+        const int32_t trunc = g1.check_spec_trunc_len(
+            spec_burst, 3, one_tool, T_THINK, T_END_THINK, T_TC, T_ARGS, T_CALL_ID, T_EOS, piece_of);
+        CHECK(trunc == 1, "spec burst truncated strictly before invalid tool name token");
+    }
+
+    /* 3. M5StreamDecoder declared-name validation + no-tools parity + MiaAI-Lab #125 forced-tool [THINK] stop */
+    {
+        M5Tokenizer tok;
+        const std::string tdir = tmp_dir + "/w17_tool_guard_tok";
+        CHECK(build_w17_tekken_tokenizer(tdir, {}, tok), "load tool guard tekken tokenizer");
+        CHECK(tok.tool_args_id() == 32 && tok.tool_call_id_tok() == 33, "M5Tokenizer exposes tool_args_id/tool_call_id_tok");
+
+        auto push_text = [&](std::vector<int32_t>& seq, std::string_view s) {
+            auto ids = tok.encode(s, false);
+            seq.insert(seq.end(), ids.begin(), ids.end());
+        };
+
+        auto run_case = [&](const std::vector<int32_t>& toks, const ToolPolicy& pol,
+                            std::string& out_content, std::vector<CompletedToolCall>& out_calls,
+                            uint32_t& out_rejected, bool& out_hit_stop, size_t& out_stop_idx) {
+            StreamDecoderOptions o{};
+            o.start_in_think       = false;
+            o.split_think          = true;
+            o.parse_tool_calls     = true;
+            o.skip_special_in_text = true;
+            o.tool_policy          = pol;
+            auto dec = tok.create_stream_decoder(o);
+            out_content.clear();
+            out_hit_stop = false;
+            out_stop_idx = toks.size();
+            for (size_t i = 0u; i < toks.size(); ++i) {
+                auto d = dec->push_token(toks[i]);
+                out_content += d.content;
+                if (d.hit_stop) {
+                    out_hit_stop = true;
+                    out_stop_idx = i;
+                    break;
+                }
+            }
+            if (!out_hit_stop) {
+                auto tail = dec->finish();
+                out_content += tail.content;
+            }
+            out_calls    = dec->completed_tool_calls();
+            out_rejected = dec->rejected_tool_calls();
+        };
+
+        ToolPolicy declared_pol{};
+        declared_pol.mode = ToolChoiceMode::AUTO;
+        declared_pol.allowed_names = {"get_weather", "search_docs"};
+
+        /* 3a. Valid declared + namespace-repaired + undeclared demoted to plain text */
+        std::vector<int32_t> seq1 = {tok.id_tool_calls};
+        push_text(seq1, "functions.get_weather");
+        seq1.push_back(tok.id_args);
+        push_text(seq1, "{\"city\":\"Paris\"}");
+        seq1.push_back(tok.id_tool_calls);
+        push_text(seq1, "bogus_fn");
+        seq1.push_back(tok.id_args);
+        push_text(seq1, "{\"x\":1}");
+        std::string content1;
+        std::vector<CompletedToolCall> calls1;
+        uint32_t rej1 = 0u;
+        bool stop1 = false;
+        size_t sidx1 = 0u;
+        run_case(seq1, declared_pol, content1, calls1, rej1, stop1, sidx1);
+        CHECK(calls1.size() == 1u && calls1[0].name == "get_weather" && rej1 == 1u &&
+              content1.find("bogus_fn") != std::string::npos,
+              "M5StreamDecoder repairs functions.get_weather and demotes bogus_fn to content");
+
+        /* 3b. No-tools policy (empty allowed_names): 100% unchanged passthrough */
+        ToolPolicy empty_pol{};
+        empty_pol.mode = ToolChoiceMode::AUTO;
+        std::string content_nt;
+        std::vector<CompletedToolCall> calls_nt;
+        uint32_t rej_nt = 0u;
+        bool stop_nt = false;
+        size_t sidx_nt = 0u;
+        run_case(seq1, empty_pol, content_nt, calls_nt, rej_nt, stop_nt, sidx_nt);
+        CHECK(calls_nt.size() == 2u && calls_nt[0].name == "functions.get_weather" &&
+              calls_nt[1].name == "bogus_fn" && rej_nt == 0u && content_nt.empty(),
+              "empty allowed_names stays 100% byte-identical");
+
+        /* 3c. Legacy JSON-array format with mixed valid/repaired/undeclared calls */
+        std::vector<int32_t> seq_arr = {tok.id_tool_calls};
+        push_text(seq_arr, R"([{"name":"default_api:search_docs","arguments":{"q":"hi"}},{"name":"unknown_op","arguments":{"a":1}}])");
+        std::string content_arr;
+        std::vector<CompletedToolCall> calls_arr;
+        uint32_t rej_arr = 0u;
+        bool stop_arr = false;
+        size_t sidx_arr = 0u;
+        run_case(seq_arr, declared_pol, content_arr, calls_arr, rej_arr, stop_arr, sidx_arr);
+        CHECK(calls_arr.size() == 1u && calls_arr[0].name == "search_docs" && rej_arr == 1u &&
+              content_arr.find("unknown_op") != std::string::npos,
+              "legacy JSON-array format repairs valid tool & demotes undeclared item");
+
+        /* 3d. MiaAI-Lab #125: forced tool call (REQUIRED/NAMED) stops cleanly at post-call [THINK],
+         * while allowing pre-call [THINK] and preserving AUTO post-call [THINK] reasoning! */
+        std::vector<int32_t> seq_think = {tok.id_begin_think};
+        push_text(seq_think, "let me plan");
+        seq_think.push_back(tok.id_end_think);
+        seq_think.push_back(tok.id_tool_calls);
+        push_text(seq_think, "get_weather");
+        seq_think.push_back(tok.id_args);
+        push_text(seq_think, "{\"city\":\"Lyon\"}");
+        const size_t post_think_idx = seq_think.size();
+        seq_think.push_back(tok.id_begin_think);
+        push_text(seq_think, "rambling after tool call...");
+
+        ToolPolicy req_pol = declared_pol;
+        req_pol.mode = ToolChoiceMode::REQUIRED;
+        std::string c_req;
+        std::vector<CompletedToolCall> calls_req;
+        uint32_t rej_req = 0u;
+        bool stop_req = false;
+        size_t sidx_req = 0u;
+        run_case(seq_think, req_pol, c_req, calls_req, rej_req, stop_req, sidx_req);
+        CHECK(stop_req && sidx_req == post_think_idx && calls_req.size() == 1u &&
+              calls_req[0].name == "get_weather",
+              "MiaAI-Lab #125: REQUIRED tool call stops cleanly at post-call [THINK] after pre-call thinking");
+
+        ToolPolicy auto_pol = declared_pol;
+        auto_pol.mode = ToolChoiceMode::AUTO;
+        std::string c_auto;
+        std::vector<CompletedToolCall> calls_auto;
+        uint32_t rej_auto = 0u;
+        bool stop_auto = false;
+        size_t sidx_auto = 0u;
+        run_case(seq_think, auto_pol, c_auto, calls_auto, rej_auto, stop_auto, sidx_auto);
+        CHECK(!stop_auto && calls_auto.size() == 1u,
+              "AUTO mode preserves post-call [THINK] without stopping");
+    }
+
+    std::puts("[PASS] W17 Declared [TOOL_CALLS] Name Guard (lexical, mask, repair, fallback, no-tools parity) & MiaAI-Lab #125 forced-tool [THINK] stop");
+    return 0;
+}
+
+/* W17 Harvest #2B: Bounded reasoning_replay_turns (spark.cu #87) */
+int test_m5_w17_reasoning_replay_turns(const std::string& tmp_dir) {
+    using namespace sparkles;
+    M5Tokenizer tok;
+    const std::string tdir = tmp_dir + "/w17_replay_turns_tok";
+    CHECK(build_w17_tekken_tokenizer(tdir, {}, tok), "load replay_turns tekken tokenizer");
+
+    std::vector<ChatMessage> msgs;
+    auto push_user = [&](const std::string& s) {
+        ChatMessage m{}; m.role = "user"; m.content = s; msgs.push_back(std::move(m));
+    };
+    auto push_asst = [&](const std::string& r, const std::string& c, const std::string& tc_name = "") {
+        ChatMessage m{};
+        m.role = "assistant";
+        if (!r.empty()) { m.has_reasoning = true; m.reasoning_content = r; }
+        m.content = c;
+        if (!tc_name.empty()) {
+            ChatToolCall tc{}; tc.name = tc_name; tc.arguments.push_back({"k", "v"});
+            m.tool_calls.push_back(std::move(tc));
+        }
+        msgs.push_back(std::move(m));
+    };
+
+    push_user("u1"); push_asst("THINK_ONE",   "ANS_ONE",   "fn_one");
+    push_user("u2"); push_asst("THINK_TWO",   "ANS_TWO");
+    push_user("u3"); push_asst("",            "ANS_THREE"); /* no reasoning -> must NOT consume budget! */
+    push_user("u4"); push_asst("THINK_FOUR",  "ANS_FOUR");
+    push_user("u5");
+
+    auto render_with = [&](bool preserve, size_t turns) -> RenderedChat {
+        ChatTemplateOptions o{};
+        o.preserve_thinking      = preserve;
+        o.reasoning_replay_turns = turns;
+        return tok.apply_chat_template(msgs, o, 0u);
+    };
+
+    const auto r_all = render_with(true, 0u);
+    const auto r_1   = render_with(true, 1u);
+    const auto r_2   = render_with(true, 2u);
+    const auto r_off = render_with(false, 2u);
+
+    auto has = [](const RenderedChat& r, std::string_view sub) {
+        return r.rendered_bytes.find(sub) != std::string::npos;
+    };
+
+    CHECK(has(r_all, "THINK_ONE") && has(r_all, "THINK_TWO") && has(r_all, "THINK_FOUR"),
+          "reasoning_replay_turns=0 replays all 3 reasoning turns");
+    CHECK(!has(r_1, "THINK_ONE") && !has(r_1, "THINK_TWO") && has(r_1, "THINK_FOUR"),
+          "reasoning_replay_turns=1 keeps only last reasoning turn (unreasoned turn 3 uncounted)");
+    CHECK(!has(r_2, "THINK_ONE") && has(r_2, "THINK_TWO") && has(r_2, "THINK_FOUR"),
+          "reasoning_replay_turns=2 keeps last 2 reasoning turns (skipping unreasoned turn 3)");
+    CHECK(has(r_1, "ANS_ONE") && has(r_1, "fn_one") && has(r_1, "ANS_TWO") &&
+          has(r_1, "ANS_THREE") && has(r_1, "ANS_FOUR"),
+          "answers & tool calls on stripped older turns 100% preserved");
+    CHECK(!has(r_off, "THINK_ONE") && !has(r_off, "THINK_TWO") && !has(r_off, "THINK_FOUR"),
+          "preserve_thinking=false overrides reasoning_replay_turns");
+    CHECK(r_1.visible_bytes != r_all.visible_bytes && r_2.visible_bytes != r_all.visible_bytes,
+          "stripped reasoning emits non-aliasing 'S' marker in visible_bytes");
+
+    /* Protocol adapter parsing & validation */
+    {
+        JsonValue body;
+        CHECK(JsonParser::parse(R"({"model":"m5","max_tokens":16,"reasoning_replay_turns":2,"messages":[{"role":"user","content":"hi"}]})", body),
+              "parse valid anthropic reasoning_replay_turns");
+        proto::AnthropicParsedRequest areq{};
+        std::string perr;
+        CHECK(proto::parse_anthropic_messages_request(body, "m5", 4096u, false, nullptr, areq, perr),
+              "anthropic accepts valid reasoning_replay_turns");
+        CHECK(areq.topts.reasoning_replay_turns == 2u, "anthropic stores reasoning_replay_turns=2");
+
+        JsonValue bad;
+        CHECK(JsonParser::parse(R"({"model":"m5","max_tokens":16,"reasoning_replay_turns":-1,"messages":[{"role":"user","content":"hi"}]})", bad),
+              "parse negative reasoning_replay_turns");
+        proto::AnthropicParsedRequest areq_bad{};
+        CHECK(!proto::parse_anthropic_messages_request(bad, "m5", 4096u, false, nullptr, areq_bad, perr),
+              "anthropic rejects negative reasoning_replay_turns");
+    }
+
+    std::puts("[PASS] W17 reasoning_replay_turns (0/1/2, unreasoned turns uncounted, preserve_thinking override, visible_bytes non-aliasing, HTTP validation)");
+    return 0;
+}
+
 } /* anonymous namespace */
 
 int main(int argc, char** argv) {
@@ -5249,6 +5885,9 @@ int main(int argc, char** argv) {
     if (rc == 0 && test_m5_parallel_memoized_bpe_parity_and_speed(tmp_dir) != 0) rc = 1;
     if (rc == 0 && test_m5_json_depth_tool_call_guard(tmp_dir) != 0)             rc = 1;
     if (rc == 0 && test_m5_suffix_cycle_advancing_counter() != 0)                rc = 1;
+    if (rc == 0 && test_m5_w17_rename_aware_copy_suffix(tmp_dir) != 0)           rc = 1;
+    if (rc == 0 && test_m5_w17_tool_name_guard_and_mia125(tmp_dir) != 0)         rc = 1;
+    if (rc == 0 && test_m5_w17_reasoning_replay_turns(tmp_dir) != 0)             rc = 1;
 
     if (rc == 0 && argc == 3 && std::string(argv[1]) == "--dflash2-metadata") {
         const std::string dir(argv[2]);

@@ -52,13 +52,22 @@ Upstream & Third-Party Credits
   Licensed under the Apache License, Version 2.0
   (http://www.apache.org/licenses/LICENSE-2.0).
 - Selected Serving Techniques (MIT License):
-  andginja/spark.cu (https://github.com/andginja/spark.cu, commit 7163a1df) —
-  chat_template_kwargs.thinking immediate visible-TTFT handling
-  (src/sparkles_server.cpp).
-- Selected Wide-Residual Kernel Techniques (MIT License):
-  jesdga95/basalt (https://github.com/jesdga95/basalt, commit 81234d48) —
-  warp-lane parallel residual gate evaluation for Mistral 5 R=3 wide streams
-  (src/models/m5/kernels_core.cu).
+  andginja/spark.cu (https://github.com/andginja/spark.cu, commits 7163a1df,
+  2871f6e7b6, e0697fb26c, 0fe850c24e, d38c5b1288, a5e7c5576d, 97fb7d39e4;
+  PRs #85, #86, #87, #89) — chat_template_kwargs.thinking immediate visible-TTFT
+  handling, budget-capped chunked prefill checkpoints, pre-[THINK][/THINK]
+  thinking-OFF prefix-cache snapshots, declared [TOOL_CALLS] name guard, and
+  bounded reasoning_replay_turns history retention (src/core/tool_name_guard.h,
+  src/models/m5/m5_tokenizer.cpp, src/sparkles_scheduler.h/.cpp,
+  src/sparkles_protocol_adapters.h, src/sparkles_server.cpp).
+- Selected Wide-Residual, CopySuffix & Parked KV Techniques (MIT License):
+  jesdga95/basalt (https://github.com/jesdga95/basalt, commits 81234d48,
+  b964be0f90..450076d75e, 8fce883bc6; PR #5512) — warp-lane parallel residual
+  gate evaluation for Mistral 5 R=3 wide streams (src/models/m5/kernels_core.cu),
+  rename-aware CopySuffix speculative cursor and learner
+  (src/models/m5/m5_copy_suffix.h, m5_engine_internal.h, m5_engine.cu, m5_mtp.cu),
+  and parked KV loan reclamation under memory pressure with corrupt disk fallback
+  (src/sparkles_scheduler.cpp, src/core/kv_disk_store.h).
 - Selected Per-Request PromptViews & Tool Copy-Source Techniques:
   gufo-org/gufo (MIT License, Copyright (c) gufo contributors, PRs #2664 & #2696)
   and eugene-kamenev/Infernix-dgx-spark-gb10 (Apache License, Version 2.0,
@@ -66,11 +75,12 @@ Upstream & Third-Party Credits
   JSON-escaped copy sources with bounded 4-gram resume lookup (src/core/prompt_views.h,
   src/models/m5/m5_copy_suffix.h, src/sparkles_server.cpp) and async cudaMemPool_t
   prefix snapshot pooling (src/models/m5/m5_engine_internal.h, m5_loader.cu, m5_engine.cu).
-- Selected CUDA Graph Cache Eviction Policy (Apache License, Version 2.0):
+- Selected CUDA Graph Cache & Tool-Call Termination Techniques (Apache License, Version 2.0):
   MiaAI-Lab/NemoChonk-Engine (https://github.com/MiaAI-Lab/NemoChonk-Engine,
-  PR #116) — optional LRU cap on captured CUDA graphs
+  PRs #116 & #125) — optional LRU cap on captured CUDA graphs
   (SPARKLES_M5_GRAPH_CACHE_MAX, src/models/m5/m5_graph_lru.h &
-  src/models/m5/m5_engine.cu). Licensed under the Apache License, Version 2.0
+  src/models/m5/m5_engine.cu) and clean forced tool-call termination at [THINK]
+  (src/models/m5/m5_tokenizer.cpp). Licensed under the Apache License, Version 2.0
   (http://www.apache.org/licenses/LICENSE-2.0).
 - Model Weights (not included): mistralai/NemoChonk-Nano-95B-A7B-Preview is
   distributed separately under Mistral AI's model license.

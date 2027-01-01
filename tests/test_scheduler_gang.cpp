@@ -4,14 +4,19 @@
  * which must be untouched by the shared allocation refactor (their prompts are below the gang
  * threshold). No CUDA: built and run by `make test-cpu`. */
 #include "sparkles_scheduler.h"
+#include "core/json_schema_grammar.h"
+#include "core/kv_disk_store.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 using namespace sparkles;
@@ -59,9 +64,13 @@ public:
         caps_.mtp_adaptive         = false;
         pos_.assign(caps_.max_batch, 0u);
         hash_.assign(caps_.max_batch, 14695981039346656037ull);
+        hist_.resize(caps_.max_batch);
         pages_.resize(caps_.max_batch);
+        vocab_masks_.resize(caps_.max_batch);
+        spec_stop_toks_.assign(caps_.max_batch, -1);
     }
 
+    BackendCapabilities& mutable_caps() { return caps_; }
     const BackendCapabilities& caps() const override { return caps_; }
     double gpu_allocated_gb() const override { return 0.0; }
     void sync_stream() override {}
@@ -72,7 +81,10 @@ public:
     void reset_session(uint32_t sess) override {
         pos_[sess]  = 0u;
         hash_[sess] = 14695981039346656037ull;
+        hist_[sess].clear();
         pages_[sess].clear();
+        vocab_masks_[sess].clear();
+        if (sess < spec_stop_toks_.size()) spec_stop_toks_[sess] = -1;
     }
 
     uint32_t session_pos(uint32_t sess) const override { return pos_[sess]; }
@@ -88,11 +100,89 @@ public:
         return true;
     }
 
+    bool set_slot_vocab_mask(uint32_t sess, const uint32_t* mask_words, uint32_t num_words) override {
+        if (sess >= vocab_masks_.size()) return false;
+        if (!mask_words || num_words == 0u) {
+            vocab_masks_[sess].clear();
+            ++vocab_mask_clears;
+            return true;
+        }
+        vocab_masks_[sess].assign(mask_words, mask_words + num_words);
+        ++vocab_mask_sets;
+        return true;
+    }
+
+    bool rewind_slot_to_pos(uint32_t sess, uint32_t target_pos) override {
+        if (disable_rewind) return false;
+        if (sess >= pos_.size() || target_pos > hist_[sess].size()) return false;
+        hist_[sess].resize(target_pos);
+        pos_[sess] = 0u;
+        hash_[sess] = 14695981039346656037ull;
+        const std::vector<int32_t> replay = hist_[sess];
+        hist_[sess].clear();
+        for (int32_t t : replay) advance_token(sess, t);
+        ++rewind_calls;
+        return true;
+    }
+
+    void suffix_mark_prompt_end_slot(uint32_t, uint32_t prompt_len) override {
+        prompt_end_marks.push_back(prompt_len);
+    }
+    void set_slot_spec_stop_token(uint32_t sess, int32_t stop_tok) override {
+        if (sess < spec_stop_toks_.size()) {
+            spec_stop_toks_[sess] = stop_tok;
+            if (stop_tok >= 0) ++spec_stop_sets;
+        }
+    }
+
+    uint64_t snapshot_fingerprint() const override { return 0x5717CAFEBABE0001ull; }
+
+    bool serialize_checkpoint(BackendSnapshot snap, const int32_t*, uint32_t num_pages,
+                              uint32_t token_len, std::vector<uint8_t>& out_bytes) override {
+        const auto* s = static_cast<const SnapObj*>(snap);
+        if (!s || s->pos != token_len) return false;
+        out_bytes.resize(24u);
+        const uint32_t magic = 0x57171234u;
+        std::memcpy(out_bytes.data() + 0u,  &magic,     4u);
+        std::memcpy(out_bytes.data() + 4u,  &s->pos,    4u);
+        std::memcpy(out_bytes.data() + 8u,  &num_pages, 4u);
+        const uint32_t flags = s->has_mtp ? 1u : 0u;
+        std::memcpy(out_bytes.data() + 12u, &flags,     4u);
+        std::memcpy(out_bytes.data() + 16u, &s->hash,   8u);
+        return true;
+    }
+
+    bool deserialize_checkpoint(const uint8_t* bytes, size_t nbytes, BackendSnapshot dst_snap,
+                                const int32_t*, uint32_t num_pages, uint32_t expected_token_len) override {
+        if (fail_next_deserialize) {
+            fail_next_deserialize = false;
+            return false;
+        }
+        auto* s = static_cast<SnapObj*>(dst_snap);
+        if (!s || !bytes || nbytes != 24u) return false;
+        uint32_t magic = 0u, pos = 0u, np = 0u, flags = 0u;
+        uint64_t h = 0ull;
+        std::memcpy(&magic, bytes + 0u,  4u);
+        std::memcpy(&pos,   bytes + 4u,  4u);
+        std::memcpy(&np,    bytes + 8u,  4u);
+        std::memcpy(&flags, bytes + 12u, 4u);
+        std::memcpy(&h,     bytes + 16u, 8u);
+        if (magic != 0x57171234u || pos != expected_token_len || np != num_pages) return false;
+        s->pos     = pos;
+        s->hash    = h;
+        s->has_mtp = (flags & 1u) != 0u;
+        return true;
+    }
+
     BackendSnapshot alloc_snapshot() override { return new SnapObj{}; }
     void free_snapshot(BackendSnapshot snap) override { delete static_cast<SnapObj*>(snap); }
     size_t snapshot_bytes() const override { return sizeof(SnapObj); }
 
     bool save_snapshot(uint32_t sess, BackendSnapshot snap) override {
+        if (fail_save_snapshot_count > 0) {
+            --fail_save_snapshot_count;
+            return false;
+        }
         auto* s = static_cast<SnapObj*>(snap);
         s->pos     = pos_[sess];
         s->hash    = hash_[sess];
@@ -103,10 +193,15 @@ public:
     }
 
     bool restore_snapshot(uint32_t sess, BackendSnapshot snap, uint32_t restored_pos) override {
+        if (fail_next_restore_snapshot) {
+            fail_next_restore_snapshot = false;
+            return false;
+        }
         const auto* s = static_cast<const SnapObj*>(snap);
         assert(s && s->pos == restored_pos);
         pos_[sess]  = s->pos;
         hash_[sess] = s->hash;
+        hist_[sess].assign(s->pos, 0);
         ++restore_calls;
         sim_time_sec += 0.010;
         return true;
@@ -114,6 +209,13 @@ public:
 
     bool snapshot_has_mtp(BackendSnapshot snap) const override {
         return snap != nullptr && static_cast<const SnapObj*>(snap)->has_mtp;
+    }
+
+    bool prefill_chunk_multimodal(uint32_t sess, const int32_t* tokens, uint32_t T,
+                                  const ImageSpanPayload*, uint32_t, uint32_t,
+                                  bool compute_next_token, const SamplingParams* sp,
+                                  int32_t* next_token_out, bool init_spec) override {
+        return prefill_chunk(sess, tokens, T, compute_next_token, sp, next_token_out, init_spec);
     }
 
     bool prefill_chunk(uint32_t sess, const int32_t* tokens, uint32_t T,
@@ -174,6 +276,7 @@ public:
                            const SamplingParams*, bool) override {
         ++spec_slot0_calls;
         const uint32_t emit_n = std::min<uint32_t>(max_emit, 4u);
+        const int32_t stop_tok = (sess < spec_stop_toks_.size()) ? spec_stop_toks_[sess] : -1;
         emitted_out.clear();
         int32_t tok = cur_tok;
         for (uint32_t k = 0u; k < emit_n; ++k) {
@@ -181,6 +284,7 @@ public:
             const int32_t nt = predict_next(sess);
             emitted_out.push_back(nt);
             tok = nt;
+            if (stop_tok >= 0 && nt == stop_tok) break; /* M5 transactional spec-stop truncation */
         }
         if (out_drafted)  *out_drafted  = 3ull;
         if (out_accepted) *out_accepted = (emit_n > 0u) ? (uint64_t)(emit_n - 1u) : 0ull;
@@ -243,25 +347,64 @@ public:
     uint32_t              decode_batch_calls = 0u;
     uint32_t              spec_slot0_calls   = 0u;
     uint32_t              spec_batch_calls   = 0u;
+    uint32_t              vocab_mask_sets    = 0u;
+    uint32_t              vocab_mask_clears  = 0u;
+    uint32_t              spec_stop_sets     = 0u;
+    uint32_t              rewind_calls       = 0u;
+    bool                  disable_rewind     = false;
+    int                   fail_save_snapshot_count   = 0;
+    bool                  fail_next_restore_snapshot = false;
+    bool                  fail_next_deserialize      = false;
+    std::vector<int32_t>  scripted_outputs; /* Optional deterministic token override per predict_next */
+    size_t                scripted_cursor    = 0u;
     std::vector<uint32_t> saved_snapshot_positions;
     std::vector<uint32_t> prefill_wave_sizes;
+    std::vector<uint32_t> prompt_end_marks;
     std::vector<char>     event_log;
 
 private:
     void advance_token(uint32_t sess, int32_t tok) {
         hash_[sess] ^= (uint64_t)(uint32_t)tok + 0x9e3779b97f4a7c15ull + (uint64_t)pos_[sess] * 1315423911ull;
         hash_[sess] *= 1099511628211ull;
+        hist_[sess].push_back(tok);
         pos_[sess]  += 1u;
     }
 
-    int32_t predict_next(uint32_t sess) const {
-        return (int32_t)((hash_[sess] >> 16) % 1000ull) + 1;
+    bool is_token_allowed(uint32_t sess, int32_t tok) const {
+        if (sess >= vocab_masks_.size() || vocab_masks_[sess].empty()) return true;
+        if (tok < 0) return false;
+        const uint32_t w = (uint32_t)tok >> 5;
+        if (w >= vocab_masks_[sess].size()) return false;
+        return ((vocab_masks_[sess][w] >> ((uint32_t)tok & 31u)) & 1u) != 0u;
+    }
+
+    int32_t predict_next(uint32_t sess) {
+        int32_t cand = 0;
+        if (scripted_cursor < scripted_outputs.size()) {
+            cand = scripted_outputs[scripted_cursor++];
+        } else {
+            cand = (int32_t)((hash_[sess] >> 16) % 1000ull) + 1;
+        }
+        if (is_token_allowed(sess, cand)) return cand;
+        /* Pick lowest allowed bit in active vocab mask (deterministic masked sampling). */
+        const auto& m = vocab_masks_[sess];
+        for (size_t w = 0u; w < m.size(); ++w) {
+            if (m[w] != 0u) {
+                for (uint32_t b = 0u; b < 32u; ++b) {
+                    if ((m[w] >> b) & 1u) return (int32_t)(w * 32u + b);
+                }
+            }
+        }
+        return cand;
     }
 
     BackendCapabilities               caps_{};
     std::vector<uint32_t>             pos_;
     std::vector<uint64_t>             hash_;
+    std::vector<std::vector<int32_t>> hist_;
     std::vector<std::vector<int32_t>> pages_;
+    std::vector<std::vector<uint32_t>> vocab_masks_;
+    std::vector<int32_t>               spec_stop_toks_;
 };
 
 struct ScopedEnv {
@@ -707,6 +850,745 @@ static void test_lone_decoder_speculates_on_any_slot() {
     }
 }
 
+static std::vector<int32_t> run_single_req(SparklesScheduler& sched, RequestSpec spec,
+                                           uint32_t* out_cached = nullptr,
+                                           bool* out_err = nullptr) {
+    auto h = sched.submit(std::move(spec));
+    std::vector<int32_t> got;
+    uint32_t cached = 0u;
+    bool had_err = false;
+    uint32_t steps = 0u;
+    while (sched.has_pending_work()) {
+        sched.step_once();
+        TokenEvent ev{};
+        bool to = false;
+        while (h->pop_event_for(ev, 0u, to)) {
+            if (ev.is_token) {
+                got.push_back(ev.token_id);
+                cached = ev.cached_tokens;
+            }
+            if (ev.finished) {
+                cached = ev.cached_tokens;
+                had_err = ev.error;
+            }
+        }
+        REQUIRE(++steps < 20000u);
+    }
+    TokenEvent ev{};
+    bool to = false;
+    while (h->pop_event_for(ev, 0u, to)) {
+        if (ev.is_token) got.push_back(ev.token_id);
+        if (ev.finished) { cached = ev.cached_tokens; had_err = ev.error; }
+    }
+    if (out_cached) *out_cached = cached;
+    if (out_err) *out_err = had_err;
+    return got;
+}
+
+/* W17 Harvest #2A (spark.cu #86): Budget-capped chunked prefill checkpoints + multimodal span snapping. */
+static void test_w17_budget_capped_checkpoints() {
+    std::printf("[w17 1] spark.cu #86 budget-capped chunked prefill checkpoints & multimodal grid_h*(grid_w+1) snapping\n");
+    /* Pure planner unit checks */
+    REQUIRE(plan_budget_checkpoint_cut(0u, 512u, 1000u, 256u, 16u) == 256u);
+    REQUIRE(plan_budget_checkpoint_cut(0u, 512u, 1000u, 260u, 16u) == 256u);
+    REQUIRE(plan_budget_checkpoint_cut(0u, 512u, 256u,  256u, 16u) == 0u);   /* fits budget */
+    REQUIRE(plan_budget_checkpoint_cut(0u, 512u, 1000u, 0u,   16u) == 0u);   /* unlimited */
+    REQUIRE(plan_budget_checkpoint_cut(256u, 512u, 1000u, 256u, 16u) == 0u); /* already past budget */
+    REQUIRE(plan_budget_checkpoint_cut(0u, 128u, 1000u, 256u, 16u) == 0u);   /* beyond chunk window */
+    REQUIRE(plan_budget_checkpoint_cut(0u, 512u, 1000u, 10u,  16u) == 0u);   /* < 1 page */
+
+    /* End-to-end oversized prompt (600t) under 16-page (256t) budget: saves at 256, never >256,
+     * and Turn 2 sharing 320t hits 256t with bit-identical output vs cold prefill. */
+    {
+        MockGangBackend mock(4096u, 512u, 512u);
+        SchedulerConfig scfg{};
+        scfg.max_prefix_checkpoints = 4u;
+        scfg.snapshot_budget_pages  = 16; /* 16 * 16 = 256 tokens */
+        scfg.solo_prefill_quantum   = 512u;
+        SparklesScheduler sched(&mock, scfg);
+
+        const auto p1 = make_prompt(41u, 600u);
+        const auto ref1 = MockGangBackend::reference_generate(p1, 16u);
+        RequestSpec r1{};
+        r1.prompt_tokens = p1;
+        r1.max_tokens    = 16u;
+        r1.ignore_eos    = true;
+        uint32_t c1 = 0u;
+        const auto g1 = run_single_req(sched, std::move(r1), &c1);
+        REQUIRE(g1 == ref1 && c1 == 0u);
+        REQUIRE(!mock.saved_snapshot_positions.empty());
+        bool saw_256 = false;
+        for (uint32_t sp : mock.saved_snapshot_positions) {
+            REQUIRE(sp <= 256u);
+            if (sp == 256u) saw_256 = true;
+        }
+        REQUIRE(saw_256);
+
+        /* Turn 2 shares first 320 tokens with Turn 1 -> must reuse 256t budget checkpoint cleanly */
+        auto p2 = std::vector<int32_t>(p1.begin(), p1.begin() + 320);
+        auto tail2 = make_prompt(99u, 80u);
+        p2.insert(p2.end(), tail2.begin(), tail2.end());
+        const auto ref2 = MockGangBackend::reference_generate(p2, 16u);
+        RequestSpec r2{};
+        r2.prompt_tokens = p2;
+        r2.max_tokens    = 16u;
+        r2.ignore_eos    = true;
+        uint32_t c2 = 0u;
+        const auto g2 = run_single_req(sched, std::move(r2), &c2);
+        REQUIRE(g2 == ref2);
+        REQUIRE(c2 == 256u);
+        REQUIRE(mock.restore_calls >= 1u);
+    }
+
+    /* Multimodal grid_h*(grid_w+1) serialized span: image at offset 248, grid 2x8 -> tok_len=16,
+     * serialized_span = 2*9 = 18 [248..266) straddling budget=256. Must snap backward to 240,
+     * AND a second request with identical tokens & grid but different content_hash MUST NOT hit! */
+    {
+        MockGangBackend mock(4096u, 512u, 512u);
+        SchedulerConfig scfg{};
+        scfg.max_prefix_checkpoints = 4u;
+        scfg.snapshot_budget_pages  = 16; /* 256 tokens */
+        scfg.solo_prefill_quantum   = 512u;
+        SparklesScheduler sched(&mock, scfg);
+
+        auto p_img = make_prompt(77u, 400u);
+        ImageSpanPayload img_a{};
+        img_a.meta.tok_offset   = 248u;
+        img_a.meta.tok_len      = 16u; /* 2*8 embeddings */
+        img_a.meta.grid_t       = 1u;
+        img_a.meta.grid_h       = 2u;
+        img_a.meta.grid_w       = 8u;  /* 2*(8+1) = 18 serialized tokens [248..266) */
+        img_a.meta.content_hash = 0xAAAABBBBCCCC1111ull;
+
+        RequestSpec r_img1{};
+        r_img1.prompt_tokens = p_img;
+        r_img1.images.push_back(img_a);
+        r_img1.max_tokens = 8u;
+        r_img1.ignore_eos = true;
+        run_single_req(sched, std::move(r_img1));
+        bool saw_240 = false;
+        for (uint32_t sp : mock.saved_snapshot_positions) {
+            REQUIRE(!(sp > 248u && sp < 266u)); /* NEVER cuts inside serialized span [248..266)! */
+            if (sp == 240u) saw_240 = true;
+        }
+        REQUIRE(saw_240);
+
+        /* Put an image at offset 16 (before 240) with DIFFERENT content_hash -> must NOT reuse! */
+        sched.clear_caches();
+        mock.saved_snapshot_positions.clear();
+        ImageSpanPayload img_early_a = img_a;
+        img_early_a.meta.tok_offset = 16u;
+        ImageSpanPayload img_early_b = img_early_a;
+        img_early_b.meta.content_hash = 0xDDDDEEEEFFFF2222ull;
+
+        RequestSpec r_ea{};
+        r_ea.prompt_tokens  = p_img;
+        r_ea.rendered_bytes = "R_PREFIX_SAME";
+        r_ea.rendered_boundaries = {{13u, 240u}};
+        r_ea.images.push_back(img_early_a);
+        r_ea.max_tokens = 8u;
+        r_ea.ignore_eos = true;
+        run_single_req(sched, std::move(r_ea));
+
+        RequestSpec r_eb{};
+        r_eb.prompt_tokens  = p_img;
+        r_eb.prompt_tokens.push_back(555);
+        r_eb.rendered_bytes = "R_PREFIX_SAME_MORE";
+        r_eb.rendered_boundaries = {{13u, 240u}};
+        r_eb.images.push_back(img_early_b);
+        r_eb.max_tokens = 8u;
+        r_eb.ignore_eos = true;
+        uint32_t c_eb = 999u;
+        run_single_req(sched, std::move(r_eb), &c_eb);
+        REQUIRE(c_eb == 0u);
+    }
+
+    /* Short leading turn anchor (< page_tokens) must NOT suppress valid later turn anchors (Astra P2-01)! */
+    {
+        MockGangBackend mock(4096u, 512u, 512u);
+        SchedulerConfig scfg{};
+        scfg.max_prefix_checkpoints = 4u;
+        scfg.solo_prefill_quantum   = 512u;
+        SparklesScheduler sched(&mock, scfg);
+
+        RequestSpec r{};
+        r.prompt_tokens    = make_prompt(79u, 300u);
+        r.turn_checkpoints = {8u, 128u, 256u};
+        r.max_tokens       = 4u;
+        r.ignore_eos       = true;
+        run_single_req(sched, std::move(r));
+        bool saw_128 = false, saw_256 = false;
+        for (uint32_t sp : mock.saved_snapshot_positions) {
+            if (sp == 128u) saw_128 = true;
+            if (sp == 256u) saw_256 = true;
+        }
+        REQUIRE(saw_128 && saw_256);
+    }
+}
+
+/* W17 Night Scout (spark.cu #89): Pre-[THINK][/THINK] snapshot for thinking-OFF prompts gives
+ * exact Turn-2 prefix cache hit instead of missing on the closed empty think tail. */
+static void test_w17_pre_think_tail_snapshot() {
+    std::printf("[w17 2] spark.cu #89 pre-[THINK][/THINK] thinking-OFF snapshot -> Turn-2 exact prefix hit\n");
+    MockGangBackend mock(4096u, 512u, 512u);
+    SchedulerConfig scfg{};
+    scfg.max_prefix_checkpoints = 4u;
+    scfg.think_open_id          = 34;
+    scfg.think_close_id         = 35;
+    SparklesScheduler sched(&mock, scfg);
+
+    /* Turn 1 (thinking=OFF): 128-tok prompt body + [THINK](34) + [/THINK](35) = 130 tokens. */
+    auto body1 = make_prompt(55u, 128u);
+    auto p1 = body1;
+    p1.push_back(34);
+    p1.push_back(35);
+    const auto ref1 = MockGangBackend::reference_generate(p1, 12u);
+    RequestSpec r1{};
+    r1.prompt_tokens  = p1;
+    r1.rendered_bytes = "TURN1_RENDERED_WITH_THINK";
+    r1.visible_bytes  = "TURN1_VISIBLE_BODY";
+    r1.max_tokens     = 12u;
+    r1.ignore_eos     = true;
+    const auto g1 = run_single_req(sched, std::move(r1));
+    REQUIRE(g1 == ref1);
+
+    bool saw_128 = false;
+    for (uint32_t sp : mock.saved_snapshot_positions) {
+        if (sp == 128u) saw_128 = true;
+    }
+    REQUIRE(saw_128);
+
+    /* Turn 2: same 128-tok body + Turn-1 answer + Turn-2 question (NO [THINK][/THINK] at pos 128!) */
+    auto p2 = body1;
+    auto t2_tail = make_prompt(88u, 32u);
+    p2.insert(p2.end(), t2_tail.begin(), t2_tail.end());
+    const auto ref2 = MockGangBackend::reference_generate(p2, 12u);
+    RequestSpec r2{};
+    r2.prompt_tokens  = p2;
+    r2.rendered_bytes = "TURN2_RENDERED";
+    r2.visible_bytes  = "TURN2_VISIBLE";
+    r2.max_tokens     = 12u;
+    r2.ignore_eos     = true;
+    uint32_t c2 = 0u;
+    const auto g2 = run_single_req(sched, std::move(r2), &c2);
+    REQUIRE(g2 == ref2);
+    REQUIRE(c2 == 128u);
+    REQUIRE(mock.restore_calls >= 1u);
+}
+
+/* W17 Harvest #2B (spark.cu #85): Decode-time ToolNameGuard vocab masking + [THINK] ignore + no-tools parity. */
+static void test_w17_decode_tool_name_guard() {
+    std::printf("[w17 3] spark.cu #85 decode-time ToolNameGuard (vocab mask, [THINK] ignore, no-tools parity)\n");
+    /* Tiny synthetic vocabulary for VocabTrieIndex:
+     *   9 = [TOOL_CALLS] (special), 32 = [ARGS] (special), 34 = [THINK] (special), 35 = [/THINK] (special)
+     *   100 = "get_", 101 = "weather", 102 = "evil_fn", 103 = "{}" */
+    auto vt = VocabTrieIndex::build(
+        1024u,
+        [](int32_t id) -> std::string {
+            if (id == 100) return "get_";
+            if (id == 101) return "weather";
+            if (id == 102) return "evil_fn";
+            if (id == 103) return "{}";
+            return "x";
+        },
+        [](int32_t id) -> bool {
+            return id == 9 || id == 32 || id == 34 || id == 35 || id == MockGangBackend::MOCK_EOS;
+        });
+    REQUIRE(vt != nullptr);
+
+    /* Case A: Guarded single-tool request redirects hallucinated 102 ("evil_fn") -> 100 ("get_") -> 101 ("weather") -> 32 ([ARGS]),
+     * then clears mask so 103 ("{}") flows freely! */
+    {
+        MockGangBackend mock(4096u, 512u, 512u);
+        mock.mutable_caps().has_vocab_mask = true;
+        mock.mutable_caps().has_speculation = false; /* isolate step-by-step masked decode */
+        /* Scripted model tries: [TOOL_CALLS](9), evil_fn(102), evil_fn(102), evil_fn(102), {}(103) */
+        mock.scripted_outputs = {9, 102, 102, 102, 103};
+
+        SchedulerConfig scfg{};
+        scfg.tool_call_open_id = 9;
+        scfg.tool_args_id      = 32;
+        scfg.think_open_id     = 34;
+        scfg.think_close_id    = 35;
+        SparklesScheduler sched(&mock, scfg);
+
+        RequestSpec r{};
+        r.prompt_tokens       = make_prompt(11u, 32u);
+        r.max_tokens          = 5u;
+        r.ignore_eos          = true;
+        r.vocab_trie          = vt;
+        r.declared_tool_names = {"get_weather"};
+        const auto got = run_single_req(sched, std::move(r));
+        const std::vector<int32_t> expected = {9, 100, 101, 32, 103};
+        REQUIRE(got == expected);
+        REQUIRE(mock.vocab_mask_sets >= 3u);
+        REQUIRE(mock.vocab_mask_clears >= 1u);
+    }
+
+    /* Case B: Literal [TOOL_CALLS] inside [THINK]...[/THINK] NEVER activates vocab mask! */
+    {
+        MockGangBackend mock(4096u, 512u, 512u);
+        mock.mutable_caps().has_vocab_mask = true;
+        mock.mutable_caps().has_speculation = false;
+        mock.scripted_outputs = {34, 9, 102, 35, 103};
+
+        SchedulerConfig scfg{};
+        scfg.tool_call_open_id = 9;
+        scfg.tool_args_id      = 32;
+        scfg.think_open_id     = 34;
+        scfg.think_close_id    = 35;
+        SparklesScheduler sched(&mock, scfg);
+
+        RequestSpec r{};
+        r.prompt_tokens       = make_prompt(12u, 32u);
+        r.max_tokens          = 5u;
+        r.ignore_eos          = true;
+        r.vocab_trie          = vt;
+        r.declared_tool_names = {"get_weather"};
+        const auto got = run_single_req(sched, std::move(r));
+        const std::vector<int32_t> expected = {34, 9, 102, 35, 103};
+        REQUIRE(got == expected);
+        REQUIRE(mock.vocab_mask_sets == 0u);
+    }
+
+    /* Case C: No-tools request (empty declared_tool_names) installs ZERO masks & stays byte-identical. */
+    {
+        MockGangBackend mock(4096u, 512u, 512u);
+        mock.mutable_caps().has_vocab_mask = true;
+        mock.mutable_caps().has_speculation = false;
+        mock.scripted_outputs = {9, 102, 32, 103};
+
+        SchedulerConfig scfg{};
+        scfg.tool_call_open_id = 9;
+        scfg.tool_args_id      = 32;
+        SparklesScheduler sched(&mock, scfg);
+
+        RequestSpec r{};
+        r.prompt_tokens = make_prompt(13u, 32u);
+        r.max_tokens    = 4u;
+        r.ignore_eos    = true;
+        const auto got = run_single_req(sched, std::move(r));
+        const std::vector<int32_t> expected = {9, 102, 32, 103};
+        REQUIRE(got == expected);
+        REQUIRE(mock.vocab_mask_sets == 0u);
+    }
+
+    /* Case D (P1-01): Speculative mode ON with M5-style rewind_slot_to_pos()==false:
+     * set_slot_spec_stop_token(slot, 9) truncates the speculative burst right at [TOOL_CALLS](9),
+     * then the very next decode step runs unspeculated with the vocab bitmask forcing "get_weather"! */
+    {
+        MockGangBackend mock(4096u, 512u, 512u);
+        mock.mutable_caps().has_vocab_mask = true;
+        mock.mutable_caps().has_speculation = true;
+        mock.disable_rewind = true; /* matches real M5Backend inheriting rewind_slot_to_pos() == false */
+        /* First token 103 ("{}"), then spec burst sees 103, [TOOL_CALLS](9) -> stops!
+         * Next unspeculated masked steps try evil_fn(102) x3 -> redirected to 100("get_"), 101("weather"), 32([ARGS]), then 103! */
+        mock.scripted_outputs = {103, 103, 9, 102, 102, 102, 103};
+
+        SchedulerConfig scfg{};
+        scfg.tool_call_open_id = 9;
+        scfg.tool_args_id      = 32;
+        scfg.think_open_id     = 34;
+        scfg.think_close_id    = 35;
+        SparklesScheduler sched(&mock, scfg);
+
+        RequestSpec r{};
+        r.prompt_tokens       = make_prompt(14u, 32u);
+        r.max_tokens          = 7u;
+        r.ignore_eos          = true;
+        r.vocab_trie          = vt;
+        r.declared_tool_names = {"get_weather"};
+        const auto got = run_single_req(sched, std::move(r));
+        const std::vector<int32_t> expected = {103, 103, 9, 100, 101, 32, 103};
+        REQUIRE(got == expected);
+        REQUIRE(mock.spec_slot0_calls >= 1u);
+        REQUIRE(mock.spec_stop_sets >= 1u);
+        REQUIRE(mock.vocab_mask_sets >= 3u);
+        REQUIRE(mock.rewind_calls == 0u);
+    }
+
+    /* Case D2 (Astra final P1): Speculative burst starting INSIDE [THINK] that emits
+     * `[/THINK] -> [TOOL_CALLS] -> evil_fn` in one burst with rewind disabled MUST truncate
+     * at [TOOL_CALLS] and mask the very next step into "get_weather"! */
+    {
+        MockGangBackend mock(4096u, 512u, 512u);
+        mock.mutable_caps().has_vocab_mask = true;
+        mock.mutable_caps().has_speculation = true;
+        mock.disable_rewind = true;
+        /* Prefill emits [THINK](34); next spec burst emits [/THINK](35), [TOOL_CALLS](9) -> stops!
+         * Unspeculated masked steps redirect evil_fn(102) x3 -> 100("get_"), 101("weather"), 32([ARGS]), 103! */
+        mock.scripted_outputs = {34, 35, 9, 102, 102, 102, 103};
+
+        SchedulerConfig scfg{};
+        scfg.tool_call_open_id = 9;
+        scfg.tool_args_id      = 32;
+        scfg.think_open_id     = 34;
+        scfg.think_close_id    = 35;
+        SparklesScheduler sched(&mock, scfg);
+
+        RequestSpec r{};
+        r.prompt_tokens       = make_prompt(16u, 32u);
+        r.max_tokens          = 7u;
+        r.ignore_eos          = true;
+        r.vocab_trie          = vt;
+        r.declared_tool_names = {"get_weather"};
+        const auto got = run_single_req(sched, std::move(r));
+        const std::vector<int32_t> expected = {34, 35, 9, 100, 101, 32, 103};
+        REQUIRE(got == expected);
+        REQUIRE(mock.spec_slot0_calls >= 1u);
+        REQUIRE(mock.vocab_mask_sets >= 3u);
+        REQUIRE(mock.rewind_calls == 0u);
+    }
+
+    /* Case E (P1-02): Qwen4-style XML tool tokenizer (tool_call_open_id >= 0, tool_args_id == -1):
+     * ToolNameGuard MUST NOT activate or mask logits (preserves <tool_call>\n<function=...> syntax)! */
+    {
+        MockGangBackend mock(4096u, 512u, 512u);
+        mock.mutable_caps().has_vocab_mask = true;
+        mock.mutable_caps().has_speculation = false;
+        mock.scripted_outputs = {9, 102, 103};
+
+        SchedulerConfig scfg{};
+        scfg.tool_call_open_id = 9;
+        scfg.tool_args_id      = -1; /* Qwen4 has no [ARGS] token */
+        SparklesScheduler sched(&mock, scfg);
+
+        RequestSpec r{};
+        r.prompt_tokens       = make_prompt(15u, 32u);
+        r.max_tokens          = 3u;
+        r.ignore_eos          = true;
+        r.vocab_trie          = vt;
+        r.declared_tool_names = {"get_weather"};
+        const auto got = run_single_req(sched, std::move(r));
+        const std::vector<int32_t> expected = {9, 102, 103};
+        REQUIRE(got == expected);
+        REQUIRE(mock.vocab_mask_sets == 0u);
+        REQUIRE(mock.spec_stop_sets == 0u);
+    }
+}
+
+/* W17 Harvest #3 (basalt #5512 / 8fce883bc6): Transactional parked KV loan reclamation & TURN_ANCHOR protection. */
+static void test_w17_parked_kv_loan_reclamation() {
+    std::printf("[w17 4] basalt #5512 parked KV loan reclamation (alternating convs, TURN_ANCHOR & rollback safety)\n");
+    /* 1. Two alternating conversations in a 2-checkpoint pool (max_batch=1):
+     *    Conv A Turn 2 reclaims A1 WITHOUT evicting B1, so Conv B Turn 2 hits B1 in RAM! */
+    auto make_req = [](const std::vector<int32_t>& toks, uint32_t max_toks = 8u) {
+        RequestSpec r{};
+        r.prompt_tokens = toks;
+        r.max_tokens    = max_toks;
+        r.ignore_eos    = true;
+        return r;
+    };
+    {
+        MockGangBackend mock(4096u, 512u, 512u);
+        mock.mutable_caps().max_batch = 1u;
+        SchedulerConfig scfg{};
+        scfg.max_prefix_checkpoints = 2u;
+        SparklesScheduler sched(&mock, scfg);
+
+        const auto a1 = make_prompt(101u, 64u);
+        const auto b1 = make_prompt(202u, 64u);
+        const auto ga1 = run_single_req(sched, make_req(a1, 8u));
+        const auto gb1 = run_single_req(sched, make_req(b1, 8u));
+        REQUIRE(ga1.size() == 8u && gb1.size() == 8u);
+        REQUIRE(sched.stats(false).prefix_checkpoints == 2u);
+
+        /* Conv A Turn 2 extends a1 + ga1[0..6] (the 7 evaluated tokens) + new user suffix -> restores A1 & reclaims A1! */
+        auto a2 = a1;
+        a2.insert(a2.end(), ga1.begin(), ga1.begin() + 7);
+        auto a2_u = make_prompt(103u, 24u);
+        a2.insert(a2.end(), a2_u.begin(), a2_u.end());
+        uint32_t ca2 = 0u;
+        const auto ga2 = run_single_req(sched, make_req(a2, 8u), &ca2);
+        REQUIRE(ga2 == MockGangBackend::reference_generate(a2, 8u));
+        REQUIRE(ca2 == 71u); /* 64 prompt + 7 evaluated tokens from A1 */
+        const auto st_after_a2 = sched.stats(false);
+        const auto st_after_a2_full = sched.stats(true);
+        REQUIRE(st_after_a2.parked_loan_reclaims >= 1ull);
+        REQUIRE(st_after_a2.parked_loan_reclaims == st_after_a2_full.parked_loan_reclaims);
+        REQUIRE(st_after_a2.prefix_checkpoints == 2u);
+
+        /* Conv B Turn 2 MUST STILL hit B1 in RAM (was NOT evicted by Conv A Turn 2)! */
+        auto b2 = b1;
+        b2.insert(b2.end(), gb1.begin(), gb1.begin() + 7);
+        auto b2_u = make_prompt(204u, 24u);
+        b2.insert(b2.end(), b2_u.begin(), b2_u.end());
+        uint32_t cb2 = 0u;
+        const auto gb2 = run_single_req(sched, make_req(b2, 8u), &cb2);
+        REQUIRE(gb2 == MockGangBackend::reference_generate(b2, 8u));
+        REQUIRE(cb2 == 71u);
+        REQUIRE(sched.stats(false).parked_loan_reclaims >= 2ull);
+    }
+
+    /* 2. Transactional safety: if save_snapshot fails on Turn 2 finish, parent loan A1 survives 100% intact! */
+    {
+        MockGangBackend mock(4096u, 512u, 512u);
+        mock.mutable_caps().max_batch = 1u;
+        SchedulerConfig scfg{};
+        scfg.max_prefix_checkpoints = 2u;
+        SparklesScheduler sched(&mock, scfg);
+
+        const auto a1 = make_prompt(301u, 64u);
+        const auto b1 = make_prompt(401u, 64u);
+        const auto ga1 = run_single_req(sched, make_req(a1, 8u));
+        run_single_req(sched, make_req(b1, 8u));
+
+        /* Fail BOTH finish-time save_snapshot AND departing-IDLE-slot archive when B1 evicts slot 0:
+         * parent loan A1 MUST survive 100% intact when save_snapshot fails! */
+        auto a2 = a1;
+        a2.insert(a2.end(), ga1.begin(), ga1.begin() + 7);
+        auto a2_u = make_prompt(302u, 24u);
+        a2.insert(a2.end(), a2_u.begin(), a2_u.end());
+        mock.fail_save_snapshot_count = 2;
+        uint32_t ca2 = 0u;
+        run_single_req(sched, make_req(a2, 8u), &ca2);
+        REQUIRE(ca2 == 71u);
+        REQUIRE(sched.stats(false).parked_loan_reclaims == 0ull); /* failed save must NOT reclaim parent! */
+
+        /* Flush slot 0 with B1 (departing archive also fails), then submit A3 starting from A1 -> A1 MUST STILL BE IN RAM! */
+        run_single_req(sched, make_req(b1, 8u));
+        REQUIRE(sched.stats(false).parked_loan_reclaims == 0ull);
+        auto a3 = a1;
+        a3.insert(a3.end(), ga1.begin(), ga1.begin() + 7);
+        a3.push_back(777);
+        uint32_t ca3 = 0u;
+        const auto ga3 = run_single_req(sched, make_req(a3, 8u), &ca3);
+        REQUIRE(ga3 == MockGangBackend::reference_generate(a3, 8u));
+        REQUIRE(ca3 == 71u);
+    }
+
+    /* 2b. Multi-borrower fork safety: two concurrent slots restored from the same CONVERSATION_END
+     * checkpoint must NEVER steal the shared parent from each other! */
+    {
+        MockGangBackend mock(4096u, 512u, 512u);
+        mock.mutable_caps().max_batch = 2u;
+        SchedulerConfig scfg{};
+        scfg.max_prefix_checkpoints = 4u;
+        SparklesScheduler sched(&mock, scfg);
+
+        const auto parent = make_prompt(350u, 64u);
+        const auto gp = run_single_req(sched, make_req(parent, 8u));
+        /* Evict slot 0 with an unrelated prompt so parent (71t) is parked ONLY in checkpoints */
+        run_single_req(sched, make_req(make_prompt(351u, 64u), 8u));
+
+        /* Submit two concurrent forks extending parent[0..70] on slots 0 and 1 simultaneously */
+        auto f1 = parent; f1.insert(f1.end(), gp.begin(), gp.begin() + 7);
+        auto t1 = make_prompt(352u, 20u); f1.insert(f1.end(), t1.begin(), t1.end());
+        auto f2 = parent; f2.insert(f2.end(), gp.begin(), gp.begin() + 7);
+        auto t2 = make_prompt(353u, 20u); f2.insert(f2.end(), t2.begin(), t2.end());
+        auto hf1 = sched.submit(make_req(f1, 8u));
+        auto hf2 = sched.submit(make_req(f2, 8u));
+        while (sched.has_pending_work()) sched.step_once();
+        REQUIRE(hf1->cached_tokens == 71u && hf2->cached_tokens == 71u);
+        /* Multi-borrower checkpoint (hit_count == 2) must NOT be reclaimed! */
+        REQUIRE(sched.stats(false).parked_loan_reclaims == 0ull);
+    }
+
+    /* 3. Protected TURN_ANCHOR is NEVER reclaimed as a loan! */
+    {
+        MockGangBackend mock(4096u, 512u, 512u);
+        mock.mutable_caps().max_batch = 1u;
+        SchedulerConfig scfg{};
+        scfg.max_prefix_checkpoints = 3u;
+        SparklesScheduler sched(&mock, scfg);
+
+        auto sys = make_prompt(501u, 32u);
+        auto q1 = sys;
+        auto q1_u = make_prompt(502u, 32u);
+        q1.insert(q1.end(), q1_u.begin(), q1_u.end());
+        RequestSpec rq1{};
+        rq1.prompt_tokens    = q1;
+        rq1.turn_checkpoints = {32u};
+        rq1.max_tokens       = 8u;
+        rq1.ignore_eos       = true;
+        run_single_req(sched, std::move(rq1));
+
+        /* Different user sharing ONLY the 32-token system TURN_ANCHOR */
+        auto q2 = sys;
+        auto q2_u = make_prompt(503u, 32u);
+        q2.insert(q2.end(), q2_u.begin(), q2_u.end());
+        uint32_t cq2 = 0u;
+        RequestSpec rq2{};
+        rq2.prompt_tokens = q2;
+        rq2.max_tokens    = 8u;
+        rq2.ignore_eos    = true;
+        run_single_req(sched, std::move(rq2), &cq2);
+        REQUIRE(cq2 == 32u);
+        REQUIRE(sched.stats(false).parked_loan_reclaims == 0ull);
+
+        /* Third user STILL hits the preserved 32-token TURN_ANCHOR! */
+        auto q3 = sys;
+        auto q3_u = make_prompt(504u, 32u);
+        q3.insert(q3.end(), q3_u.begin(), q3_u.end());
+        uint32_t cq3 = 0u;
+        RequestSpec rq3{};
+        rq3.prompt_tokens = q3;
+        rq3.max_tokens    = 8u;
+        rq3.ignore_eos    = true;
+        run_single_req(sched, std::move(rq3), &cq3);
+        REQUIRE(cq3 == 32u);
+    }
+}
+
+/* W17 Harvest #3 (KvDiskStore hardening): Corrupt disk files / key mismatch / deserialize failure
+ * cleanly unlink and fall back to bit-exact cold prefill; dead-PID orphan tmp files cleaned on open. */
+static void test_w17_disk_corruption_and_fallback() {
+    std::printf("[w17 5] KvDiskStore hardening (CRC/key/deserialize corruption -> cold fallback, orphan tmp cleanup)\n");
+    std::string tmpl = (std::filesystem::temp_directory_path() / "sparkles_w17_skv_XXXXXX").string();
+    char* td = ::mkdtemp(tmpl.data());
+    REQUIRE(td != nullptr);
+    const std::string disk_dir(td);
+
+    auto cleanup_dir = [&]() {
+        std::error_code ec;
+        std::filesystem::remove_all(disk_dir, ec);
+    };
+
+    const auto p_base = make_prompt(601u, 96u);
+    const auto p_follow = [&]() {
+        auto v = p_base;
+        auto t = make_prompt(602u, 16u);
+        v.insert(v.end(), t.begin(), t.end());
+        return v;
+    }();
+    const auto ref_follow = MockGangBackend::reference_generate(p_follow, 12u);
+
+    auto spill_fresh_checkpoint = [&]() -> std::string {
+        MockGangBackend mock(4096u, 512u, 512u);
+        mock.mutable_caps().max_batch = 1u;
+        SchedulerConfig scfg{};
+        scfg.max_prefix_checkpoints = 1u;
+        scfg.kv_disk_dir            = disk_dir;
+        scfg.kv_disk_max_bytes      = 64ull * 1024ull * 1024ull;
+        scfg.kv_disk_min_tokens     = 64u;
+        SparklesScheduler sched(&mock, scfg);
+
+        /* Run p_base -> saved in RAM (1/1), then run unrelated prompt to evict & spill p_base to disk! */
+        RequestSpec r1{}; r1.prompt_tokens = p_base; r1.max_tokens = 1u; r1.ignore_eos = true;
+        run_single_req(sched, std::move(r1));
+        RequestSpec r2{}; r2.prompt_tokens = make_prompt(700u, 80u); r2.max_tokens = 1u; r2.ignore_eos = true;
+        run_single_req(sched, std::move(r2));
+        sched.flush_disk_cache();
+
+        for (const auto& ent : std::filesystem::directory_iterator(disk_dir)) {
+            const std::string fn = ent.path().filename().string();
+            if (fn.size() == 36u && fn.substr(32u) == ".skv") {
+                return ent.path().string();
+            }
+        }
+        return {};
+    };
+
+    /* 1. Valid disk restore succeeds with kv_disk_hits == 1 & bit-exact output */
+    const std::string skv_path = spill_fresh_checkpoint();
+    REQUIRE(!skv_path.empty());
+    {
+        MockGangBackend mock(4096u, 512u, 512u);
+        SchedulerConfig scfg{};
+        scfg.max_prefix_checkpoints = 2u;
+        scfg.kv_disk_dir            = disk_dir;
+        scfg.kv_disk_max_bytes      = 64ull * 1024ull * 1024ull;
+        scfg.kv_disk_min_tokens     = 64u;
+        SparklesScheduler sched(&mock, scfg);
+
+        uint32_t cached = 0u;
+        RequestSpec rf{}; rf.prompt_tokens = p_follow; rf.max_tokens = 12u; rf.ignore_eos = true;
+        const auto got = run_single_req(sched, std::move(rf), &cached);
+        REQUIRE(got == ref_follow);
+        REQUIRE(cached == 96u);
+        REQUIRE(sched.stats(false).kv_disk_hits == 1ull);
+    }
+
+    /* 2. Corrupt payload byte (CRC32 mismatch) -> unlinked, falls back to bit-exact cold prefill! */
+    {
+        std::fstream fs(skv_path, std::ios::in | std::ios::out | std::ios::binary);
+        REQUIRE(fs.good());
+        fs.seekg(0, std::ios::end);
+        const std::streamoff fsz = fs.tellg();
+        REQUIRE(fsz > 128);
+        fs.seekg(fsz - 1);
+        char b = 0;
+        fs.read(&b, 1);
+        b ^= 0x5A;
+        fs.seekp(fsz - 1);
+        fs.write(&b, 1);
+        fs.close();
+
+        MockGangBackend mock(4096u, 512u, 512u);
+        SchedulerConfig scfg{};
+        scfg.max_prefix_checkpoints = 2u;
+        scfg.kv_disk_dir            = disk_dir;
+        scfg.kv_disk_max_bytes      = 64ull * 1024ull * 1024ull;
+        scfg.kv_disk_min_tokens     = 64u;
+        SparklesScheduler sched(&mock, scfg);
+
+        uint32_t cached = 999u;
+        RequestSpec rf{}; rf.prompt_tokens = p_follow; rf.max_tokens = 12u; rf.ignore_eos = true;
+        const auto got = run_single_req(sched, std::move(rf), &cached);
+        REQUIRE(got == ref_follow);
+        REQUIRE(cached == 0u);
+        REQUIRE(sched.stats(false).kv_disk_hits == 0ull);
+        REQUIRE(!std::filesystem::exists(skv_path)); /* corrupt file unlinked! */
+    }
+
+    /* 3. Backend deserialize_checkpoint failure -> purged, hit NOT incremented, bit-exact cold fallback! */
+    {
+        for (const auto& ent : std::filesystem::directory_iterator(disk_dir)) {
+            std::filesystem::remove(ent.path());
+        }
+        const std::string skv2 = spill_fresh_checkpoint();
+        REQUIRE(!skv2.empty());
+
+        MockGangBackend mock(4096u, 512u, 512u);
+        mock.fail_next_deserialize = true;
+        SchedulerConfig scfg{};
+        scfg.max_prefix_checkpoints = 2u;
+        scfg.kv_disk_dir            = disk_dir;
+        scfg.kv_disk_max_bytes      = 64ull * 1024ull * 1024ull;
+        scfg.kv_disk_min_tokens     = 64u;
+        SparklesScheduler sched(&mock, scfg);
+
+        uint32_t cached = 999u;
+        RequestSpec rf{}; rf.prompt_tokens = p_follow; rf.max_tokens = 12u; rf.ignore_eos = true;
+        const auto got = run_single_req(sched, std::move(rf), &cached);
+        REQUIRE(got == ref_follow);
+        REQUIRE(cached == 0u);
+        REQUIRE(sched.stats(false).kv_disk_hits == 0ull);
+        REQUIRE(!std::filesystem::exists(skv2));
+    }
+
+    /* 4. Filename key mismatch + short truncated .skv + dead-PID orphan tmp cleanup vs live-PID tmp preservation */
+    {
+        for (const auto& ent : std::filesystem::directory_iterator(disk_dir)) {
+            std::filesystem::remove(ent.path());
+        }
+        const std::string skv3 = spill_fresh_checkpoint();
+        REQUIRE(!skv3.empty());
+        const std::string swapped = disk_dir + "/deadbeefdeadbeefdeadbeefdeadbeef.skv";
+        std::filesystem::rename(skv3, swapped);
+
+        const std::string trunc_file = disk_dir + "/11111111111111111111111111111111.skv";
+        { std::ofstream f(trunc_file, std::ios::binary); f << "short"; }
+
+        const std::string dead_tmp = disk_dir + "/22222222222222222222222222222222.skv.tmp.99999999.1";
+        { std::ofstream f(dead_tmp, std::ios::binary); f << "orphan"; }
+
+        const std::string live_tmp = disk_dir + "/33333333333333333333333333333333.skv.tmp." +
+                                     std::to_string((long)::getpid()) + ".1";
+        { std::ofstream f(live_tmp, std::ios::binary); f << "in_flight"; }
+
+        KvDiskStore store;
+        REQUIRE(store.open(disk_dir, 64ull * 1024ull * 1024ull, 0x5717CAFEBABE0001ull));
+        REQUIRE(!std::filesystem::exists(swapped));    /* key-mismatched file unlinked! */
+        REQUIRE(!std::filesystem::exists(trunc_file)); /* short-header truncated .skv unlinked! */
+        REQUIRE(!std::filesystem::exists(dead_tmp));   /* dead-PID orphan tmp unlinked! */
+        REQUIRE(std::filesystem::exists(live_tmp));    /* live-PID in-flight tmp preserved! */
+        store.flush_and_stop();
+    }
+
+    cleanup_dir();
+}
+
 } /* anonymous namespace */
 
 int main() {
@@ -719,6 +1601,11 @@ int main() {
     test_srpt_band_chain_unchanged();
     test_df_drain_hint();
     test_lone_decoder_speculates_on_any_slot();
-    std::printf("test_scheduler_gang: all scheduler gang/SRPT tests passed\n");
+    test_w17_budget_capped_checkpoints();
+    test_w17_pre_think_tail_snapshot();
+    test_w17_decode_tool_name_guard();
+    test_w17_parked_kv_loan_reclamation();
+    test_w17_disk_corruption_and_fallback();
+    std::printf("test_scheduler_gang: all scheduler gang/SRPT/W17 tests passed\n");
     return 0;
 }

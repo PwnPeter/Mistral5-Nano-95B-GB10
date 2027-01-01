@@ -19,9 +19,11 @@
 #include "sparkles_json.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <list>
@@ -540,6 +542,38 @@ static inline std::string format_anthropic_error_json(const std::string& err_typ
     append_json_str(out, message);
     out += "}}";
     return out;
+}
+
+static inline size_t default_reasoning_replay_turns() {
+    const char* v = std::getenv("SPARKLES_REASONING_REPLAY_TURNS");
+    if (!v || !*v) v = std::getenv("SPARK_REASONING_REPLAY_TURNS");
+    if (!v || !*v) return 0u;
+    while (*v == ' ' || *v == '\t') ++v;
+    if (*v == '\0' || *v == '-') return 0u;
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(v, &end, 10);
+    if (end == v || errno == ERANGE) return 0u;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end != '\0') return 0u;
+    if (parsed > (unsigned long long)std::numeric_limits<size_t>::max()) {
+        return std::numeric_limits<size_t>::max();
+    }
+    return (size_t)parsed;
+}
+
+static inline bool parse_reasoning_replay_turns_field(const JsonValue* v,
+                                                      const char* field_name,
+                                                      size_t& out_turns,
+                                                      std::string& err) {
+    if (!v || v->is_null()) return true;
+    int64_t iv = 0;
+    if (!v->try_int64(iv) || iv < 0) {
+        err = std::string("'") + field_name + "' must be a non-negative integer";
+        return false;
+    }
+    out_turns = (size_t)iv;
+    return true;
 }
 
 static inline const char* anthropic_stop_reason(const std::string& finish_reason,
@@ -1223,6 +1257,12 @@ static inline bool parse_anthropic_messages_request(const JsonValue& body,
 
     /* Thinking configuration: {type: "enabled", budget_tokens?: N} | {type: "adaptive"} | {type: "disabled"} */
     out.topts.tools_json = out.tools_json;
+    out.topts.reasoning_replay_turns = default_reasoning_replay_turns();
+    if (!parse_reasoning_replay_turns_field(
+            body.get("reasoning_replay_turns"), "reasoning_replay_turns",
+            out.topts.reasoning_replay_turns, err)) {
+        return false;
+    }
     if (const JsonValue* thv = body.get("thinking")) {
         if (!thv->is_null()) {
             if (!thv->is_object()) {
@@ -2074,6 +2114,12 @@ static inline bool parse_openai_responses_request(const JsonValue& body,
 
     /* reasoning: { effort: "none" | "off" | "low" | "medium" | "high" | "xhigh", budget_tokens?: N } */
     out.topts.tools_json = out.tools_json;
+    out.topts.reasoning_replay_turns = default_reasoning_replay_turns();
+    if (!parse_reasoning_replay_turns_field(
+            body.get("reasoning_replay_turns"), "reasoning_replay_turns",
+            out.topts.reasoning_replay_turns, err)) {
+        return false;
+    }
     if (const JsonValue* rv = body.get("reasoning")) {
         if (!rv->is_null()) {
             if (!rv->is_object()) {

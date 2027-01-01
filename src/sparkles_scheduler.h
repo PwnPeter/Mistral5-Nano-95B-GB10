@@ -39,12 +39,30 @@ namespace sparkles {
 class JsonSchemaGrammar;
 class VocabTrieIndex;
 
+/* Budget-capped chunked prefill checkpoint boundary planner (spark.cu #86).
+ * Returns the deepest page-aligned checkpoint cut strictly inside (start, min(end, total - 1)]
+ * that stays <= budget_tokens (snapped down to page_tokens), or 0 if no budget cut applies. */
+inline uint32_t plan_budget_checkpoint_cut(uint32_t start, uint32_t end,
+                                           uint32_t total, uint32_t budget_tokens,
+                                           uint32_t page_tokens) {
+    if (budget_tokens == 0u || page_tokens == 0u || total <= budget_tokens || total <= 1u) {
+        return 0u;
+    }
+    const uint32_t cap = (budget_tokens < total - 1u) ? budget_tokens : (total - 1u);
+    const uint32_t cut = (cap / page_tokens) * page_tokens;
+    if (cut == 0u || cut <= start || cut > end || cut >= total) {
+        return 0u;
+    }
+    return cut;
+}
+
 struct SchedulerConfig {
     uint32_t mixed_prefill_quantum       = 256u;  /* Prefill slice when active_decodes > 0 && backlog < 1024 */
     uint32_t concurrent_prefill_quantum  = 4096u; /* Prefill slice when active_decodes > 0 && backlog >= 1024 */
     uint32_t solo_prefill_quantum        = 4096u; /* Prefill slice when active_decodes == 0 */
     uint32_t max_prefix_checkpoints      = 16u;   /* Bounded GPU Hybrid Checkpoint pool (0 disables) */
     uint32_t periodic_checkpoint_stride  = 8192u; /* Save periodic checkpoints on very long prompts */
+    int32_t  snapshot_budget_pages       = -1;    /* <0 = auto (pool/4 when pool>=2048, else unlimited); 0 = unlimited; >0 = explicit page cap */
     uint32_t max_waiting_requests        = 256u;  /* Bounded admission queue (0 = unlimited) */
     double   stale_idle_sec              = 3600.0;/* Evict idle slots older than 1 hr first */
     double   uma_evict_min_free_gib      = -1.0;  /* <0 = auto (20 GiB on >=64 GiB hosts / env); 0 = disabled */
@@ -52,10 +70,12 @@ struct SchedulerConfig {
     uint32_t protected_prefix_max_tokens = 8192u; /* 2Q: short non-periodic system/turn prefix threshold */
     double   protected_prefix_fraction   = 0.5;   /* 2Q: protected-hit tier cap as fraction of max_prefix_checkpoints */
     uint32_t srpt_max_skip_waves         = 16u;   /* SRPT: bounded anti-starvation skip-wave threshold (0 disables aging) */
-    int32_t  think_open_id               = -1;    /* Model-agnostic special token IDs for steering phase gating */
+    int32_t  think_open_id               = -1;    /* Model-agnostic special token IDs for steering & guard gating */
     int32_t  think_close_id              = -1;
     int32_t  tool_call_open_id           = -1;
     int32_t  tool_call_close_id          = -1;
+    int32_t  tool_args_id                = -1;    /* [ARGS] token ending tool-name span (ToolNameGuard) */
+    int32_t  tool_call_id_tok            = -1;    /* Optional [CALL_ID] token ending tool-name span */
     std::string kv_disk_dir;                      /* Empty = disabled; directory for persistent .skv checkpoints */
     uint64_t kv_disk_max_gb              = 32ull; /* Max disk budget in GiB when kv_disk_dir is set */
     uint64_t kv_disk_max_bytes           = 0ull;  /* Optional exact byte cap override (0 => kv_disk_max_gb * 1 GiB) */
@@ -149,6 +169,8 @@ struct RequestSpec {
     /* Optional token-level constrained decoding grammar & cached vocab byte-trie (nullptr => unconstrained). */
     std::shared_ptr<const JsonSchemaGrammar> grammar;
     std::shared_ptr<const VocabTrieIndex>    vocab_trie;
+    /* Optional sorted unique declared tool names for decode-time [TOOL_CALLS] name guard (empty => disabled). */
+    std::vector<std::string>                 declared_tool_names;
 
     /* Optional callbacks for uniform raw suffix tokenization & post-turn visible-key construction */
     SuffixTokenizeFn         tokenize_suffix;
@@ -234,6 +256,7 @@ struct SchedulerStats {
     uint32_t protected_prefix_checkpoints = 0u;
     uint64_t uma_evictions                = 0ull;
     uint64_t vmm_trim_calls               = 0ull;
+    uint64_t budget_checkpoints_saved     = 0ull; /* Oversized-prompt budget-capped prefill checkpoints saved */
     uint64_t total_requests           = 0u;
     uint64_t requests_completed_total = 0u;
     uint64_t prefix_cache_hits        = 0u;
@@ -262,6 +285,7 @@ struct SchedulerStats {
     uint64_t kv_disk_hits                  = 0u;
     uint64_t kv_disk_spills                = 0u;
     double   kv_disk_restore_ms_last       = 0.0;
+    uint64_t parked_loan_reclaims          = 0ull; /* Parked KV checkpoints reclaimed by superseding loan extension */
     /* Per-slot live telemetry for all non-free slots (prefill/decode/warm); <= max_batch entries. */
     std::vector<SlotSnapshot> slots;
 };

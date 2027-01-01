@@ -58,6 +58,8 @@ public:
     int32_t  think_close_id() const override { return id_end_think; }
     int32_t  tool_call_open_id() const override { return id_tool_calls; }
     int32_t  tool_call_close_id() const override { return id_eos; }
+    int32_t  tool_args_id() const override { return id_args; }
+    int32_t  tool_call_id_tok() const override { return id_call_id; }
 
     std::string summary_info() const override;
 

@@ -24,6 +24,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
@@ -38,6 +39,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -50,8 +52,9 @@ static constexpr char     SKV_MAGIC[8]         = {'S', 'K', 'V', '0', '0', '0', 
 static constexpr uint32_t SKV_FORMAT_VERSION   = 1u;
 static constexpr uint32_t SKV_FLAG_HAS_MTP     = 1u << 0;
 static constexpr uint32_t SKV_FLAG_HAS_BLOCK   = 1u << 1;
-static constexpr uint32_t SKV_FLAG_IS_PERIODIC = 1u << 2;
-static constexpr uint32_t SKV_FLAG_HAS_MEDIA   = 1u << 3;
+static constexpr uint32_t SKV_FLAG_IS_PERIODIC  = 1u << 2;
+static constexpr uint32_t SKV_FLAG_HAS_MEDIA    = 1u << 3;
+static constexpr uint32_t SKV_FLAG_IS_PROTECTED = 1u << 4;
 
 static constexpr double   SKV_HIT_HALF_LIFE_SEC      = 6.0 * 3600.0; /* 6 hours */
 static constexpr double   SKV_MIN_EFFECTIVE_HITS     = 0.01;
@@ -266,6 +269,7 @@ struct KvDiskEntryMeta {
     bool has_mtp() const { return (flags & SKV_FLAG_HAS_MTP) != 0u; }
     bool has_block_spec() const { return (flags & SKV_FLAG_HAS_BLOCK) != 0u; }
     bool is_periodic() const { return (flags & SKV_FLAG_IS_PERIODIC) != 0u; }
+    bool is_protected() const { return (flags & SKV_FLAG_IS_PROTECTED) != 0u; }
     bool has_media() const { return (flags & SKV_FLAG_HAS_MEDIA) != 0u || !images.empty(); }
 };
 
@@ -324,9 +328,10 @@ public:
         {
             std::lock_guard<std::mutex> lk(queue_mu_);
             spill_queue_.clear();
-            pending_bytes_  = 0ull;
-            worker_stop_    = false;
-            worker_active_  = false;
+            pending_bytes_   = 0ull;
+            in_flight_bytes_ = 0ull;
+            worker_stop_     = false;
+            worker_active_   = false;
         }
         enabled_.store(true, std::memory_order_release);
         spill_worker_ = std::thread([this]() { spill_worker_loop(); });
@@ -344,7 +349,9 @@ public:
         if (estimated_payload_bytes > max_bytes_) return false;
         std::lock_guard<std::mutex> lk(queue_mu_);
         if (spill_queue_.size() >= SKV_MAX_PENDING_SPILLS) return false;
-        if (pending_bytes_ + estimated_payload_bytes > SKV_MAX_PENDING_BYTES && !spill_queue_.empty()) {
+        const uint64_t queued_plus_active = pending_bytes_ + in_flight_bytes_;
+        if (queued_plus_active + estimated_payload_bytes > SKV_MAX_PENDING_BYTES &&
+            (!spill_queue_.empty() || worker_active_)) {
             return false;
         }
         return true;
@@ -393,14 +400,16 @@ public:
         if (worker_stop_) return false;
         if (blocking) {
             queue_cv_.wait(lk, [&]() {
+                const uint64_t used = pending_bytes_ + in_flight_bytes_;
                 return worker_stop_ ||
                        (spill_queue_.size() < SKV_MAX_PENDING_SPILLS &&
-                        (pending_bytes_ + job_bytes <= SKV_MAX_PENDING_BYTES || spill_queue_.empty()));
+                        (used + job_bytes <= SKV_MAX_PENDING_BYTES || (spill_queue_.empty() && !worker_active_)));
             });
             if (worker_stop_) return false;
         } else {
             if (spill_queue_.size() >= SKV_MAX_PENDING_SPILLS) return false;
-            if (pending_bytes_ + job_bytes > SKV_MAX_PENDING_BYTES && !spill_queue_.empty()) return false;
+            const uint64_t used = pending_bytes_ + in_flight_bytes_;
+            if (used + job_bytes > SKV_MAX_PENDING_BYTES && (!spill_queue_.empty() || worker_active_)) return false;
         }
         for (const auto& q : spill_queue_) {
             if (q.hex_key == job.hex_key) return true;
@@ -526,6 +535,27 @@ public:
         if (mcrc != hdr.meta_crc32) {
             std::fprintf(stderr, "[kv_disk_store] Corrupt metadata CRC32 in %s (got=0x%08x exp=0x%08x); unlinking\n",
                          path.c_str(), mcrc, hdr.meta_crc32);
+            ::close(fd);
+            remove_index_entry(hex_key, true);
+            return false;
+        }
+
+        /* Recompute header hashes & filename key against decoded metadata (detects file swaps / header corruption). */
+        const uint64_t ph = skv_hash_tokens(toks);
+        const uint64_t rh = skv_hash_bytes(rbytes.data(), rbytes.size());
+        const uint64_t vh = skv_hash_bytes(vbytes.data(), vbytes.size());
+        const uint64_t mh = skv_hash_images(imgs);
+        SteeringParams::PrefillCacheKey hdr_steer{};
+        hdr_steer.vector_id = hdr.steer_vector_id;
+        hdr_steer.q_proj    = hdr.steer_q_proj;
+        hdr_steer.q_add     = hdr.steer_q_add;
+        const std::string recomputed_key = skv_make_hex_key(
+            hdr.model_fingerprint, hdr_steer, hdr.token_count, ph, rh, vh, mh);
+        if (ph != hdr.prefix_hash || rh != hdr.rendered_hash ||
+            vh != hdr.visible_hash || mh != hdr.get_media_hash() ||
+            recomputed_key != hex_key) {
+            std::fprintf(stderr, "[kv_disk_store] Metadata/header key mismatch in %s; unlinking\n",
+                         path.c_str());
             ::close(fd);
             remove_index_entry(hex_key, true);
             return false;
@@ -754,20 +784,63 @@ private:
         return score;
     }
 
+    static bool is_orphaned_skv_tmp_filename(const char* name, pid_t& out_pid) {
+        if (!name) return false;
+        const size_t len = std::strlen(name);
+        /* Format: <32-hex>.skv.tmp.<pid>.<seq> */
+        if (len < 44u || std::memcmp(name + 32, ".skv.tmp.", 9u) != 0) return false;
+        for (size_t i = 0u; i < 32u; ++i) {
+            const unsigned char c = (unsigned char)name[i];
+            const bool is_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!is_hex) return false;
+        }
+        const char* p = name + 41;
+        if (*p < '0' || *p > '9') return false;
+        char* dot = nullptr;
+        errno = 0;
+        const long parsed_pid = std::strtol(p, &dot, 10);
+        if (errno != 0 || parsed_pid <= 0 ||
+            parsed_pid > (long)std::numeric_limits<pid_t>::max() ||
+            !dot || *dot != '.') return false;
+        const char* seq = dot + 1;
+        if (*seq < '0' || *seq > '9') return false;
+        for (const char* q = seq; *q != '\0'; ++q) {
+            if (*q < '0' || *q > '9') return false;
+        }
+        out_pid = (pid_t)parsed_pid;
+        return true;
+    }
+
     void scan_dir_locked() {
         DIR* d = ::opendir(dir_.c_str());
         if (!d) return;
         struct dirent* de = nullptr;
         while ((de = ::readdir(d)) != nullptr) {
-            std::string hex_key;
-            if (!is_skv_filename(de->d_name, hex_key)) continue;
             std::string full_path = dir_;
             if (!full_path.empty() && full_path.back() != '/') full_path.push_back('/');
             full_path += de->d_name;
 
+            pid_t tmp_pid = 0;
+            if (is_orphaned_skv_tmp_filename(de->d_name, tmp_pid)) {
+                struct stat tst{};
+                if (::stat(full_path.c_str(), &tst) == 0 && S_ISREG(tst.st_mode)) {
+                    /* Unlink ONLY when the creating PID is confirmed dead (ESRCH). */
+                    if (::kill(tmp_pid, 0) != 0 && errno == ESRCH) {
+                        ::unlink(full_path.c_str());
+                    }
+                }
+                continue;
+            }
+
+            std::string hex_key;
+            if (!is_skv_filename(de->d_name, hex_key)) continue;
+
             struct stat st{};
-            if (::stat(full_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
-                st.st_size < (off_t)sizeof(SkvFileHeader)) {
+            if (::stat(full_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+                continue;
+            }
+            if (st.st_size < (off_t)sizeof(SkvFileHeader)) {
+                ::unlink(full_path.c_str());
                 continue;
             }
             const uint64_t actual_size = (uint64_t)st.st_size;
@@ -832,6 +905,18 @@ private:
                 if (!e.visible_bytes.empty())  mcrc = SkvCrc32::update(mcrc, e.visible_bytes.data(), e.visible_bytes.size());
                 if (!e.images.empty())         mcrc = SkvCrc32::update(mcrc, e.images.data(), e.images.size() * sizeof(ImageSpanMeta));
                 if (mcrc != hdr.meta_crc32) {
+                    ::unlink(full_path.c_str());
+                    continue;
+                }
+                const uint64_t ph = skv_hash_tokens(e.tokens);
+                const uint64_t rh = skv_hash_bytes(e.rendered_bytes.data(), e.rendered_bytes.size());
+                const uint64_t vh = skv_hash_bytes(e.visible_bytes.data(), e.visible_bytes.size());
+                const uint64_t mh = skv_hash_images(e.images);
+                const std::string exp_key = skv_make_hex_key(
+                    hdr.model_fingerprint, e.steer_key, hdr.token_count, ph, rh, vh, mh);
+                if (ph != hdr.prefix_hash || rh != hdr.rendered_hash ||
+                    vh != hdr.visible_hash || mh != hdr.get_media_hash() ||
+                    exp_key != hex_key) {
                     ::unlink(full_path.c_str());
                     continue;
                 }
@@ -1039,8 +1124,9 @@ private:
                 job_bytes = job.payload.size();
                 if (pending_bytes_ >= job_bytes) pending_bytes_ -= job_bytes;
                 else pending_bytes_ = 0ull;
-                in_flight_key_ = job.hex_key;
-                worker_active_ = true;
+                in_flight_bytes_ = job_bytes;
+                in_flight_key_   = job.hex_key;
+                worker_active_   = true;
             }
             /* Notify any blocking enqueuer now that queue space opened up */
             queue_cv_.notify_all();
@@ -1049,9 +1135,11 @@ private:
 
             {
                 std::lock_guard<std::mutex> lk(queue_mu_);
+                in_flight_bytes_ = 0ull;
                 in_flight_key_.clear();
                 worker_active_ = false;
             }
+            queue_cv_.notify_all();
             done_cv_.notify_all();
         }
     }
@@ -1073,7 +1161,8 @@ private:
     std::condition_variable    queue_cv_;
     std::condition_variable    done_cv_;
     std::deque<KvDiskSpillJob> spill_queue_;
-    uint64_t                   pending_bytes_ = 0ull;
+    uint64_t                   pending_bytes_   = 0ull;
+    uint64_t                   in_flight_bytes_ = 0ull;
     std::string                in_flight_key_;
     bool                       worker_active_ = false;
     bool                       worker_stop_   = false;
