@@ -12,17 +12,21 @@ M5_DF_HEADERS := $(M5_DIR)/m5_df_linear.cuh $(M5_DIR)/m5_df_attention.cuh $(M5_D
 M5_HOST_HEADERS := $(M5_DIR)/m5_dflash2.h \
 	src/core/sparkles_types.h \
 	src/core/suffix_draft.h \
+	src/core/screen_bound.h \
 	src/sparkles_json.h \
 	$(M5_DIR)/m5_config.h \
+	$(M5_DIR)/m5_graph_lru.h \
 	$(M5_DIR)/m5_kernels.h \
 	$(M5_DIR)/m5_pico12.cuh \
 	$(M5_DIR)/m5_safetensors.h \
 	$(M5_DIR)/m5_mtp.h \
 	$(M5_DIR)/m5_vision.h \
-	$(M5_DIR)/m5_engine_internal.h
+	$(M5_DIR)/m5_engine_internal.h \
+	$(M5_DIR)/m5_copy_suffix.h
 
 M5_KERNEL_HEADERS := \
 	src/core/sm121_primitives.cuh \
+	src/core/screen_bound.h \
 	$(M5_DIR)/m5_config.h \
 	$(M5_DIR)/m5_kernels.h \
 	$(M5_DIR)/m5_pico12.cuh \
@@ -145,7 +149,7 @@ $(BUILD_DIR)/test_m5_tree_gdp: $(M5_BUILD)/test_m5_tree_gdp.o $(filter-out $(M5_
 $(BUILD_DIR)/test_m5_dflash2_attn: tests/test_m5_dflash2_attn.cu $(M5_DIR)/m5_dflash2_kernels.cuh $(M5_HOST_HEADERS) Makefile $(M5_MK) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $(M5_INC) $< -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_m5_host: tests/test_m5_host.cpp $(M5_DIR)/m5_route_layout.h $(M5_DIR)/m5_mqa_layout.h $(M5_DIR)/m5_engine_internal.h $(M5_DIR)/m5_dflash2.h $(M5_DIR)/m5_pico12.cuh $(M5_DIR)/m5_config.cpp $(M5_DIR)/m5_tokenizer.cpp $(M5_DIR)/m5_vision_cpu.cpp src/core/json_schema_grammar.cpp $(M5_DIR)/m5_config.h $(M5_DIR)/m5_tokenizer.h $(M5_DIR)/m5_vision.h $(M5_DIR)/m5_safetensors.h src/core/json_schema_grammar.h | $(BUILD_DIR)
+$(BUILD_DIR)/test_m5_host: tests/test_m5_host.cpp src/core/screen_bound.h $(M5_DIR)/m5_copy_suffix.h $(M5_DIR)/m5_graph_lru.h $(M5_DIR)/m5_route_layout.h $(M5_DIR)/m5_mqa_layout.h $(M5_DIR)/m5_engine_internal.h $(M5_DIR)/m5_dflash2.h $(M5_DIR)/m5_pico12.cuh $(M5_DIR)/m5_config.cpp $(M5_DIR)/m5_tokenizer.cpp $(M5_DIR)/m5_vision_cpu.cpp src/core/json_schema_grammar.cpp $(M5_DIR)/m5_config.h $(M5_DIR)/m5_tokenizer.h $(M5_DIR)/m5_vision.h $(M5_DIR)/m5_safetensors.h src/core/json_schema_grammar.h | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(M5_INC) tests/test_m5_host.cpp $(M5_DIR)/m5_config.cpp $(M5_DIR)/m5_tokenizer.cpp $(M5_DIR)/m5_vision_cpu.cpp src/core/json_schema_grammar.cpp -o $@
 
 $(BUILD_DIR)/test_m5_df_q2: tests/test_m5_df_q2.cu $(M5_DF_HEADERS) $(M5_HOST_HEADERS) $(M5_KERNEL_HEADERS) src/core/lm_head_q2.cuh Makefile $(M5_MK) | $(BUILD_DIR)

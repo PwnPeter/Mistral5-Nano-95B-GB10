@@ -414,6 +414,7 @@ bool                 m5_engine_has_vision(const M5Engine* eng);
 bool                 m5_engine_vision_is_fp8(const M5Engine* eng);
 bool                 m5_engine_warmup_serving_graphs(M5Engine* eng, double* out_warmup_ms);
 uint64_t             m5_engine_lazy_graph_captures(const M5Engine* eng);
+uint64_t             m5_engine_graph_evictions(const M5Engine* eng);
 bool                 m5_engine_has_lm_head_q2(const M5Engine* eng);
 uint64_t             m5_engine_q2_calls(const M5Engine* eng);
 uint64_t             m5_engine_q2_fallbacks(const M5Engine* eng);

@@ -295,6 +295,7 @@ public:
         fields.push_back(HealthField::make_u64("lm_head_stoch_fallbacks", m5_engine_stoch_fallbacks(eng_)));
         fields.push_back(HealthField::make_u64("kv_pool_pages", m5_engine_kv_pool_pages(eng_)));
         fields.push_back(HealthField::make_u64("lazy_graph_captures", m5_engine_lazy_graph_captures(eng_)));
+        fields.push_back(HealthField::make_u64("graph_evictions", m5_engine_graph_evictions(eng_)));
         fields.push_back(HealthField::make_double("default_min_p", (double)caps_.default_min_p));
         const auto& svecs = m5_engine_steering_vectors(eng_);
         if (!svecs.empty()) {

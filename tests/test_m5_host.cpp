@@ -20,6 +20,9 @@
 #include "m5_vision.h"
 #define M5_CONSENSUS_SUFFIX_HOST_ONLY 1
 #include "m5_engine_internal.h"
+#include "m5_copy_suffix.h"
+#include "m5_graph_lru.h"
+#include "core/screen_bound.h"
 #include "sparkles_json.h"
 #include "sparkles_protocol_adapters.h"
 
@@ -4586,6 +4589,417 @@ int test_m5_w14_dispatch() {
     return 0;
 }
 
+int test_m5_w15_screen_bound() {
+    using namespace sparkles::screen_bound;
+
+    /* Brute-force exact reference oracle matching kernels_core.cu:compute_filter_thresholds */
+    struct RefNucleus {
+        std::vector<int32_t> ids;
+        float max_logit = -FLT_MAX;
+    };
+    auto ref_filter = [](const std::vector<float>& logits, float temp,
+                         bool use_topk, uint32_t top_k, bool use_topp, float top_p) -> RefNucleus {
+        const uint32_t V = (uint32_t)logits.size();
+        std::vector<uint32_t> ord(V);
+        std::iota(ord.begin(), ord.end(), 0u);
+        std::sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) {
+            if (logits[a] != logits[b]) return logits[a] > logits[b];
+            return a < b;
+        });
+        RefNucleus out{};
+        out.max_logit = logits[ord[0]];
+        const uint32_t n_eff = (use_topk && top_k < V) ? top_k : V;
+        uint32_t n_fin = n_eff;
+        if (use_topp) {
+            const float inv_t = 1.0f / temp;
+            float Z = 0.0f;
+            for (uint32_t m = 0u; m < n_eff; ++m) {
+                Z += std::exp((logits[ord[m]] - out.max_logit) * inv_t);
+            }
+            const float target = top_p * Z;
+            float acc = 0.0f;
+            uint32_t cut = n_eff - 1u;
+            for (uint32_t m = 0u; m < n_eff; ++m) {
+                acc += std::exp((logits[ord[m]] - out.max_logit) * inv_t);
+                if (acc >= target) { cut = m; break; }
+            }
+            const float thr_p = std::min(logits[ord[cut]], out.max_logit);
+            while (cut + 1u < n_eff && logits[ord[cut + 1u]] >= thr_p) ++cut;
+            n_fin = cut + 1u;
+        }
+        out.ids.reserve(n_fin);
+        for (uint32_t m = 0u; m < n_fin; ++m) out.ids.push_back((int32_t)ord[m]);
+        return out;
+    };
+
+    auto run_screen_bound = [](const std::vector<float>& logits, float temp,
+                               bool use_topk, uint32_t top_k, bool use_topp, float top_p,
+                               uint32_t max_cand,
+                               std::vector<int32_t>& out_ids,
+                               FullLogitCertResult& cert_out) {
+        const uint32_t V = (uint32_t)logits.size();
+        float max_l = -FLT_MAX;
+        for (float v : logits) max_l = std::max(max_l, v);
+        const float inv_t = 1.0f / temp;
+        const float thr = full_logit_screen_threshold(max_l, temp, use_topp, top_p, use_topk, top_k, V);
+
+        std::vector<std::pair<float, int32_t>> cand;
+        cand.reserve(256);
+        float z_omit = 0.0f;
+        uint32_t ncand = 0u;
+        for (uint32_t i = 0u; i < V; ++i) {
+            const float lv = logits[i];
+            if (lv >= thr) {
+                if (ncand < max_cand) cand.push_back({lv, (int32_t)i});
+                ++ncand;
+            } else if (use_topp) {
+                z_omit += std::exp((lv - max_l) * inv_t);
+            }
+        }
+        cert_out = {};
+        out_ids.clear();
+        if (ncand == 0u || ncand > max_cand) return;
+        std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second < b.second;
+        });
+        std::vector<float> sv(ncand);
+        std::vector<int32_t> si(ncand);
+        for (uint32_t m = 0u; m < ncand; ++m) {
+            sv[m] = cand[m].first;
+            si[m] = cand[m].second;
+        }
+        cert_out = certify_full_logit_sorted(
+            sv.data(), si.data(), ncand, V, max_l, inv_t, thr, z_omit,
+            use_topk, top_k, use_topp, top_p);
+        if (cert_out.certified) {
+            out_ids.assign(si.begin(), si.begin() + cert_out.n_final);
+        }
+    };
+
+    /* 1. Sweeping 600+ peaked/medium/heavy-tail/tie distributions vs exact brute-force oracle */
+    std::mt19937 rng(0x5B15CAFEu);
+    std::normal_distribution<float> norm(0.0f, 1.0f);
+    const uint32_t V = 4096u;
+    struct Cfg { float T; bool uk; uint32_t k; bool up; float p; };
+    const Cfg cfgs[] = {
+        {0.6f, false, 0u,   true,  0.95f},
+        {1.0f, false, 0u,   true,  0.95f},
+        {0.8f, false, 0u,   true,  0.90f},
+        {0.6f, false, 0u,   true,  0.99f},
+        {0.7f, true,  40u,  true,  0.95f},
+        {1.0f, true,  200u, true,  0.95f},
+        {0.7f, true,  40u,  false, 1.00f},
+        {1.0f, true,  64u,  false, 1.00f},
+    };
+    uint32_t total_cases = 0u, total_cert = 0u;
+    uint32_t peaked_cases = 0u, peaked_cert = 0u;
+    for (const auto& cfg : cfgs) {
+        for (int trial = 0; trial < 80; ++trial) {
+            std::vector<float> logits(V);
+            const int mode = trial % 4;
+            for (uint32_t i = 0u; i < V; ++i) {
+                if (mode == 0) {
+                    /* Realistic peaked LLM distribution */
+                    logits[i] = -6.0f + norm(rng) * 2.2f;
+                } else if (mode == 1) {
+                    /* Multi-modal medium entropy */
+                    logits[i] = -4.0f + norm(rng) * 2.6f;
+                } else if (mode == 2) {
+                    /* Heavy tail with planted tie cluster */
+                    logits[i] = -2.0f + norm(rng) * 1.5f;
+                } else {
+                    /* Quantized BF16-like step ties */
+                    logits[i] = std::round((-5.0f + norm(rng) * 2.5f) * 4.0f) * 0.25f;
+                }
+            }
+            const int n_peaks = 1 + (trial % 8);
+            for (int p = 0; p < n_peaks; ++p) {
+                const uint32_t idx = rng() % V;
+                logits[idx] = (mode == 2 ? 4.0f : 9.5f) - 0.55f * (float)p;
+            }
+            if (mode == 3) {
+                /* Plant exact equal ties around the likely cutoff */
+                logits[17] = 6.25f; logits[102] = 6.25f; logits[999] = 6.25f;
+            }
+
+            const RefNucleus ref = ref_filter(logits, cfg.T, cfg.uk, cfg.k, cfg.up, cfg.p);
+            std::vector<int32_t> got;
+            FullLogitCertResult cert{};
+            run_screen_bound(logits, cfg.T, cfg.uk, cfg.k, cfg.up, cfg.p, 2048u, got, cert);
+            ++total_cases;
+            if (mode == 0) ++peaked_cases;
+            if (cert.certified) {
+                ++total_cert;
+                if (mode == 0) ++peaked_cert;
+                CHECK(got == ref.ids, "ScreenBound certified nucleus MUST be 100% bit-identical to full oracle");
+            }
+        }
+    }
+    CHECK(peaked_cert * 100u >= peaked_cases * 95u,
+          "ScreenBound must certify >= 95% of peaked LLM distributions");
+
+    /* 2. Adversarial flat distribution & boundary tie at thr_screen MUST reject cleanly (no false cert!) */
+    {
+        std::vector<float> flat(V, 1.0f);
+        std::vector<int32_t> got;
+        FullLogitCertResult cert{};
+        run_screen_bound(flat, 1.0f, false, 0u, true, 0.95f, 2048u, got, cert);
+        CHECK(!cert.certified, "adversarial flat distribution > max_cand must fall back cleanly");
+    }
+    {
+        /* Boundary tie right at thr_screen: must NOT certify if an omitted token could tie */
+        const float sv[3] = {10.0f, 5.0f, 5.0f};
+        const int32_t si[3] = {0, 1, 2};
+        const auto c = certify_full_logit_sorted(
+            sv, si, 3u, 100u, 10.0f, 1.0f, /*thr_screen=*/5.0f, /*z_omit=*/0.001f,
+            /*use_topk=*/true, /*top_k=*/2u, /*use_topp=*/false, 1.0f);
+        CHECK(!c.certified, "top_k tie sitting directly on thr_screen must refuse certification");
+    }
+
+    /* 3. Q4-screened nucleus certification (top_p-only AND top_k > 64 + top_p rem_k cap) */
+    {
+        const float sv[4] = {18.0f, 16.5f, 14.0f, 12.0f};
+        const float tau = q4_branch1b_tau(18.0f, 0.6f, 0.95f, 0u, 262144u);
+        /* Tiny pruned mass -> certified */
+        const auto c_ok = certify_q4_screened_nucleus(
+            sv, 4u, 0u, 0.95f, 18.0f, 1.0f / 0.6f, 18.0f, tau, 1e-4f);
+        CHECK(c_ok.certified && c_ok.n_final == 2u, "Q4 top_p-only clean nucleus must certify");
+
+        /* Adversarial large pruned mass pushing 0.95*(Z + z_pruned_ub) above acc(cut0) -> MUST fail */
+        const auto c_bad = certify_q4_screened_nucleus(
+            sv, 4u, 0u, 0.95f, 18.0f, 1.0f / 0.6f, 18.0f, tau, 0.20f);
+        CHECK(!c_bad.certified, "Q4 adversarial pruned mass violating nucleus bound must reject");
+
+        /* Combined top_k=100 + top_p=0.95: even if raw pruned mass across 262K is 0.20,
+         * rem_k = 100 - 4 = 96 rows below tau=10.5 contributes <= 96*exp((10.5-18)/0.6) = 3.6e-4 -> certifies! */
+        const float tau_k = q4_branch1b_tau(18.0f, 0.6f, 0.95f, 100u, 262144u);
+        const auto c_remk = certify_q4_screened_nucleus(
+            sv, 4u, 100u, 0.95f, 18.0f, 1.0f / 0.6f, 18.0f, tau_k, 0.20f);
+        CHECK(c_remk.certified && c_remk.n_final == 2u,
+              "Q4 combined top_k>64 + top_p rem_k cap must certify exact nucleus");
+
+        /* Zero pruned mass -> always exact */
+        const auto c_zero = certify_q4_screened_nucleus(
+            sv, 4u, 0u, 0.95f, 18.0f, 1.0f / 0.6f, 18.0f, tau, 0.0f);
+        CHECK(c_zero.certified, "zero pruned mass must always certify");
+    }
+
+    std::printf("[PASS] Wave 15 ScreenBound exact top_p/top_k (%u/%u certified, peaked %u/%u, 0 mismatches)\n",
+                total_cert, total_cases, peaked_cert, peaked_cases);
+    return 0;
+}
+
+int test_m5_w15_copy_suffix() {
+    using namespace m5_df;
+    CHECK(copy_suffix_env_enabled(), "CopySuffix must be default-ON");
+
+    /* 1. Per-request isolation + stale-slot observe_span overwrite fix */
+    M5ConsensusSuffix slot0, slot1;
+    CopySuffixController ctrl;
+    ctrl.init(4u);
+
+    const std::vector<int32_t> code_block = {
+        2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009, 2010,
+        2011, 2012, 2013, 2014, 2015, 2016, 2017, 2018, 2019, 2020
+    };
+    /* Slot 0 sees code_block + separator + 6-token verbatim prefix of code_block */
+    slot0.observe_span(0u, code_block.data(), (uint32_t)code_block.size());
+    const std::vector<int32_t> tail6 = {3001, 3002, 2001, 2002, 2003, 2004, 2005, 2006};
+    slot0.observe_span((uint32_t)code_block.size(), tail6.data(), (uint32_t)tail6.size());
+    const uint32_t pre_pos0 = (uint32_t)(code_block.size() + tail6.size() - 1u);
+    const uint64_t ep0 = slot0.epoch();
+
+    /* Slot 1 has completely disjoint history -> ZERO cross-slot leakage! */
+    const std::vector<int32_t> other_req = {9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008};
+    slot1.observe_span(0u, other_req.data(), (uint32_t)other_req.size());
+    const auto p_slot1 = ctrl.propose(1u, slot1, (uint32_t)(other_req.size() - 1u), other_req.back(),
+                                      7u, /*in_think=*/false, 1000);
+    CHECK(!p_slot1.active, "disjoint slot 1 must receive zero proposals from slot 0");
+
+    /* 2. Single-occurrence match_len == 6 verbatim code copy: conservative probe K<=6 (kd=5) outside [THINK] */
+    const auto p_think = ctrl.propose(0u, slot0, pre_pos0, 2006, 7u, /*in_think=*/true, 1000);
+    CHECK(!p_think.active, "single-occurrence 6-tok echo inside [THINK] must be suppressed");
+
+    const auto p0 = ctrl.propose(0u, slot0, pre_pos0, 2006, 7u, /*in_think=*/false, 1000);
+    CHECK(p0.active && p0.kd == 5u && p0.match_len == 6,
+          "match_len==6 single verbatim copy must probe at kd=5 (K=6)");
+    for (uint32_t i = 0u; i < 5u; ++i) {
+        CHECK(p0.tokens[i] == 2007 + (int32_t)i, "CopySuffix proposed tokens must match exact verbatim continuation");
+    }
+
+    /* 3. 0-sync stale guard checks (epoch, pos, anchor token) */
+    CHECK(p0.is_fresh(ep0, pre_pos0, 2006), "fresh proposal must validate against exact (epoch, pos, tok)");
+    CHECK(!p0.is_fresh(ep0 + 1ull, pre_pos0, 2006), "epoch mismatch must invalidate proposal");
+    CHECK(!p0.is_fresh(ep0, pre_pos0 + 1u, 2006), "position mismatch must invalidate proposal");
+    CHECK(!p0.is_fresh(ep0, pre_pos0, 2005), "anchor mismatch must invalidate proposal");
+
+    const auto p_stale_pos = ctrl.propose(0u, slot0, pre_pos0 - 1u, 2006, 7u, false, 1000);
+    CHECK(!p_stale_pos.active, "propose() with stale pre_pos must reject");
+    const auto p_stale_tok = ctrl.propose(0u, slot0, pre_pos0, 9999, 7u, false, 1000);
+    CHECK(!p_stale_tok.active, "propose() with mismatched cur_tok must reject");
+    CHECK(ctrl.slot_state(0u)->stale_rejects >= 2ull, "stale_rejects counter must track rejected probes");
+
+    /* 4. Match_len >= 8 unlocks K=8 (kd=7) immediately */
+    const int32_t more2[2] = {2007, 2008};
+    slot0.observe_span(pre_pos0 + 1u, more2, 2u);
+    const auto p8 = ctrl.propose(0u, slot0, pre_pos0 + 2u, 2008, 7u, false, 1000);
+    CHECK(p8.active && p8.kd == 7u && p8.match_len == 8,
+          "match_len>=8 verbatim copy must unlock kd=7 (K=8)");
+    for (uint32_t i = 0u; i < 7u; ++i) {
+        CHECK(p8.tokens[i] == 2009 + (int32_t)i, "kd=7 tokens must match exact continuation");
+    }
+
+    /* 5. Control-token barrier (< min_normal_tok == 1000): never proposes special tokens */
+    M5ConsensusSuffix ctrl_bar;
+    std::vector<int32_t> bar_seq = {4001, 4002, 4003, 4004, 4005, 4006, 4007, 4008, 4009, 35, 4010, 4011,
+                                    5001, 4001, 4002, 4003, 4004, 4005, 4006};
+    ctrl_bar.observe_span(0u, bar_seq.data(), (uint32_t)bar_seq.size());
+    const auto p_bar = ctrl.propose(2u, ctrl_bar, (uint32_t)(bar_seq.size() - 1u), 4006, 7u, false, 1000);
+    CHECK(!p_bar.active, "verbatim match interrupted after 3 tokens by special token 35 (<1000) must not cross barrier");
+
+    /* 6. Exponential cooldown (4 -> 8 -> 16) + recovery + stale epoch observe guard */
+    ctrl.observe(0u, ep0, 7u, /*accepted=*/1u, false);
+    CHECK(ctrl.slot_state(0u)->cooldown == 4u && ctrl.slot_state(0u)->backoff == 8u, "first miss sets cooldown=4");
+    const auto p_cool = ctrl.propose(0u, slot0, pre_pos0 + 2u, 2008, 7u, false, 1000);
+    CHECK(!p_cool.active, "cooldown must suppress 8-tok retry");
+    for (int r = 0; r < 4; ++r) ctrl.tick_non_copy_round(0u, ep0);
+    CHECK(ctrl.slot_state(0u)->cooldown == 0u, "4 non-copy rounds clear cooldown");
+    ctrl.observe(0u, ep0, 7u, /*accepted=*/6u, false);
+    CHECK(ctrl.slot_state(0u)->backoff == 4u, "strong hit resets exponential backoff to 4");
+
+    /* 7. Stale-slot overwrite at start_pos == 0 WITHOUT explicit reset() MUST wipe prior history & bump epoch! */
+    const std::vector<int32_t> fresh_req = {7001, 7002, 7003, 7004, 7005, 7006, 7007, 7008, 7009, 7010};
+    slot0.observe_span(0u, fresh_req.data(), (uint32_t)fresh_req.size());
+    CHECK(slot0.epoch() > ep0, "fresh request written at start_pos==0 must auto-reset and bump request_epoch");
+    CHECK(slot0.next_pos() == fresh_req.size() && slot0.last_tok() == 7010,
+          "fresh request at start_pos==0 must replace prior slot history cleanly");
+    const auto p_after_reuse = ctrl.propose(0u, slot0, (uint32_t)(fresh_req.size() - 1u), 7010, 7u, false, 1000);
+    CHECK(!p_after_reuse.active, "recycled slot must have ZERO residual matches from previous request");
+    /* Old epoch feedback must be rejected */
+    const uint64_t sr_before = ctrl.slot_state(0u)->stale_rejects;
+    ctrl.observe(0u, ep0, 7u, 0u, false);
+    CHECK(ctrl.slot_state(0u)->stale_rejects == sr_before + 1ull && ctrl.slot_state(0u)->cooldown == 0u,
+          "stale-epoch observe() must not poison new request's cooldown");
+
+    /* 8. < 20 us CPU latency benchmark over realistic 8192-token history */
+    M5ConsensusSuffix bench_cs;
+    std::vector<int32_t> big(8192u);
+    for (uint32_t i = 0u; i < 8192u; ++i) {
+        big[i] = (i < 8160u) ? (int32_t)(2000u + (i % 509u)) : (int32_t)(2000u + ((i - 8160u) % 509u));
+    }
+    bench_cs.observe_span(0u, big.data(), (uint32_t)big.size());
+    const uint32_t bench_pos = (uint32_t)(big.size() - 1u);
+    const int32_t  bench_tok = big.back();
+    const auto t0 = std::chrono::steady_clock::now();
+    uint32_t hits = 0u;
+    for (int it = 0; it < 1000; ++it) {
+        const auto bp = ctrl.propose(3u, bench_cs, bench_pos, bench_tok, 7u, false, 1000);
+        if (bp.active && bp.kd == 7u) ++hits;
+    }
+    const double us_per_call =
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 1000.0;
+    CHECK(hits == 1000u, "benchmark history must hit every CopySuffix lookup cleanly");
+    CHECK(us_per_call < 20.0, "CopySuffix CPU propose() must stay strictly under 20 us");
+
+    std::printf("[PASS] Wave 15 CopySuffix (K<=6..8, 0-sync stale guard, isolation, %.2f us/lookup < 20 us)\n",
+                us_per_call);
+    return 0;
+}
+
+int test_m5_graph_lru() {
+    using namespace sparkles::m5;
+
+    /* 1. Env parsing: 0/unset/negative/non-numeric -> unlimited (0); 1..31 -> clamped to 32. */
+    CHECK(M5GraphLru::parse_max_keep(nullptr) == 0L, "null env = unlimited");
+    CHECK(M5GraphLru::parse_max_keep("") == 0L, "empty env = unlimited");
+    CHECK(M5GraphLru::parse_max_keep("0") == 0L, "0 env = unlimited");
+    CHECK(M5GraphLru::parse_max_keep("-12") == 0L, "negative env = unlimited");
+    CHECK(M5GraphLru::parse_max_keep("bogus") == 0L, "non-numeric env = unlimited");
+    CHECK(M5GraphLru::parse_max_keep("1") == 32L, "1 clamps to 32");
+    CHECK(M5GraphLru::parse_max_keep("31") == 32L, "31 clamps to 32");
+    CHECK(M5GraphLru::parse_max_keep("32") == 32L, "32 exact");
+    CHECK(M5GraphLru::parse_max_keep("96") == 96L, "96 exact");
+
+    /* 2. Excess math */
+    CHECK(M5GraphLru::excess(100u, 1u, 0L) == 0u, "unlimited never evicts");
+    CHECK(M5GraphLru::excess(31u, 1u, 32L) == 0u, "fits at cap");
+    CHECK(M5GraphLru::excess(32u, 1u, 32L) == 1u, "over cap by 1");
+    CHECK(M5GraphLru::excess(35u, 4u, 32L) == 7u, "over cap by 7");
+    CHECK(M5GraphLru::excess(2u, 100u, 32L) == 2u, "clamped to kept count");
+
+    /* 3. Key pack/unpack round-trip across all 8 graph kinds */
+    const M5GraphKind kinds[8] = {
+        M5GraphKind::DecodeFull, M5GraphKind::DecodeQ2, M5GraphKind::DecodeStoch,
+        M5GraphKind::VerifyFull, M5GraphKind::VerifyQ2, M5GraphKind::VerifyStoch,
+        M5GraphKind::VerifyDf,   M5GraphKind::VerifyBigJump
+    };
+    for (uint8_t ki = 0u; ki < 8u; ++ki) {
+        for (uint8_t mode = 0u; mode < 2u; ++mode) {
+            const uint8_t b = (uint8_t)(ki + 1u);
+            const uint8_t k = (uint8_t)((ki % 4u) + 2u);
+            const uint32_t raw = M5GraphKey::pack(kinds[ki], mode, b, k);
+            const M5GraphKey u = M5GraphKey::unpack(raw);
+            CHECK(u.kind == kinds[ki] && u.mode == mode && u.b == b && u.k == k,
+                  "M5GraphKey pack/unpack round-trip");
+        }
+    }
+
+    /* 4. Unlaunched graphs (tick=0) evict before touched ones; deterministic smallest-key tie-break */
+    M5GraphLru lru;
+    uint32_t victim = 0u;
+    CHECK(!lru.pick_victim(victim), "empty lru has no victim");
+
+    const uint32_t k_dec1 = M5GraphKey::pack(M5GraphKind::DecodeQ2, 0u, 1u);
+    const uint32_t k_dec2 = M5GraphKey::pack(M5GraphKind::DecodeQ2, 0u, 2u);
+    const uint32_t k_ver4 = M5GraphKey::pack(M5GraphKind::VerifyQ2, 1u, 1u, 4u);
+    const uint32_t k_df   = M5GraphKey::pack(M5GraphKind::VerifyDf, 0u, 1u);
+
+    lru.register_key(k_ver4);
+    lru.register_key(k_dec2);
+    lru.register_key(k_dec1);
+    lru.register_key(k_df);
+    CHECK(lru.tracked_count() == 4u, "4 keys tracked");
+
+    /* Touch k_dec1 and k_df -> remaining tick=0 keys are k_dec2 and k_ver4; smallest key wins */
+    lru.touch(k_dec1);
+    lru.touch(k_df);
+    CHECK(lru.pick_victim(victim) && victim == k_dec2, "never-launched smallest key evicted first");
+    lru.forget(victim);
+    CHECK(lru.pick_victim(victim) && victim == k_ver4, "second never-launched evicted next");
+    lru.forget(victim);
+    /* Touch k_dec1 again so k_df becomes oldest */
+    lru.touch(k_dec1);
+    CHECK(lru.pick_victim(victim) && victim == k_df, "LRU touched key evicted before fresher key");
+    lru.forget(victim);
+
+    /* 5. Multi-agent cap simulation: 80 distinct shapes capped at max_keep=32 stay <= 32 */
+    lru.clear();
+    CHECK(lru.tracked_count() == 0u, "clear resets count");
+    const long cap = M5GraphLru::parse_max_keep("32");
+    uint64_t evictions = 0ull;
+    for (uint32_t b = 1u; b <= 64u; ++b) {
+        const uint32_t key = M5GraphKey::pack(M5GraphKind::DecodeFull, (uint8_t)(b & 1u), (uint8_t)b);
+        const size_t drop = M5GraphLru::excess(lru.tracked_count(), 1u, cap);
+        for (size_t d = 0u; d < drop; ++d) {
+            CHECK(lru.pick_victim(victim), "must find victim when over cap");
+            lru.forget(victim);
+            ++evictions;
+        }
+        lru.register_key(key);
+        lru.touch(key);
+        /* Keep B=1 hot on every step so it is never evicted */
+        if (b > 1u) lru.touch(M5GraphKey::pack(M5GraphKind::DecodeFull, 1u, 1u));
+        CHECK(lru.tracked_count() <= (size_t)cap, "tracked count never exceeds cap");
+    }
+    CHECK(evictions == 32ull, "64 captures with cap=32 produces 32 evictions");
+    CHECK(lru.last_tick(M5GraphKey::pack(M5GraphKind::DecodeFull, 1u, 1u)) > 0ull,
+          "hot B=1 graph survived all evictions");
+
+    std::puts("[PASS] M5GraphLru optional CUDA graph cache eviction (cap parse, 8 kinds, LRU ordering, hot survival)");
+    return 0;
+}
+
 } /* anonymous namespace */
 
 int main(int argc, char** argv) {
@@ -4610,6 +5024,9 @@ int main(int argc, char** argv) {
     if (rc == 0 && test_m5_w13_plusten_spec() != 0) rc = 1;
     if (rc == 0 && test_m5_w14_spec() != 0) rc = 1;
     if (rc == 0 && test_m5_w14_dispatch() != 0) rc = 1;
+    if (rc == 0 && test_m5_w15_screen_bound() != 0) rc = 1;
+    if (rc == 0 && test_m5_w15_copy_suffix() != 0) rc = 1;
+    if (rc == 0 && test_m5_graph_lru() != 0) rc = 1;
     if (rc == 0 && test_m5_dflash2() != 0) rc = 1;
     if (rc == 0 && test_nano_flash_patterns_and_config(tmp_dir) != 0) rc = 1;
     if (rc == 0 && test_sharded_safetensors(tmp_dir) != 0)            rc = 1;

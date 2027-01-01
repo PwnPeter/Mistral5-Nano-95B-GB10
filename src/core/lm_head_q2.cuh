@@ -1319,7 +1319,7 @@ __device__ __forceinline__ float exact_row_dot_bf16(
     const __nv_bfloat16* wp = w.data + (uint64_t)row * w.H;
     float acc = 0.0f;
     for (uint32_t k = lane * 8u; k < w.H; k += 256u) {
-        const uint4  wv = ld_cs_u4(wp + k);
+        const uint4  wv = ld_evict_first_u4_const(wp + k);
         const float4 x0 = load_act_f4<ActT>(x_row + k);
         const float4 x1 = load_act_f4<ActT>(x_row + k + 4u);
         acc += bf16_oct_dot(wv, x0, x1);
@@ -1337,7 +1337,7 @@ __device__ __forceinline__ float exact_row_dot_mxfp8_g32(
     float acc = 0.0f;
     for (uint32_t blk = lane; blk < n_blocks; blk += 32u) {
         uint4 wa, wb;
-        ld_stream_256b_u8(wp + (blk << 5), wa, wb);
+        ld_evict_first_256b_u8_const(wp + (blk << 5), wa, wb);
         const float sc = ue8m0_to_f32(sp[blk]);
         const uint32_t k = blk << 5;
         float d = 0.0f;
@@ -1361,7 +1361,7 @@ __device__ __forceinline__ float exact_row_dot_fp8_row(
     const uint8_t* wp = w.data + (uint64_t)row * w.H;
     float acc = 0.0f;
     for (uint32_t k = lane * 16u; k < w.H; k += 512u) {
-        const uint4 wv = ld_cs_u4(wp + k);
+        const uint4 wv = ld_evict_first_u4_const(wp + k);
         acc += fp8_quad_dot_f16cvt(wv.x, load_act_f4<ActT>(x_row + k + 0u));
         acc += fp8_quad_dot_f16cvt(wv.y, load_act_f4<ActT>(x_row + k + 4u));
         acc += fp8_quad_dot_f16cvt(wv.z, load_act_f4<ActT>(x_row + k + 8u));

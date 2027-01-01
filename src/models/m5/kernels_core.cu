@@ -9,6 +9,7 @@
 
 #include "m5_common.cuh"
 #include "m5_kernels.h"
+#include "core/screen_bound.h"
 
 #include <atomic>
 #include <math.h>
@@ -7893,7 +7894,7 @@ struct M5FilterThresholds {
 };
 
 static constexpr uint32_t M5_SAMPLER_THREADS  = 512u;
-static constexpr uint32_t M5_SAMPLER_MAX_CAND = 1024u;
+static constexpr uint32_t M5_SAMPLER_MAX_CAND = 2048u;
 
 struct M5SamplerSmem {
     float    val[32];
@@ -7904,6 +7905,7 @@ struct M5SamplerSmem {
     uint32_t strict_above;
     uint32_t bin_cnt;
     uint32_t n_final;
+    uint32_t bcast_cert_ok;
     float    target_mass;
     float    bcast_thr_k;
     int32_t  bcast_tie_idx;
@@ -7917,6 +7919,45 @@ struct M5SamplerSmem {
         float    hist_f32[2048];
     } u;
 };
+
+/* Parallel zero-spill SMEM bitonic sort of [0..nc-1] by (v DESC, i ASC). */
+__device__ __forceinline__ void m5_sampler_bitonic_sort(
+    M5SamplerSmem& smem, uint32_t nc, uint32_t V)
+{
+    uint32_t np2 = 1u;
+    while (np2 < nc) np2 <<= 1;
+    for (uint32_t idx = nc + threadIdx.x; idx < np2; idx += blockDim.x) {
+        smem.u.cand.v[idx] = -FLT_MAX;
+        smem.u.cand.i[idx] = (int32_t)V;
+    }
+    __syncthreads();
+
+    #pragma unroll 1
+    for (uint32_t k = 2u; k <= np2; k <<= 1) {
+        #pragma unroll 1
+        for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+            #pragma unroll 1
+            for (uint32_t idx = threadIdx.x; idx < np2; idx += blockDim.x) {
+                const uint32_t ixj = idx ^ j;
+                if (ixj > idx) {
+                    const bool asc = ((idx & k) == 0u);
+                    const float   va = smem.u.cand.v[idx];
+                    const int32_t ia = smem.u.cand.i[idx];
+                    const float   vb = smem.u.cand.v[ixj];
+                    const int32_t ib = smem.u.cand.i[ixj];
+                    const bool b_better = (vb > va) || (vb == va && ib < ia);
+                    if (asc ? b_better : !b_better) {
+                        smem.u.cand.v[idx] = vb;
+                        smem.u.cand.i[idx] = ib;
+                        smem.u.cand.v[ixj] = va;
+                        smem.u.cand.i[ixj] = ia;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
 
 __device__ __forceinline__ uint32_t f32_to_sortable_u32(float f) {
     /* Normalize -0.0f -> +0.0f so equal floats always share identical sortable bits. */
@@ -8113,37 +8154,7 @@ __device__ void compute_filter_thresholds(
 
         const uint32_t nc = smem.ncand;
         if (nc > 0u && nc <= M5_SAMPLER_MAX_CAND) {
-            uint32_t np2 = 1u;
-            while (np2 < nc) np2 <<= 1;
-            for (uint32_t idx = nc + threadIdx.x; idx < np2; idx += blockDim.x) {
-                smem.u.cand.v[idx] = -FLT_MAX;
-                smem.u.cand.i[idx] = (int32_t)V;
-            }
-            __syncthreads();
-
-            /* Parallel bitonic sort by (v DESC, i ASC) */
-            for (uint32_t k = 2u; k <= np2; k <<= 1) {
-                for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
-                    for (uint32_t idx = threadIdx.x; idx < np2; idx += blockDim.x) {
-                        const uint32_t ixj = idx ^ j;
-                        if (ixj > idx) {
-                            const bool asc = ((idx & k) == 0u);
-                            const float   va = smem.u.cand.v[idx];
-                            const int32_t ia = smem.u.cand.i[idx];
-                            const float   vb = smem.u.cand.v[ixj];
-                            const int32_t ib = smem.u.cand.i[ixj];
-                            const bool b_better = (vb > va) || (vb == va && ib < ia);
-                            if (asc ? b_better : !b_better) {
-                                smem.u.cand.v[idx] = vb;
-                                smem.u.cand.i[idx] = ib;
-                                smem.u.cand.v[ixj] = va;
-                                smem.u.cand.i[ixj] = ia;
-                            }
-                        }
-                    }
-                    __syncthreads();
-                }
-            }
+            m5_sampler_bitonic_sort(smem, nc, V);
 
             if (threadIdx.x == 0u) {
                 uint32_t n_eff = nc;
@@ -8188,6 +8199,65 @@ __device__ void compute_filter_thresholds(
             out.cand_ready   = true;
             out.n_cand_final = smem.n_final;
             return;
+        }
+        __syncthreads();
+    } else if (use_topp || (out.use_topk && sp.top_k <= M5_SAMPLER_MAX_CAND)) {
+        /* Fast path 2B (ScreenBound single-pass candidate-bound filter when min_p == 0):
+         * Collects all tokens >= thr_screen in 1 vectorized pass while accumulating exact
+         * omitted mass z_omitted = sum_{lv < thr_screen} exp((lv - max_logit) / T).
+         * Sorts survivors in SMEM and certifies exact top_k / top_p nucleus invariance,
+         * eliminating 6-8 global radix passes + final global Gumbel-max pass!
+         * Falls through cleanly to Fast Path 3 if nc > 2048 or boundary certification fails. */
+        if (threadIdx.x == 0u) {
+            smem.ncand         = 0u;
+            smem.bcast_cert_ok = 0u;
+        }
+        __syncthreads();
+
+        const float thr_screen = sparkles::screen_bound::full_logit_screen_threshold(
+            out.max_logit, sp.temperature, use_topp, sp.top_p, out.use_topk, sp.top_k, V);
+
+        float local_z_omit = 0.0f;
+        for_each_adj_logit(row, seen_mask, V, use_presence, sp.presence_penalty,
+            [&](uint32_t i, float lv) {
+                if (lv >= thr_screen) {
+                    const uint32_t pos = atomicAdd(&smem.ncand, 1u);
+                    if (pos < M5_SAMPLER_MAX_CAND) {
+                        smem.u.cand.v[pos] = lv;
+                        smem.u.cand.i[pos] = (int32_t)i;
+                    }
+                } else if (use_topp) {
+                    local_z_omit += __expf((lv - out.max_logit) * out.inv_t);
+                }
+            });
+
+        const float z_omit = use_topp ? block_sum_f32(local_z_omit, smem.val) : 0.0f;
+        __syncthreads();
+
+        const uint32_t nc = smem.ncand;
+        if (nc > 0u && nc <= M5_SAMPLER_MAX_CAND) {
+            m5_sampler_bitonic_sort(smem, nc, V);
+
+            if (threadIdx.x == 0u) {
+                const auto cert = sparkles::screen_bound::certify_full_logit_sorted(
+                    smem.u.cand.v, smem.u.cand.i, nc, V,
+                    out.max_logit, out.inv_t, thr_screen, z_omit,
+                    out.use_topk, sp.top_k, use_topp, sp.top_p);
+                smem.bcast_cert_ok = cert.certified ? 1u : 0u;
+                smem.bcast_thr_k   = cert.thr_k;
+                smem.bcast_tie_idx = cert.tie_max_idx;
+                smem.bcast_thr_p   = cert.thr_p;
+                smem.n_final       = cert.n_final;
+            }
+            __syncthreads();
+            if (smem.bcast_cert_ok != 0u) {
+                out.thr_k        = smem.bcast_thr_k;
+                out.tie_max_idx  = smem.bcast_tie_idx;
+                out.thr_p        = smem.bcast_thr_p;
+                out.cand_ready   = true;
+                out.n_cand_final = smem.n_final;
+                return;
+            }
         }
         __syncthreads();
     }

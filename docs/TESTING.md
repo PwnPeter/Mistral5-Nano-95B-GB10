@@ -19,8 +19,6 @@ make test-cpu
 - `tools/svec_lab/test_svec_lab.py`: Activation steering spec parsing, synthesis math, and `.svec` binary serialization.
 - `tools/eval_suite.py --self-test`: Evaluation prompt formatting, grading, architecture detection (`qwen4`, `inkling2`, `m5`, `glimmer`), and McNemar comparison math.
 - `tests/test_logprob_vectors.py --self-test`: Compact logprob vector parser, comparator, and tolerance checks across `qwen4`, `inkling2`, `m5`, and `glimmer`.
-- `.agents/skills/sparkles-model-bootstrap/scripts/bootstrap_model.py --self-test`: Model bootstrap generator checks.
-- `make test-opencode-stress-selftest`: OpenCode stress driver and Rex orchestration self-tests.
 
 Run the tokenizer parity suite whenever you touch `qwen4_bpe.{h,cpp}`, `inkling2_tokenizer.{h,cpp}`, `m5_tokenizer.{h,cpp}`, `glimmer_tokenizer.{h,cpp}`, or `src/sparkles_jinja.h`:
 

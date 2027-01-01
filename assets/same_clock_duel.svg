@@ -3,7 +3,7 @@
   <rect x="0.5" y="0.5" width="879" height="315" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
   <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
     <text x="28" y="34" font-size="15.5" font-weight="600" fill="#f0f6fc">Same-Clock 2.0 GHz Head-to-Head vs SmallTide v0.4.4</text>
-    <text x="28" y="54" font-size="12" fill="#8b949e">Live measured on 1&#215; DGX Spark GB10 (1,989 MHz cap) with identical weights &#183; 6/6 EXACT_512 PASS</text>
+    <text x="28" y="54" font-size="12" fill="#8b949e">Live measured on 1&#215; DGX Spark GB10 (1,989 MHz cap) with identical weights &#183; 12/12 EXACT_512 PASS</text>
 
     <rect x="28" y="68" width="10" height="10" rx="2" fill="#3fb950"/>
     <text x="44" y="77" font-size="11.5" fill="#c9d1d9">This Engine (Official FP8)</text>
@@ -26,16 +26,16 @@
       <text x="166" y="242" fill="#8b949e">SmallTide v0.4.4 BF16</text>
     </g>
 
-    <!-- 6776/7000*154=149.1, 3171/7000*154=69.8, 5470/7000*154=120.3, 2848/7000*154=62.7 -->
-    <rect x="176" y="124" width="149.1" height="20" rx="4" fill="#3fb950"/>
+    <!-- 6785/7000*154=149.3, 3171/7000*154=69.8, 5480/7000*154=120.6, 2848/7000*154=62.7 -->
+    <rect x="176" y="124" width="149.3" height="20" rx="4" fill="#3fb950"/>
     <rect x="176" y="154" width="69.8" height="20" rx="4" fill="#6e7681"/>
-    <rect x="176" y="198" width="120.3" height="20" rx="4" fill="#58a6ff"/>
+    <rect x="176" y="198" width="120.6" height="20" rx="4" fill="#58a6ff"/>
     <rect x="176" y="228" width="62.7" height="20" rx="4" fill="#6e7681"/>
 
     <g font-size="12" font-weight="500">
-      <text x="333" y="138" fill="#f0f6fc"><tspan font-weight="700">6,776</tspan><tspan dx="6" fill="#3fb950">2.14&#215;</tspan></text>
+      <text x="333" y="138" fill="#f0f6fc"><tspan font-weight="700">6,785</tspan><tspan dx="6" fill="#3fb950">2.14&#215;</tspan></text>
       <text x="254" y="168" fill="#8b949e">3,171</text>
-      <text x="304" y="212" fill="#f0f6fc"><tspan font-weight="700">5,470</tspan><tspan dx="6" fill="#58a6ff">1.92&#215;</tspan></text>
+      <text x="305" y="212" fill="#f0f6fc"><tspan font-weight="700">5,480</tspan><tspan dx="6" fill="#58a6ff">1.92&#215;</tspan></text>
       <text x="247" y="242" fill="#8b949e">2,848</text>
     </g>
 
@@ -57,16 +57,16 @@
       <text x="594" y="242" fill="#8b949e">SmallTide v0.4.4 BF16</text>
     </g>
 
-    <!-- 248.2/260*154=147.0, 213.1/260*154=126.2, 215.4/260*154=127.6, 180.2/260*154=106.7 -->
-    <rect x="604" y="124" width="147.0" height="20" rx="4" fill="#3fb950"/>
+    <!-- 254.4/260*154=150.7, 213.1/260*154=126.2, 217.6/260*154=128.9, 180.2/260*154=106.7 -->
+    <rect x="604" y="124" width="150.7" height="20" rx="4" fill="#3fb950"/>
     <rect x="604" y="154" width="126.2" height="20" rx="4" fill="#6e7681"/>
-    <rect x="604" y="198" width="127.6" height="20" rx="4" fill="#58a6ff"/>
+    <rect x="604" y="198" width="128.9" height="20" rx="4" fill="#58a6ff"/>
     <rect x="604" y="228" width="106.7" height="20" rx="4" fill="#6e7681"/>
 
     <g font-size="12" font-weight="500">
-      <text x="759" y="138" fill="#f0f6fc"><tspan font-weight="700">248.2</tspan><tspan dx="6" fill="#3fb950">+16.5%</tspan></text>
+      <text x="763" y="138" fill="#f0f6fc"><tspan font-weight="700">254.4</tspan><tspan dx="6" fill="#3fb950">+19.4%</tspan></text>
       <text x="738" y="168" fill="#8b949e">213.1</text>
-      <text x="740" y="212" fill="#f0f6fc"><tspan font-weight="700">215.4</tspan><tspan dx="6" fill="#58a6ff">+19.5%</tspan></text>
+      <text x="741" y="212" fill="#f0f6fc"><tspan font-weight="700">217.6</tspan><tspan dx="6" fill="#58a6ff">+20.8%</tspan></text>
       <text x="719" y="242" fill="#8b949e">180.2</text>
     </g>
 
@@ -76,6 +76,6 @@
       <text x="758" y="276">260</text>
     </g>
 
-    <text x="28" y="300" font-size="11" fill="#6e7681">Pixtral Vision: 0.53 s vs 1.27 s (FP8, 2.40&#215;) &#183; 0.57 s vs 1.36 s (BF16, 2.39&#215;) &#183; Zero-Latency Hybrid MTP &#8596; DFlash-2</text>
+    <text x="28" y="300" font-size="11" fill="#6e7681">Pixtral Vision: 0.52 s vs 1.27 s (FP8, 2.44&#215;) &#183; 0.56 s vs 1.36 s (BF16, 2.43&#215;) &#183; Hybrid MTP &#8596; DFlash-2 / CopySuffix</text>
   </g>
 </svg>

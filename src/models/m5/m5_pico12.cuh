@@ -932,16 +932,33 @@ bool m5_pico12_plan(const M5LinearWeight& W, void* scratch, M5Pico12Plan& plan, 
     return m5_pico12_make_plan(ops, W.rows, W.cols, plan);
 }
 
+bool m5_pico12_pack_async(const M5LinearWeight& W, const M5Pico12Plan& plan, M5Pico12ExpMap* d_map_slot, void* mem,
+                          M5Pico12Weight& out, cudaStream_t stream)
+{
+    if (!d_map_slot || !mem || !W.data) return false;
+    out = m5_pico12_bind(mem, plan, W.rows, W.cols, W.data);
+    if (cudaMemcpyAsync(d_map_slot, plan.map, sizeof(plan.map), cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        return false;
+    }
+    if (!plan.row_pal.empty() &&
+        cudaMemcpyAsync(out.row_pal, plan.row_pal.data(), plan.row_pal.size() * sizeof(uint32_t),
+                        cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        return false;
+    }
+    if (!plan.tile_off.empty() &&
+        cudaMemcpyAsync(out.tile_off, plan.tile_off.data(), plan.tile_off.size() * sizeof(uint32_t),
+                        cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        return false;
+    }
+    k_m5_bf16_pico12_pack<<<W.rows / 16u, 256u, 0, stream>>>(static_cast<const uint16_t*>(W.data), d_map_slot, out);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool m5_pico12_pack(const M5LinearWeight& W, const M5Pico12Plan& plan, void* scratch, void* mem, M5Pico12Weight& out,
                     cudaStream_t stream)
 {
     M5Pico12GpuOps ops(W, scratch, stream);
-    out = m5_pico12_bind(mem, plan, W.rows, W.cols, W.data);
-    if (!ops.put(ops.d_map, plan.map, sizeof(plan.map)) ||
-        !ops.put(out.row_pal, plan.row_pal.data(), plan.row_pal.size() * sizeof(uint32_t)) ||
-        !ops.put(out.tile_off, plan.tile_off.data(), plan.tile_off.size() * sizeof(uint32_t))) return false;
-    k_m5_bf16_pico12_pack<<<W.rows / 16u, 256u, 0, stream>>>(ops.w, ops.d_map, out);
-    return ops.sync();
+    return m5_pico12_pack_async(W, plan, ops.d_map, mem, out, stream) && ops.sync();
 }
 
 } /* namespace m5 */

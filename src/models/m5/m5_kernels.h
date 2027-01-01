@@ -43,6 +43,7 @@ constexpr uint32_t M5_WHT16_DEFAULT_SEED = 0x9E3779B9u;
 
 struct M5Pico12Weight; /* m5_pico12.cuh */
 struct M5Pico12Plan;
+struct M5Pico12ExpMap;
 
 /* Descriptor for a linear projection matrix supporting BF16, MXFP8, MXFP4, NVFP4, or FP8 (tensor/channel/block-128). */
 struct M5LinearWeight {
@@ -307,8 +308,11 @@ void launch_linear_bf16_relu2(
 
 /* Lossless 12-bit packing of a BF16 matrix (pico12 v2, m5_pico12.cuh). plan() measures W and returns false when it
  * should stay raw; pack() then fills `mem` (plan.bytes bytes, owned by the caller) and describes it in `out`.
- * `scratch` is device memory of m5_pico12_scratch_bytes(W.rows) bytes. Both return with the stream idle. */
+ * `scratch` is device memory of m5_pico12_scratch_bytes(W.rows) bytes. pack_async() enqueues the H2D uploads and
+ * pack kernel using a caller-owned 2-entry `d_map_slot` without syncing so multiple matrices pack in one batch. */
 bool m5_pico12_plan(const M5LinearWeight& W, void* scratch, M5Pico12Plan& plan, cudaStream_t stream);
+bool m5_pico12_pack_async(const M5LinearWeight& W, const M5Pico12Plan& plan, M5Pico12ExpMap* d_map_slot, void* mem,
+                          M5Pico12Weight& out, cudaStream_t stream);
 bool m5_pico12_pack(const M5LinearWeight& W, const M5Pico12Plan& plan, void* scratch, void* mem, M5Pico12Weight& out,
                     cudaStream_t stream);
 

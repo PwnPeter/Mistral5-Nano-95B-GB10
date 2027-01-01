@@ -49,3 +49,6 @@ bench/baselines/*.jsonl
 /result
 /result-*
 /.direnv/
+
+# Local agent tooling & skills (never track in public repo)
+.agents/

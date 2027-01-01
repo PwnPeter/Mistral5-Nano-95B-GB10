@@ -1325,20 +1325,81 @@ void m5_pack_bf16_pico12(M5Engine* eng) {
     if (cudaMalloc(&scratch, m5_pico12_scratch_bytes(max_rows)) != cudaSuccess) scratch = nullptr;
     size_t   raw_bytes = 0u, packed_bytes = 0u, outliers = 0u;
     uint32_t two_pal = 0u, max_tile = 0u;
-    for (M5LinearWeight* W : todo) {
-        (void)cudaGetLastError(); /* an earlier failure must not be blamed on this matrix */
-        M5Pico12Plan plan;
-        if (!scratch || !m5_pico12_plan(*W, scratch, plan, eng->stream)) continue;
-        uint8_t* mem = eng->alloc_gpu<uint8_t>(plan.bytes);
-        auto     P   = std::make_unique<M5Pico12Weight>();
-        if (!mem || !m5_pico12_pack(*W, plan, scratch, mem, *P, eng->stream)) continue;
-        W->pico12 = P.get();
-        eng->pico12.push_back(std::move(P));
-        raw_bytes    += (size_t)W->rows * W->cols * sizeof(__nv_bfloat16);
-        packed_bytes += plan.bytes;
-        outliers     += plan.n_outliers;
-        two_pal      += plan.two_pal ? 1u : 0u;
-        max_tile      = std::max(max_tile, plan.max_tile);
+
+    /* Pass 1: Plan every eligible projection using shared scratch, accumulating a single 256B-aligned slab. */
+    struct PlannedMatrix {
+        M5LinearWeight* W        = nullptr;
+        M5Pico12Plan    plan{};
+        size_t          slab_off = 0u;
+    };
+    auto align256 = [](size_t n) -> size_t { return (n + 255u) & ~size_t(255u); };
+    std::vector<PlannedMatrix> planned;
+    planned.reserve(todo.size());
+    size_t total_slab_bytes = 0u;
+    if (scratch) {
+        for (M5LinearWeight* W : todo) {
+            (void)cudaGetLastError(); /* an earlier failure must not be blamed on this matrix */
+            M5Pico12Plan plan;
+            if (!m5_pico12_plan(*W, scratch, plan, eng->stream)) continue;
+            const size_t off = total_slab_bytes;
+            total_slab_bytes += align256(plan.bytes);
+            planned.push_back(PlannedMatrix{W, std::move(plan), off});
+        }
+    }
+
+    /* Pass 2: Allocate one contiguous GPU slab + per-matrix map staging and pack all matrices in one async batch
+     * (1 cudaMalloc + 1 cudaStreamSynchronize instead of N separate synchronous malloc/sync stalls).
+     * Under tight VRAM where one contiguous slab fails, fall back gracefully to per-matrix allocation. */
+    if (!planned.empty()) {
+        uint8_t* slab = eng->alloc_gpu<uint8_t>(total_slab_bytes);
+        M5Pico12ExpMap* d_maps = nullptr;
+        const bool batched_ok = slab &&
+            (cudaMalloc(&d_maps, planned.size() * 2u * sizeof(M5Pico12ExpMap)) == cudaSuccess);
+        if (batched_ok) {
+            std::vector<std::unique_ptr<M5Pico12Weight>> staged;
+            staged.reserve(planned.size());
+            bool all_queued = true;
+            for (size_t i = 0u; i < planned.size(); ++i) {
+                const PlannedMatrix& pm = planned[i];
+                auto P = std::make_unique<M5Pico12Weight>();
+                if (!m5_pico12_pack_async(*pm.W, pm.plan, d_maps + 2u * i, slab + pm.slab_off, *P, eng->stream)) {
+                    all_queued = false;
+                    break;
+                }
+                staged.push_back(std::move(P));
+            }
+            const cudaError_t sync_err = cudaStreamSynchronize(eng->stream);
+            const bool synced = all_queued &&
+                (sync_err == cudaSuccess) &&
+                (cudaGetLastError() == cudaSuccess);
+            if (synced) {
+                for (size_t i = 0u; i < planned.size(); ++i) {
+                    const PlannedMatrix& pm = planned[i];
+                    pm.W->pico12 = staged[i].get();
+                    eng->pico12.push_back(std::move(staged[i]));
+                    raw_bytes    += (size_t)pm.W->rows * pm.W->cols * sizeof(__nv_bfloat16);
+                    packed_bytes += pm.plan.bytes;
+                    outliers     += pm.plan.n_outliers;
+                    two_pal      += pm.plan.two_pal ? 1u : 0u;
+                    max_tile      = std::max(max_tile, pm.plan.max_tile);
+                }
+            }
+        } else {
+            for (const PlannedMatrix& pm : planned) {
+                (void)cudaGetLastError();
+                uint8_t* mem = slab ? (slab + pm.slab_off) : eng->alloc_gpu<uint8_t>(pm.plan.bytes);
+                auto     P   = std::make_unique<M5Pico12Weight>();
+                if (!mem || !m5_pico12_pack(*pm.W, pm.plan, scratch, mem, *P, eng->stream)) continue;
+                pm.W->pico12 = P.get();
+                eng->pico12.push_back(std::move(P));
+                raw_bytes    += (size_t)pm.W->rows * pm.W->cols * sizeof(__nv_bfloat16);
+                packed_bytes += pm.plan.bytes;
+                outliers     += pm.plan.n_outliers;
+                two_pal      += pm.plan.two_pal ? 1u : 0u;
+                max_tile      = std::max(max_tile, pm.plan.max_tile);
+            }
+        }
+        if (d_maps) cudaFree(d_maps);
     }
     if (scratch) cudaFree(scratch);
     std::fprintf(stderr,

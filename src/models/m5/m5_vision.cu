@@ -1850,12 +1850,24 @@ static void vis_drop_cached_embeds(M5VisionModule* vis) {
     vis->cache_bytes = 0u;
 }
 
+static bool vis_encode_to_gpu_impl(M5VisionModule* vis,
+                                   const sparkles::ImageSpanPayload& payload,
+                                   void* d_out_bf16,
+                                   uint32_t* out_num_tokens,
+                                   void* cuda_stream_ptr,
+                                   bool cache_result);
+
 /* Encode blank images at boot so the first real one does not pay for cuBLASLt heuristics, lazy kernel loading and the
- * scratch arena. Best effort: a failure leaves the lazy path as it was. */
+ * scratch arena. Warm largest side first (448 -> 224) with one shared output buffer, cache_result=false (skipping
+ * throwaway LRU alloc/free/D2D copies), and a single final stream sync so cold boot overhead stays minimal while
+ * keeping both 224x224 and 448x448 cuBLASLt plans warmed. Best effort: a failure leaves the lazy path as it was. */
 static void vis_warm_up(M5VisionModule* vis) {
     cudaStream_t st = nullptr;
     if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) return;
-    for (const uint32_t side : {224u, 448u}) {
+
+    std::vector<std::shared_ptr<M5PreprocessedImage>> preps;
+    uint32_t max_img_tokens = 0u;
+    for (const uint32_t side : {448u, 224u}) {
         auto prep = std::make_shared<M5PreprocessedImage>();
         prep->resized_w    = prep->resized_h = side;
         prep->patch_grid_h = prep->patch_grid_w = side / vis->patch_size;
@@ -1863,18 +1875,21 @@ static void vis_warm_up(M5VisionModule* vis) {
         prep->num_img_tokens = (prep->patch_grid_h / vis->spatial_merge) * (prep->patch_grid_w / vis->spatial_merge);
         prep->content_hash   = side;
         prep->patches_f32.assign((size_t)prep->patch_grid_h * prep->patch_grid_w * vis->patch_dim, 0.0f);
-
-        sparkles::ImageSpanPayload payload;
-        payload.backend_data = prep;
-        void* d_out = nullptr;
-        if (cudaMalloc(&d_out, (size_t)prep->num_img_tokens * vis->text_H * sizeof(__nv_bfloat16)) != cudaSuccess) break;
-        const bool ok = m5_vision_encode_to_gpu(vis, payload, d_out, nullptr, st) &&
-                        cudaStreamSynchronize(st) == cudaSuccess;
-        cudaFree(d_out);
-        if (!ok) break;
+        max_img_tokens = std::max(max_img_tokens, prep->num_img_tokens);
+        preps.push_back(std::move(prep));
     }
-    cudaStreamSynchronize(st);
-    vis_drop_cached_embeds(vis);
+    if (max_img_tokens > 0u) {
+        void* d_out = nullptr;
+        if (cudaMalloc(&d_out, (size_t)max_img_tokens * vis->text_H * sizeof(__nv_bfloat16)) == cudaSuccess) {
+            for (const auto& prep : preps) {
+                sparkles::ImageSpanPayload payload;
+                payload.backend_data = prep;
+                if (!vis_encode_to_gpu_impl(vis, payload, d_out, nullptr, st, /*cache_result=*/false)) break;
+            }
+            cudaStreamSynchronize(st);
+            cudaFree(d_out);
+        }
+    }
     vis->last_encode_ms = 0.0;
     cudaStreamDestroy(st);
 }
@@ -2070,11 +2085,12 @@ double m5_vision_gpu_allocated_gb(const M5VisionModule* vis) {
     return (double)total / (1024.0 * 1024.0 * 1024.0);
 }
 
-bool m5_vision_encode_to_gpu(M5VisionModule* vis,
-                             const sparkles::ImageSpanPayload& payload,
-                             void* d_out_bf16,
-                             uint32_t* out_num_tokens,
-                             void* cuda_stream_ptr) {
+static bool vis_encode_to_gpu_impl(M5VisionModule* vis,
+                                   const sparkles::ImageSpanPayload& payload,
+                                   void* d_out_bf16,
+                                   uint32_t* out_num_tokens,
+                                   void* cuda_stream_ptr,
+                                   bool cache_result) {
     if (!vis || !vis->ready || !d_out_bf16 || !payload.backend_data) return false;
     const auto* prep = static_cast<const M5PreprocessedImage*>(payload.backend_data.get());
     if (!prep || prep->patches_f32.empty()) return false;
@@ -2083,19 +2099,21 @@ bool m5_vision_encode_to_gpu(M5VisionModule* vis,
     const uint32_t n_merged = prep->num_img_tokens;
 
     /* 1. LRU GPU Cache lookup */
-    auto it = vis->lru_map.find(prep->content_hash);
-    if (it != vis->lru_map.end()) {
-        vis->lru_list.splice(vis->lru_list.begin(), vis->lru_list, it->second);
-        cudaMemcpyAsync(d_out_bf16, it->second->d_embeds,
-                        (size_t)it->second->num_tokens * vis->text_H * sizeof(__nv_bfloat16),
-                        cudaMemcpyDeviceToDevice, st);
-        if (out_num_tokens) *out_num_tokens = it->second->num_tokens;
-        vis->last_encode_ms = 0.0;
-        if (vis->profile_enabled) {
-            std::fprintf(stderr, "[m5_vision] encode %ux%u (%u tokens): 0.00 ms (cache=HIT)\n",
-                         prep->resized_w, prep->resized_h, it->second->num_tokens);
+    if (cache_result) {
+        auto it = vis->lru_map.find(prep->content_hash);
+        if (it != vis->lru_map.end()) {
+            vis->lru_list.splice(vis->lru_list.begin(), vis->lru_list, it->second);
+            cudaMemcpyAsync(d_out_bf16, it->second->d_embeds,
+                            (size_t)it->second->num_tokens * vis->text_H * sizeof(__nv_bfloat16),
+                            cudaMemcpyDeviceToDevice, st);
+            if (out_num_tokens) *out_num_tokens = it->second->num_tokens;
+            vis->last_encode_ms = 0.0;
+            if (vis->profile_enabled) {
+                std::fprintf(stderr, "[m5_vision] encode %ux%u (%u tokens): 0.00 ms (cache=HIT)\n",
+                             prep->resized_w, prep->resized_h, it->second->num_tokens);
+            }
+            return true;
         }
-        return true;
     }
 
     /* 2. Ensure persistent reusable GPU scratch arena (0 per-image cudaMalloc/cudaFree) */
@@ -2209,25 +2227,35 @@ bool m5_vision_encode_to_gpu(M5VisionModule* vis,
     }
 
     /* 6. Insert into LRU GPU Cache */
-    const size_t embed_bytes = (size_t)n_merged * vis->text_H * sizeof(__nv_bfloat16);
-    __nv_bfloat16* d_cached = nullptr;
-    if (cudaMalloc(&d_cached, embed_bytes) == cudaSuccess) {
-        cudaMemcpyAsync(d_cached, d_out_bf16, embed_bytes, cudaMemcpyDeviceToDevice, st);
-        if (vis->lru_list.size() >= M5VisionModule::kMaxCacheEntries) {
-            const auto& victim = vis->lru_list.back();
-            vis->lru_map.erase(victim.hash);
-            if (victim.d_embeds) {
-                cudaStreamSynchronize(st);
-                cudaFree(victim.d_embeds);
-                vis->cache_bytes -= victim.nbytes;
+    if (cache_result) {
+        const size_t embed_bytes = (size_t)n_merged * vis->text_H * sizeof(__nv_bfloat16);
+        __nv_bfloat16* d_cached = nullptr;
+        if (cudaMalloc(&d_cached, embed_bytes) == cudaSuccess) {
+            cudaMemcpyAsync(d_cached, d_out_bf16, embed_bytes, cudaMemcpyDeviceToDevice, st);
+            if (vis->lru_list.size() >= M5VisionModule::kMaxCacheEntries) {
+                const auto& victim = vis->lru_list.back();
+                vis->lru_map.erase(victim.hash);
+                if (victim.d_embeds) {
+                    cudaStreamSynchronize(st);
+                    cudaFree(victim.d_embeds);
+                    vis->cache_bytes -= victim.nbytes;
+                }
+                vis->lru_list.pop_back();
             }
-            vis->lru_list.pop_back();
+            vis->lru_list.push_front(VisionCacheEntry{prep->content_hash, n_merged, embed_bytes, d_cached});
+            vis->lru_map[prep->content_hash] = vis->lru_list.begin();
+            vis->cache_bytes += embed_bytes;
         }
-        vis->lru_list.push_front(VisionCacheEntry{prep->content_hash, n_merged, embed_bytes, d_cached});
-        vis->lru_map[prep->content_hash] = vis->lru_list.begin();
-        vis->cache_bytes += embed_bytes;
     }
 
     if (out_num_tokens) *out_num_tokens = n_merged;
     return true;
+}
+
+bool m5_vision_encode_to_gpu(M5VisionModule* vis,
+                             const sparkles::ImageSpanPayload& payload,
+                             void* d_out_bf16,
+                             uint32_t* out_num_tokens,
+                             void* cuda_stream_ptr) {
+    return vis_encode_to_gpu_impl(vis, payload, d_out_bf16, out_num_tokens, cuda_stream_ptr, /*cache_result=*/true);
 }

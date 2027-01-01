@@ -17,6 +17,7 @@
 
 #ifndef M5_CONSENSUS_SUFFIX_HOST_ONLY
 #include "m5_config.h"
+#include "m5_graph_lru.h"
 #include "m5_kernels.h"
 #include "m5_mtp.h"
 #include "m5_pico12.cuh"
@@ -396,7 +397,24 @@ public:
         next_pos_   = 0u;
         last_tok_   = -1;
         has_repeat_ = false;
+        ++request_epoch_;
+        if (request_epoch_ == 0ull) request_epoch_ = 1ull;
         if (!head3_.empty()) bump_gen();
+    }
+
+    void truncate_to(uint32_t pos) noexcept {
+        if (pos >= next_pos_) return;
+        if (hist_.empty() || static_cast<int>(pos) <= origin_pos_) {
+            reset();
+            return;
+        }
+        const size_t new_len = static_cast<size_t>(static_cast<int>(pos) - origin_pos_);
+        if (new_len < hist_.size()) {
+            hist_.resize(new_len);
+            rebuild_index();
+        }
+        next_pos_ = pos;
+        last_tok_ = hist_.empty() ? -1 : hist_.back();
     }
 
     void append(int start_pos, const int32_t* tokens, size_t n) {
@@ -453,8 +471,34 @@ public:
 
     void observe_span(uint32_t start_pos, const int32_t* tokens, uint32_t n) {
         if (n == 0u || tokens == nullptr) return;
+        /* 0-sync stale-slot guard: verify boundary/mid tokens whenever a span overlaps
+         * existing history so recycled slots (start_pos == 0) or rollbacks never leak stale tokens. */
+        if (start_pos < next_pos_ && !hist_.empty()) {
+            const uint32_t ov = std::min(n, next_pos_ - start_pos);
+            bool overlap_ok = (static_cast<int>(start_pos) >= origin_pos_);
+            if (overlap_ok) {
+                const size_t rel0 = static_cast<size_t>(static_cast<int>(start_pos) - origin_pos_);
+                if (rel0 + ov > hist_.size()) {
+                    overlap_ok = false;
+                } else {
+                    const size_t mid = ov >> 1;
+                    overlap_ok = (hist_[rel0] == tokens[0]) &&
+                                 (hist_[rel0 + mid] == tokens[mid]) &&
+                                 (hist_[rel0 + ov - 1u] == tokens[ov - 1u]);
+                }
+            }
+            if (!overlap_ok) {
+                if (start_pos == 0u) {
+                    reset();
+                } else {
+                    truncate_to(start_pos);
+                }
+                append(static_cast<int>(start_pos), tokens, static_cast<size_t>(n));
+                return;
+            }
+        }
         if (start_pos + n <= next_pos_) {
-            /* Already observed up to next_pos_; suppress duplicate append/rebuild! */
+            /* Verified identical prefix already observed up to next_pos_; suppress duplicate rebuild. */
             return;
         }
         if (start_pos < next_pos_) {
@@ -682,8 +726,11 @@ public:
         return out;
     }
 
-    size_t size() const noexcept { return hist_.size(); }
-    bool   has_repeat() const noexcept { return has_repeat_; }
+    size_t   size() const noexcept { return hist_.size(); }
+    bool     has_repeat() const noexcept { return has_repeat_; }
+    uint64_t epoch() const noexcept { return request_epoch_; }
+    uint32_t next_pos() const noexcept { return next_pos_; }
+    int32_t  last_tok() const noexcept { return last_tok_; }
 
 private:
     struct ParsedNum {
@@ -1115,9 +1162,10 @@ private:
         for (int i = 0; i < n; ++i) index_pos(i);
     }
 
-    int                   cap_tokens_ = DEFAULT_CAP;
-    int                   origin_pos_ = 0;
-    uint32_t              next_pos_   = 0u;
+    int                   cap_tokens_    = DEFAULT_CAP;
+    int                   origin_pos_    = 0;
+    uint32_t              next_pos_      = 0u;
+    uint64_t              request_epoch_ = 1ull;
     int32_t               last_tok_   = -1;
     uint16_t              gen_        = 1u;
     bool                  has_repeat_ = false;
@@ -1269,6 +1317,7 @@ struct M5DecodeGraphCache {
     cudaEvent_t       ev_fork        = nullptr;
     cudaEvent_t       ev_join        = nullptr;
     bool              in_warmup      = false;
+    sparkles::m5::M5GraphLru graph_lru{};
 
     /* Persistent pinned host staging buffers for zero-alloc H2D / D2H step metadata */
     uint32_t          pinned_cap     = 0u;
@@ -1291,6 +1340,7 @@ struct M5DecodeGraphCache {
     M5DecodeGraphCache& operator=(const M5DecodeGraphCache&) = delete;
 
     void invalidate_graphs() {
+        graph_lru.clear();
         for (int m = 0; m < 2; ++m) {
             for (uint32_t b = 0u; b <= MAX_GRAPH_B; ++b) {
                 if (decode[m][b].exec)     { cudaGraphExecDestroy(decode[m][b].exec);     decode[m][b].exec     = nullptr; }
@@ -1609,6 +1659,7 @@ struct M5Engine {
     bool                  active_serving_slots_hinted = false;
     M5DecodeGraphCache    decode_graphs{};
     std::atomic<uint64_t> lazy_graph_captures{0ull};
+    std::atomic<uint64_t> graph_evictions{0ull};
 
     /* Wave 22A: Pre-warmed Prefill Chunk CUDA Graphs, Pinned Token Ring & Immutable W_sf_T Owner Guard */
     struct M5PrefillBreak {

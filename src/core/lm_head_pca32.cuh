@@ -39,6 +39,7 @@
 
 #include "core/sm121_primitives.cuh"
 #include "core/lm_head_q2.cuh"
+#include "core/screen_bound.h"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -67,7 +68,7 @@ static constexpr uint32_t kDefaultMaxV     = 262144u;
 static constexpr uint32_t kDefaultMaxH     = 8192u;
 static constexpr uint32_t kMinAlign        = 256u;
 static constexpr uint32_t kSamplerThreads  = 512u;
-static constexpr uint32_t kSamplerMaxCand  = 1024u;
+static constexpr uint32_t kSamplerMaxCand  = 2048u;
 static constexpr uint32_t kExactTopKMax    = 64u;
 static constexpr uint32_t kTopKSeedCount   = 64u;
 
@@ -94,10 +95,11 @@ inline bool can_use_exact_stoch_screen(
 }
 
 /* Extended exact gate supporting min_p > 0, exact top_k <= 64 (min_p == 0, any top_p), AND
- * exact top_p-only (min_p == 0, top_k == 0, 0 < top_p < 1) via Cauchy-Schwarz pruned-mass certification.
+ * exact top_p / top_k + top_p (min_p == 0, 0 < top_p < 1, any top_k != 1) via ScreenBound
+ * Cauchy-Schwarz pruned-mass certification.
  * 100% mathematically lossless (0.000000 KL): every survivor is rescored at full exact precision,
- * and top_p-only rows certify exact nucleus boundary invariance against pruned_mass_ub (falling back
- * cleanly to full exact lm_head if violated or if survivors overflow). */
+ * and ScreenBound rows certify exact nucleus boundary invariance against pruned_mass_ub (falling
+ * back cleanly to full exact lm_head if violated or if survivors overflow). */
 inline bool can_use_exact_stoch_or_topk_screen(
     float temperature,
     float min_p,
@@ -110,6 +112,9 @@ inline bool can_use_exact_stoch_or_topk_screen(
 {
     const bool minp_ok = (min_p > 0.0f) && (top_k != 1u);
     const bool topk_ok = (min_p == 0.0f) && (top_k >= 1u) && (top_k <= kExactTopKMax);
+    /* Keep AffQ4 Branch 1B strictly on top_p-only (top_k == 0): top_k > 64 + top_p at high
+     * temperature overflows 4-bit screening and falls back to full lm_head; routing it directly
+     * through full-vocab ScreenBound Fast Path 2B avoids the double-scan penalty. */
     const bool topp_ok = (min_p == 0.0f) && (top_k == 0u) && (top_p > 0.0f) && (top_p < 1.0f);
     return (temperature > 0.0f) && (minp_ok || topk_ok || topp_ok) &&
            !need_logprobs && !echo && !has_logit_bias && !has_penalties;
@@ -124,6 +129,15 @@ struct alignas(16) StochSampleParams {
     uint64_t seed        = 0ull;
     uint64_t counter     = 0ull;
 };
+
+/* Branch 1B selector: ScreenBound single-warp seed + exact pruned-mass nucleus certification
+ * for top_p-only (min_p == 0, 0 < top_p < 1, top_k == 0). */
+__host__ __device__ __forceinline__ bool is_screen_bound_topp_mode(const StochSampleParams& sp) {
+    return (sp.min_p == 0.0f) &&
+           (sp.top_p > 0.0f) && (sp.top_p < 1.0f) &&
+           (sp.temperature > 0.0f) &&
+           (sp.top_k == 0u);
+}
 
 /* Packed Block-64 Affine 4-Bit Screening Table + Certified Per-Row L2 Residual Norm.
  *
@@ -1373,7 +1387,7 @@ __global__ void __launch_bounds__(256) k_q4_topk_seed_ctas(
 
     const StochSampleParams sp = d_params[t];
     if (sp.min_p > 0.0f) return; /* min_p > 0 handled exclusively by k_q4_eval_seed_lb_ext */
-    if (sp.top_k == 0u && sp.top_p > 0.0f && sp.top_p < 1.0f) return; /* top_p-only handled by k_q4_eval_seed_lb_ext */
+    if (is_screen_bound_topp_mode(sp)) return; /* ScreenBound top_p / top_k>64+top_p handled by Branch 1B */
     if (fallback_flags[t] != 0u) return;
 
     const uint32_t tid = threadIdx.x;
@@ -1593,11 +1607,11 @@ __global__ void __launch_bounds__(256) k_q4_eval_seed_lb_ext(
         return;
     }
 
-    /* Branch 1B: top_p-only (min_p == 0 && top_k == 0 && 0 < top_p < 1) — single seed warp!
-     * Sets certified threshold tau = z_seed + T * ln((1 - top_p) / min(V, 8192)) - 1e-3f.
+    /* Branch 1B: ScreenBound top_p-only (min_p == 0 && 0 < top_p < 1 && top_k == 0) — single seed warp!
+     * Sets certified threshold tau = z_seed + T * ln((1 - top_p) / v_cap) - 1e-3f.
      * Stage 1C tracks exact pruned_mass_ub = sum_{UB(v) < tau} exp((UB(v) - z_seed) / T), and
      * Stage 2B strictly certifies exact nucleus boundary invariance (falling back if violated). */
-    if (sp.top_k == 0u && sp.top_p > 0.0f && sp.top_p < 1.0f) {
+    if (sp.top_p > 0.0f && sp.top_p < 1.0f && sp.top_k == 0u) {
         if (warp != 0u) return;
         if (!(sp.temperature > 0.0f)) {
             if (lane == 0u) {
@@ -1633,10 +1647,9 @@ __global__ void __launch_bounds__(256) k_q4_eval_seed_lb_ext(
                 tau_out[t]  = -FLT_MAX;
                 fallback_flags[t] |= kFlagNonFiniteOrEmpty;
             } else {
-                const float tail_mass = fmaxf(1.0f - sp.top_p, 1e-7f);
-                const float v_div     = (w.V < 8192u) ? (float)w.V : 8192.0f;
                 z_max_lb[t] = z_seed;
-                tau_out[t]  = z_seed + sp.temperature * logf(tail_mass / v_div) - 1e-3f;
+                tau_out[t]  = sparkles::screen_bound::q4_branch1b_tau(
+                    z_seed, sp.temperature, sp.top_p, sp.top_k, w.V);
             }
         }
         return;
@@ -1753,8 +1766,7 @@ __global__ void __launch_bounds__(256) k_q4_compact_survivors(
     float inv_t_mass      = 0.0f;
     if (d_params != nullptr && z_max_lb_in != nullptr && pruned_mass_ub != nullptr) {
         const StochSampleParams sp = d_params[t];
-        if (sp.min_p == 0.0f && sp.top_k == 0u &&
-            sp.top_p > 0.0f && sp.top_p < 1.0f && sp.temperature > 0.0f) {
+        if (is_screen_bound_topp_mode(sp)) {
             track_topp_mass = true;
             zlb_t           = z_max_lb_in[t];
             inv_t_mass      = fast_rcp_f32(sp.temperature);
@@ -2088,9 +2100,12 @@ __global__ void __launch_bounds__(kSamplerThreads) k_q4_sample_survivors(
         }
         __syncthreads();
 
-        /* Parallel bitonic sort by (v DESC, i ASC) */
+        /* Parallel zero-spill bitonic sort by (v DESC, i ASC) */
+        #pragma unroll 1
         for (uint32_t k = 2u; k <= np2; k <<= 1) {
+            #pragma unroll 1
             for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+                #pragma unroll 1
                 for (uint32_t idx = tid; idx < np2; idx += blockDim.x) {
                     const uint32_t ixj = idx ^ j;
                     if (ixj > idx) {
@@ -2114,47 +2129,38 @@ __global__ void __launch_bounds__(kSamplerThreads) k_q4_sample_survivors(
             uint32_t n_eff = (use_topk && sp.top_k < nc) ? sp.top_k : nc;
             uint32_t n_fin = n_eff;
             if (use_topp) {
-                float Z = 0.0f;
-                for (uint32_t m = 0u; m < n_eff; ++m) {
-                    Z += __expf((smem.cand_v[m] - max_logit) * inv_t);
-                }
-                const float target = sp.top_p * Z;
-                float acc = 0.0f;
-                uint32_t cut = n_eff - 1u;
-                for (uint32_t m = 0u; m < n_eff; ++m) {
-                    acc += __expf((smem.cand_v[m] - max_logit) * inv_t);
-                    if (acc >= target) { cut = m; break; }
-                }
-                const float acc_at_cut0 = acc;
-                const float thr_p = fminf(smem.cand_v[cut], max_logit);
-                while (cut + 1u < n_eff && smem.cand_v[cut + 1u] >= thr_p) {
-                    ++cut;
-                }
-                n_fin = cut + 1u;
-
-                /* Exact 0-KL certificate for top_p-only (min_p == 0 && top_k == 0):
-                 * Prove that no pruned token (UB < tau) can enter or outrank the nucleus
-                 * AND that Z_pruned <= Z_pruned_ub cannot shift the cutoff past cut0! */
-                if (sp.min_p == 0.0f && sp.top_k == 0u) {
+                if (is_screen_bound_topp_mode(sp)) {
+                    /* Exact 0-KL ScreenBound certificate for top_p-only AND top_k > 64 + top_p:
+                     * Proves no pruned token (UB < tau) can enter/outrank the nucleus AND that
+                     * Z_pruned <= Z_pruned_eff cannot shift the nucleus cutoff! */
                     bool cert_ok = false;
                     if (tau_in != nullptr && pruned_mass_ub_in != nullptr) {
-                        const float tau_b  = tau_in[b];
-                        const float pm_raw = pruned_mass_ub_in[b];
-                        if (isfinite(tau_b) && isfinite(pm_raw) && pm_raw >= 0.0f) {
-                            if (pm_raw == 0.0f) {
-                                cert_ok = true;
-                            } else {
-                                const float z_pruned_ub =
-                                    pm_raw * __expf((z_max_lb[b] - max_logit) * inv_t) * 1.01f + 1e-7f;
-                                cert_ok = isfinite(z_pruned_ub) &&
-                                          (smem.cand_v[cut] >= tau_b) &&
-                                          (acc_at_cut0 >= sp.top_p * (Z + z_pruned_ub) * (1.0f + 1e-5f));
-                            }
-                        }
+                        const auto cert = sparkles::screen_bound::certify_q4_screened_nucleus(
+                            smem.cand_v, nc, use_topk ? sp.top_k : 0u, sp.top_p,
+                            max_logit, inv_t, z_max_lb[b], tau_in[b], pruned_mass_ub_in[b]);
+                        cert_ok = cert.certified;
+                        n_fin   = cert.n_final;
                     }
                     if (!cert_ok) {
                         smem.cert_failed = 1u;
                     }
+                } else {
+                    float Z = 0.0f;
+                    for (uint32_t m = 0u; m < n_eff; ++m) {
+                        Z += __expf((smem.cand_v[m] - max_logit) * inv_t);
+                    }
+                    const float target = sp.top_p * Z;
+                    float acc = 0.0f;
+                    uint32_t cut = n_eff - 1u;
+                    for (uint32_t m = 0u; m < n_eff; ++m) {
+                        acc += __expf((smem.cand_v[m] - max_logit) * inv_t);
+                        if (acc >= target) { cut = m; break; }
+                    }
+                    const float thr_p = fminf(smem.cand_v[cut], max_logit);
+                    while (cut + 1u < n_eff && smem.cand_v[cut + 1u] >= thr_p) {
+                        ++cut;
+                    }
+                    n_fin = cut + 1u;
                 }
             }
             smem.n_final = n_fin;
@@ -2326,9 +2332,7 @@ __global__ void __launch_bounds__(256) k_q4_scatter_exact_logits(
     StochSampleParams sp_t{};
     if (d_params != nullptr) {
         sp_t = d_params[t];
-        need_topp_cert = (sp_t.min_p == 0.0f && sp_t.top_k == 0u &&
-                          sp_t.top_p > 0.0f && sp_t.top_p < 1.0f &&
-                          sp_t.temperature > 0.0f);
+        need_topp_cert = is_screen_bound_topp_mode(sp_t);
     }
 
     if (tid == 0u) {
@@ -2343,11 +2347,11 @@ __global__ void __launch_bounds__(256) k_q4_scatter_exact_logits(
         if (an != 0u || !isfinite(mx) || (mx + 1e-3f < z_max_lb[t])) {
             fb = kFlagNonFiniteOrEmpty;
         } else if (d_params != nullptr) {
-            if (sp_t.min_p == 0.0f && sp_t.top_k >= 1u) {
+            if (need_topp_cert) {
+                if (n_cand > kSamplerMaxCand) fb = kFlagSamplerOverflow;
+            } else if (sp_t.min_p == 0.0f && sp_t.top_k >= 1u) {
                 const uint32_t k_need = (sp_t.top_k < V) ? sp_t.top_k : V;
                 if (n_cand < k_need) fb = kFlagNonFiniteOrEmpty;
-            } else if (need_topp_cert && n_cand > kSamplerMaxCand) {
-                fb = kFlagSamplerOverflow;
             }
         }
         s_fb = fb;
@@ -2355,9 +2359,9 @@ __global__ void __launch_bounds__(256) k_q4_scatter_exact_logits(
     }
     __syncthreads();
 
-    /* Exact 0-KL top_p-only certificate (Mode B: dense logits scatter):
+    /* Exact 0-KL ScreenBound certificate (Mode B: dense logits scatter):
      * Sorts surviving logits in SMEM and certifies both (1) nucleus cutoff >= tau
-     * and (2) Z_pruned <= Z_pruned_ub cannot shift the nucleus cutoff! */
+     * and (2) Z_pruned <= Z_pruned_eff cannot shift the nucleus cutoff! */
     if (need_topp_cert && s_fb == kFlagNone) {
         uint32_t np2 = 1u;
         while (np2 < n_cand) np2 <<= 1;
@@ -2390,37 +2394,12 @@ __global__ void __launch_bounds__(256) k_q4_scatter_exact_logits(
         if (tid == 0u) {
             bool cert_ok = false;
             if (tau_in != nullptr && pruned_mass_ub_in != nullptr) {
-                const float tau_b  = tau_in[t];
-                const float pm_raw = pruned_mass_ub_in[t];
-                if (isfinite(tau_b) && isfinite(pm_raw) && pm_raw >= 0.0f) {
-                    if (pm_raw == 0.0f) {
-                        cert_ok = true;
-                    } else {
-                        const float mx    = s_mx;
-                        const float inv_t = fast_rcp_f32(sp_t.temperature);
-                        float Z = 0.0f;
-                        for (uint32_t m = 0u; m < n_cand; ++m) {
-                            Z += __expf((s_cand_v[m] - mx) * inv_t);
-                        }
-                        const float target = sp_t.top_p * Z;
-                        float acc = 0.0f;
-                        uint32_t cut = n_cand - 1u;
-                        for (uint32_t m = 0u; m < n_cand; ++m) {
-                            acc += __expf((s_cand_v[m] - mx) * inv_t);
-                            if (acc >= target) { cut = m; break; }
-                        }
-                        const float acc_at_cut0 = acc;
-                        const float thr_p = fminf(s_cand_v[cut], mx);
-                        while (cut + 1u < n_cand && s_cand_v[cut + 1u] >= thr_p) {
-                            ++cut;
-                        }
-                        const float z_pruned_ub =
-                            pm_raw * __expf((z_max_lb[t] - mx) * inv_t) * 1.01f + 1e-7f;
-                        cert_ok = isfinite(z_pruned_ub) &&
-                                  (s_cand_v[cut] >= tau_b) &&
-                                  (acc_at_cut0 >= sp_t.top_p * (Z + z_pruned_ub) * (1.0f + 1e-5f));
-                    }
-                }
+                const uint32_t topk_eff = (sp_t.top_k > 0u && sp_t.top_k < V) ? sp_t.top_k : 0u;
+                const auto cert = sparkles::screen_bound::certify_q4_screened_nucleus(
+                    s_cand_v, n_cand, topk_eff, sp_t.top_p,
+                    s_mx, fast_rcp_f32(sp_t.temperature),
+                    z_max_lb[t], tau_in[t], pruned_mass_ub_in[t]);
+                cert_ok = cert.certified;
             }
             if (!cert_ok) {
                 s_fb = kFlagTopPCertFail;

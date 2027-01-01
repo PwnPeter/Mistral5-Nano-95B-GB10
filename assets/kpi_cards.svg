@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="920" height="156" viewBox="0 0 920 156">
-  <title>Prompt 100K: 6,776 tok/s &#183; Decode (1 user): 67.8 tok/s &#183; Decode (8 users): 248.2 tok/s &#183; 100K Context: 70.3 tok/s</title>
+  <title>Prompt 100K: 6,785 tok/s &#183; Decode (1 user): 67.6 tok/s &#183; Decode (8 users): 254.4 tok/s &#183; 100K Context: 69.8 tok/s</title>
   <g fill="#161b22" stroke="#30363d" stroke-width="1">
     <rect x="0.5" y="6.5" width="217" height="143" rx="12"/>
     <rect x="234.5" y="6.5" width="217" height="143" rx="12"/>
@@ -14,22 +14,22 @@
       <text x="720" y="34">100K Context</text>
     </g>
     <g font-size="32" font-weight="700" fill="#f0f6fc">
-      <text x="18" y="76">6,776<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
-      <text x="252" y="76">67.8<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
-      <text x="486" y="76">248.2<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
-      <text x="720" y="76">70.3<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="18" y="76">6,785<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="252" y="76">67.6<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="486" y="76">254.4<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
+      <text x="720" y="76">69.8<tspan dx="6" font-size="14" font-weight="500" fill="#8b949e">tok/s</tspan></text>
     </g>
     <g font-size="11.5" font-weight="500" fill="#3fb950">
-      <text x="18" y="106">7,040 @ 51K &#183; 2.14&#215; faster</text>
-      <text x="252" y="106">103.3 CLI &#183; 70.8 srv code</text>
-      <text x="486" y="106">168.6 (4 users) &#183; +16.5%</text>
-      <text x="720" y="106">162.6 (4 users, 4/4 pass)</text>
+      <text x="18" y="106">7,060 @ 51K &#183; 2.14&#215; faster</text>
+      <text x="252" y="106">102.2 CLI &#183; 126.9 edit</text>
+      <text x="486" y="106">173.3 (4 users) &#183; +19.4%</text>
+      <text x="720" y="106">171.3 (4 users) &#183; 4/4 pass</text>
     </g>
     <g font-size="11" font-weight="500" fill="#58a6ff">
-      <text x="18" y="128">Strict BF16: 5,470 (1.92&#215;)</text>
-      <text x="252" y="128">Strict BF16: 57.7 / 85.3 code</text>
-      <text x="486" y="128">Strict BF16: 215.4 (+19.5%)</text>
-      <text x="720" y="128">Vision 0.53 / 0.57 s &#183; 6/6</text>
+      <text x="18" y="128">Strict BF16: 5,480 (1.92&#215;)</text>
+      <text x="252" y="128">Strict BF16: 56.8 / 144.4 edit</text>
+      <text x="486" y="128">Strict BF16: 217.6 (+20.8%)</text>
+      <text x="720" y="128">Vision 0.52 / 0.56 s &#183; 12/12</text>
     </g>
   </g>
 </svg>

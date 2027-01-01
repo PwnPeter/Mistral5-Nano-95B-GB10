@@ -197,6 +197,52 @@ __device__ __forceinline__ uint4 ld_cs_u4(const void* ptr) {
     return v;
 }
 
+__device__ __forceinline__ void ld_stream_256b_u8(const void* ptr, uint4& lo, uint4& hi) {
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+                 : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
+                   "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+                 : "l"(ptr));
+}
+
+__device__ __forceinline__ uint4 ld_evict_first_u4_const(const void* ptr) {
+    uint4 v;
+#if SPARKLES_HAS_L2_CACHE_HINT
+    const uint64_t pol = l2_evict_first_policy();
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr), "l"(pol));
+#elif SPARKLES_L2_SCOPED_HINT
+    asm volatile(SPARKLES_L2_EF_SCOPE
+                 "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4], policy; }"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+#else
+    v = ld_cs_u4(ptr);
+#endif
+    return v;
+}
+
+/* 256-bit constant L2::evict_first streaming load without L2::256B prefetch overfetch
+ * (a full warp of v8.b32 already spans 1024B = 8 contiguous 128B L2 lines; matches
+ * m5_pico12_ld_evict_256b / m5_ld_evict_first_256b PTX proven 0-spill on CUDA 13.0 sm_121a). */
+__device__ __forceinline__ void ld_evict_first_256b_u8_const(const void* ptr, uint4& lo, uint4& hi) {
+#if SPARKLES_HAS_L2_CACHE_HINT
+    const uint64_t pol = l2_evict_first_policy();
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8], %9;"
+                 : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
+                   "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+                 : "l"(ptr), "l"(pol));
+#elif SPARKLES_L2_SCOPED_HINT
+    asm volatile(SPARKLES_L2_EF_SCOPE
+                 "ld.global.nc.L1::no_allocate.L2::cache_hint.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8], policy; }"
+                 : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
+                   "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+                 : "l"(ptr));
+#else
+    ld_stream_256b_u8(ptr, lo, hi);
+#endif
+}
+
 __device__ __forceinline__ uint4 ld_evict_first_u4(const void* ptr, uint64_t pol) {
     uint4 v;
 #if SPARKLES_HAS_L2_CACHE_HINT
@@ -219,13 +265,6 @@ __device__ __forceinline__ uint4 ld_evict_first_u4(const void* ptr, uint64_t pol
                  : "l"(ptr));
 #endif
     return v;
-}
-
-__device__ __forceinline__ void ld_stream_256b_u8(const void* ptr, uint4& lo, uint4& hi) {
-    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
-                 : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
-                   "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
-                 : "l"(ptr));
 }
 
 __device__ __forceinline__ void cp_async_ca_16(void* smem_dst, const void* gmem_src, int src_size) {

@@ -1259,6 +1259,7 @@ __global__ void __launch_bounds__(256) k_m5_moe_router(
 
     const bool x_aligned16 = ((H & 7u) == 0u) && (((uintptr_t)x_row & 15u) == 0u);
     const uint32_t vcols   = H >> 3;
+    const uint64_t router_l2_pol = m5_l2_policy_if(T == 1u);
 
     m5_pdl_wait();
 
@@ -1293,7 +1294,8 @@ __global__ void __launch_bounds__(256) k_m5_moe_router(
                 const uint4* xv = reinterpret_cast<const uint4*>(x_row);
                 const uint4* wv = reinterpret_cast<const uint4*>(w_row);
                 for (uint32_t vi = lane; vi < vcols; vi += 32u) {
-                    acc = m5_bf16x8_fma_f32(acc, m5_pdl_ld_u4(xv + vi), ld_cs_u4(wv + vi));
+                    acc = m5_bf16x8_fma_f32(acc, m5_pdl_ld_u4(xv + vi),
+                                            m5_ld_evict_first_128b(wv + vi, router_l2_pol));
                 }
             } else {
                 for (uint32_t c = lane; c < H; c += 32u) {

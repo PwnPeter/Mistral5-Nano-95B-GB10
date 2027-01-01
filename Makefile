@@ -221,7 +221,7 @@ test-lm-head-q2: $(BUILD_DIR)/test_lm_head_q2
 test-nvfp4-prefill: $(BUILD_DIR)/test_sm121_nvfp4_prefill
 	./$(BUILD_DIR)/test_sm121_nvfp4_prefill
 
-test-cpu: $(IMAGE_TEST_BIN) $(BUILD_DIR)/test_json_schema_grammar $(BUILD_DIR)/test_prefill_gang $(BUILD_DIR)/test_scheduler_gang $(if $(filter 1,$(ENABLE_QWEN4)),$(BUILD_DIR)/test_qwen4_bpe) $(if $(filter 1,$(ENABLE_M5)),$(BUILD_DIR)/test_m5_host) $(if $(filter 1,$(ENABLE_GLIMMER)),$(BUILD_DIR)/test_glimmer_host) test-opencode-stress-selftest test-cli
+test-cpu: $(IMAGE_TEST_BIN) $(BUILD_DIR)/test_json_schema_grammar $(BUILD_DIR)/test_prefill_gang $(BUILD_DIR)/test_scheduler_gang $(if $(filter 1,$(ENABLE_QWEN4)),$(BUILD_DIR)/test_qwen4_bpe) $(if $(filter 1,$(ENABLE_M5)),$(BUILD_DIR)/test_m5_host) $(if $(filter 1,$(ENABLE_GLIMMER)),$(BUILD_DIR)/test_glimmer_host) test-cli
 	./$(IMAGE_TEST_BIN)
 	./$(BUILD_DIR)/test_json_schema_grammar
 	./$(BUILD_DIR)/test_prefill_gang
@@ -240,7 +240,6 @@ endif
 	$(PYTHON) tools/eval_suite.py --self-test
 	$(PYTHON) tests/test_logprob_vectors.py --self-test
 	$(PYTHON) tests/test_docs_hygiene.py
-	$(PYTHON) .agents/skills/sparkles-model-bootstrap/scripts/bootstrap_model.py --self-test
 
 test-vectors: $(if $(filter inkling2,$(ARCH)),$(INK2_ENGINE),$(if $(filter m5,$(ARCH)),$(M5_ENGINE),$(if $(filter glimmer,$(ARCH)),$(GLIMMER_ENGINE),$(ENGINE))))
 	$(PYTHON) tests/test_logprob_vectors.py --verify --arch $(ARCH) \

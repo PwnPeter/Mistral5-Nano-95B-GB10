@@ -48,9 +48,18 @@ Upstream & Third-Party Credits
   SE-gated statistical arbiter probe extension (src/models/m5/m5_dflash2.h), and
   per-slot shared-round copy drafting (src/models/m5/m5_mtp.cu). Licensed under the
   Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+- Selected Serving Techniques (MIT License):
+  andginja/spark.cu (https://github.com/andginja/spark.cu, commit 7163a1df) —
+  chat_template_kwargs.thinking immediate visible-TTFT handling
+  (src/sparkles_server.cpp).
+- Selected CUDA Graph Cache Eviction Policy (Apache License, Version 2.0):
+  MiaAI-Lab/NemoChonk-Engine (https://github.com/MiaAI-Lab/NemoChonk-Engine,
+  PR #116) — optional LRU cap on captured CUDA graphs
+  (SPARKLES_M5_GRAPH_CACHE_MAX, src/models/m5/m5_graph_lru.h &
+  src/models/m5/m5_engine.cu). Licensed under the Apache License, Version 2.0
+  (http://www.apache.org/licenses/LICENSE-2.0).
 - Model Weights (not included): mistralai/NemoChonk-Nano-95B-A7B-Preview is
   distributed separately under Mistral AI's model license.
 - Optional DFlash-2 Drafter Weights (not included):
   TensorFold/NemoChonk-Nano-95B-A7B-DFlash2 is distributed separately by
   TensorFold on Hugging Face.
-- Additional third-party skill licenses are preserved under .agents/licenses/.

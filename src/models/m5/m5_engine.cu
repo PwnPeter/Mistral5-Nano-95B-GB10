@@ -792,8 +792,6 @@ __device__ __forceinline__ void eng_gdp_load_column(const float* base, float* s,
     eng_gdp_ld_na_f32_8<112>(base, s, pol); eng_gdp_ld_na_f32_8<120>(base, s, pol);
 }
 
-// Tree rows are [root, alternate 0..2, main 0..3]. The two branches share
-// only the state after row 0. Checkpoints retain their physical row indices.
 template <bool Tree = false>
 __global__ void __launch_bounds__(32, 4) k_m5_gdp_verify_batch_reg32(
     const __nv_bfloat16* __restrict__ proj_all,
@@ -897,7 +895,7 @@ __global__ void __launch_bounds__(32, 4) k_m5_gdp_verify_batch_reg32(
     for (uint32_t t = 0u; t < K; ++t) {
         if constexpr (Tree) {
             // Each CTA owns only half of V but both use the same K/Q history.
-            // Keep a private snapshot so neither waits for the other CTA to
+            // Keep a private SMEM snapshot so neither waits for the other CTA to
             // write the global convolution checkpoint. Each lane owns its copy.
             __shared__ alignas(16) uint2 root_kh[4][32][3];
             __shared__ alignas(16) uint32_t root_vh[3][16][3];
@@ -907,7 +905,7 @@ __global__ void __launch_bounds__(32, 4) k_m5_gdp_verify_batch_reg32(
                     #pragma unroll
                     for (uint32_t j = 0u; j < 3u; ++j) {
                         if (t == 1u) root_kh[uq][lane][j] = s_kh[uq][lane][j];
-                        else s_kh[uq][lane][j] = root_kh[uq][lane][j];
+                        else         s_kh[uq][lane][j]    = root_kh[uq][lane][j];
                     }
                 }
                 if (lane < 16u) {
@@ -916,16 +914,15 @@ __global__ void __launch_bounds__(32, 4) k_m5_gdp_verify_batch_reg32(
                         #pragma unroll
                         for (uint32_t j = 0u; j < 3u; ++j) {
                             if (t == 1u) root_vh[u][lane][j] = s_vh[u][lane][j];
-                            else s_vh[u][lane][j] = root_vh[u][lane][j];
+                            else         s_vh[u][lane][j]    = root_vh[u][lane][j];
                         }
                     }
                 }
             }
             if (t == 4u) {
-                // Step zero belongs to batch row 0, even for a nonzero slot ID.
-                // This lane also wrote precisely these 128 FP32 values.
-                eng_gdp_load_column(d_ssm_ckpt_layer + (uint64_t)h * 8192ull + dv,
-                                    s, l2_evict_first_policy());
+                eng_gdp_load_column(
+                    d_ssm_ckpt_layer + (uint64_t)h * 8192ull + dv,
+                    s, l2_evict_first_policy());
             }
         }
         const uint64_t tok_idx   = (uint64_t)b * K + t;
@@ -1173,8 +1170,8 @@ __global__ void __launch_bounds__(32, 4) k_m5_gdp_verify_batch_reg32(
         eng_gdp_st_na_f32_8< 80>(base, s, pol); eng_gdp_st_na_f32_8< 88>(base, s, pol);
         eng_gdp_st_na_f32_8< 96>(base, s, pol); eng_gdp_st_na_f32_8<104>(base, s, pol);
         eng_gdp_st_na_f32_8<112>(base, s, pol); eng_gdp_st_na_f32_8<120>(base, s, pol);
-        // The tree kernel's two CTAs must finish reading the starting K/Q
-        // history before either can replace it. The norm launch commits it.
+        // Tree mode defers K/Q conv history writeback to the norm launch
+        // so both CTAs finish reading starting history before replacement.
         if (!Tree && v_blk == 0u) {
             #pragma unroll 1
             for (uint32_t uq = 0u; uq < 4u; ++uq) {
@@ -1216,7 +1213,6 @@ __global__ void __launch_bounds__(128) k_m5_gdp_verify_rms_norm_gated(
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
     const uint32_t t    = blockIdx.y * 4u + warp;
-    if (t >= T) return;
 
     const uint32_t V_dim  = n_heads * 64u;
     const uint64_t o_base = (uint64_t)t * V_dim + h * 64u;
@@ -1253,6 +1249,8 @@ __global__ void __launch_bounds__(128) k_m5_gdp_verify_rms_norm_gated(
         eng_gdp_st_na_u32(dst + 1, (z & 0xFFFFu) | (x & 0xFFFF0000u), pol);
         eng_gdp_st_na_u32(dst + 2, (y >> 16) | (z & 0xFFFF0000u), pol);
     }
+
+    if (t >= T) return;
 
     const float z0 = __bfloat162float(m5_pdl_ld_bf16(inout_normed + o_base + lane)) *
                      fast_silu_f32(__bfloat162float(m5_pdl_ld_bf16(proj_all + g_base + lane)));
@@ -1375,8 +1373,6 @@ __global__ void __launch_bounds__(64, 2) k_m5_gdp_verify_batch_general(
     for (uint32_t t = 0u; t < K; ++t) {
         if constexpr (Tree) {
             if (t == 4u) {
-                // A general CTA owns one whole head. Restore only its channels,
-                // which are interleaved by head in each V, K and Q group.
                 const float* root_ssm = d_ssm_ckpt_layer + (uint64_t)h * state_elems;
                 for (uint32_t i = tid; i < state_elems; i += blockDim.x)
                     s_state[i] = root_ssm[i];
@@ -1574,7 +1570,6 @@ void launch_gdp_verify_batch(
     const uint32_t ckpt_base_steps  = has_ckpt ? ckpt.base_steps : 0u;
     const uint32_t ckpt_max_steps   = has_ckpt ? eff_step_cap : 0u;
 
-    // A tree can only be enqueued after reserving the seven rollback slots.
     if (tree && (B != 1u || K != 8u || !has_ckpt || ckpt_base_steps == 0u ||
                  (c.gdp_conv_kernel > 1u && !d_conv_ckpt_layer))) {
         std::fprintf(stderr, "[m5_engine] GDP tree requires B=1, K=8 and mapped checkpoints 0..6\n");
@@ -2980,6 +2975,100 @@ void enqueue_decode_step(M5Engine* eng, uint32_t B, bool use_sparse_sdsa, cudaSt
     }
 }
 
+/* Optional LRU cap on captured CUDA graphs (SPARKLES_M5_GRAPH_CACHE_MAX; 0 = unlimited default).
+ * Synchronizes eng->stream before destroying the oldest unused graphExec so long multi-agent runs
+ * can bound CUDA driver graph memory without ever invalidating an in-flight launch. */
+long m5_graph_cache_max_keep() {
+    static const long cap = M5GraphLru::parse_max_keep(std::getenv("SPARKLES_M5_GRAPH_CACHE_MAX"));
+    return cap;
+}
+
+M5DecodeGraphSlot* m5_graph_slot_ptr(M5Engine* eng, uint32_t raw_key) {
+    if (!eng) return nullptr;
+    const M5GraphKey k = M5GraphKey::unpack(raw_key);
+    if (k.mode > 1u) return nullptr;
+    switch (k.kind) {
+        case M5GraphKind::DecodeFull:
+            return (k.b <= M5DecodeGraphCache::MAX_GRAPH_B) ? &eng->decode_graphs.decode[k.mode][k.b] : nullptr;
+        case M5GraphKind::DecodeQ2:
+            return (k.b <= M5DecodeGraphCache::MAX_GRAPH_B) ? &eng->decode_graphs.decode_q2[k.mode][k.b] : nullptr;
+        case M5GraphKind::DecodeStoch:
+            return (eng->q2_lm_head && k.b <= M5DecodeGraphCache::MAX_GRAPH_B)
+                       ? &eng->q2_lm_head->decode_stoch[k.mode][k.b]
+                       : nullptr;
+        case M5GraphKind::VerifyFull:
+            return (k.b <= M5DecodeGraphCache::MAX_VERIFY_B && k.k <= M5DecodeGraphCache::MAX_VERIFY_K)
+                       ? &eng->decode_graphs.verify[k.mode][k.b][k.k]
+                       : nullptr;
+        case M5GraphKind::VerifyQ2:
+            return (k.b <= M5DecodeGraphCache::MAX_VERIFY_B && k.k <= M5DecodeGraphCache::MAX_VERIFY_K)
+                       ? &eng->decode_graphs.verify_q2[k.mode][k.b][k.k]
+                       : nullptr;
+        case M5GraphKind::VerifyStoch:
+            return (eng->q2_lm_head && k.b <= M5DecodeGraphCache::MAX_VERIFY_B && k.k <= M5DecodeGraphCache::MAX_VERIFY_K)
+                       ? &eng->q2_lm_head->verify_stoch[k.mode][k.b][k.k]
+                       : nullptr;
+        case M5GraphKind::VerifyDf:
+            return (k.b < 3u) ? &eng->decode_graphs.verify_df[k.mode][k.b] : nullptr;
+        case M5GraphKind::VerifyBigJump:
+            return (k.b < M5DecodeGraphCache::NUM_BIGJUMP_K) ? &eng->decode_graphs.verify_q2_bigjump[k.mode][k.b] : nullptr;
+        default:
+            return nullptr;
+    }
+}
+
+void m5_graph_cache_make_room(M5Engine* eng, size_t incoming) {
+    const long max_keep = m5_graph_cache_max_keep();
+    if (!eng || max_keep <= 0L) return;
+    M5GraphLru& lru = eng->decode_graphs.graph_lru;
+    const size_t drop = M5GraphLru::excess(lru.tracked_count(), incoming, max_keep);
+    if (drop == 0u) return;
+
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (eng->stream &&
+        (cudaStreamIsCapturing(eng->stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone)) {
+        return;
+    }
+    if (eng->decode_graphs.capture_stream &&
+        (cudaStreamIsCapturing(eng->decode_graphs.capture_stream, &cap) != cudaSuccess ||
+         cap != cudaStreamCaptureStatusNone)) {
+        return;
+    }
+    if (eng->stream) (void)cudaStreamSynchronize(eng->stream);
+
+    size_t done = 0u;
+    for (; done < drop; ++done) {
+        uint32_t vkey = 0u;
+        if (!lru.pick_victim(vkey)) break;
+        if (M5DecodeGraphSlot* vs = m5_graph_slot_ptr(eng, vkey)) {
+            if (vs->exec)  { cudaGraphExecDestroy(vs->exec);  vs->exec  = nullptr; }
+            if (vs->graph) { cudaGraphDestroy(vs->graph);     vs->graph = nullptr; }
+            vs->failed = false;
+        }
+        lru.forget(vkey);
+    }
+    if (done > 0u) {
+        const uint64_t before = eng->graph_evictions.fetch_add((uint64_t)done, std::memory_order_relaxed);
+        const uint64_t after  = before + done;
+        if (before == 0ull || (before >> 5) != (after >> 5)) {
+            std::fprintf(stderr, "[m5_engine] graph cache limit %ld: %llu evicted, %zu kept\n",
+                         max_keep, static_cast<unsigned long long>(after), lru.tracked_count());
+        }
+    }
+}
+
+inline void m5_graph_cache_register(M5Engine* eng, uint32_t key) {
+    if (eng && m5_graph_cache_max_keep() > 0L) {
+        eng->decode_graphs.graph_lru.register_key(key, /*mark_used=*/false);
+    }
+}
+
+inline void m5_graph_cache_touch(M5Engine* eng, uint32_t key) {
+    if (eng && m5_graph_cache_max_keep() > 0L) {
+        eng->decode_graphs.graph_lru.touch(key);
+    }
+}
+
 bool ensure_decode_graph(M5Engine* eng, uint32_t B, bool use_sparse_sdsa, M5LmHeadMode lm_mode = M5LmHeadMode::kExactFull) {
     if (!eng || !eng->opts.use_cuda_graph || B == 0u || B > M5DecodeGraphCache::MAX_GRAPH_B) return false;
     if (lm_mode == M5LmHeadMode::kQ2Greedy && (!eng->q2_lm_head || !eng->q2_lm_head->ready || B > eng->q2_lm_head->max_T)) {
@@ -2989,6 +3078,10 @@ bool ensure_decode_graph(M5Engine* eng, uint32_t B, bool use_sparse_sdsa, M5LmHe
         return false;
     }
     const int mode = use_sparse_sdsa ? 1 : 0;
+    const M5GraphKind gkind = (lm_mode == M5LmHeadMode::kQ2Greedy)
+        ? M5GraphKind::DecodeQ2
+        : ((lm_mode == M5LmHeadMode::kExactStoch) ? M5GraphKind::DecodeStoch : M5GraphKind::DecodeFull);
+    const uint32_t gkey = M5GraphKey::pack(gkind, (uint8_t)mode, (uint8_t)B);
     M5DecodeGraphSlot& slot = (lm_mode == M5LmHeadMode::kQ2Greedy)
         ? eng->decode_graphs.decode_q2[mode][B]
         : ((lm_mode == M5LmHeadMode::kExactStoch)
@@ -3001,6 +3094,7 @@ bool ensure_decode_graph(M5Engine* eng, uint32_t B, bool use_sparse_sdsa, M5LmHe
         slot.failed = true;
         return false;
     }
+    m5_graph_cache_make_room(eng, 1u);
 
     cudaStream_t cap_st = eng->decode_graphs.capture_stream;
     if (cudaStreamBeginCapture(cap_st, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
@@ -3042,6 +3136,7 @@ bool ensure_decode_graph(M5Engine* eng, uint32_t B, bool use_sparse_sdsa, M5LmHe
     if (eng->stream) {
         (void)cudaGraphUpload(slot.exec, eng->stream);
     }
+    m5_graph_cache_register(eng, gkey);
     if (!eng->decode_graphs.in_warmup) {
         eng->lazy_graph_captures.fetch_add(1ull, std::memory_order_relaxed);
         std::fprintf(stderr, "[m5_engine] LAZY decode graph capture: B=%u sparse=%d lm_mode=%d\n",
@@ -3078,8 +3173,8 @@ void enqueue_verify_step_batch(M5Engine* eng, uint32_t B, uint32_t K, bool use_s
                                M5LmHeadMode lm_mode = M5LmHeadMode::kExactFull,
                                M5VerifyLayout layout = M5VerifyLayout::Standard) {
     M5CausalScope causal(B == 1u && eng->cfg.hidden_size == M5NanoSpec::H);
-    const bool tree = layout == M5VerifyLayout::Tree8;
-    const bool tiled = layout != M5VerifyLayout::Standard;
+    const bool tree  = (layout == M5VerifyLayout::Tree8);
+    const bool tiled = (layout != M5VerifyLayout::Standard);
     // The guard affects only host dispatch during eager enqueue and capture.
     // Graph replay has no TLS lookup and concurrent engines are independent.
     struct TileScope {
@@ -3290,11 +3385,15 @@ static inline int df_layout_slot_idx(M5VerifyLayout layout) noexcept {
     return (layout == M5VerifyLayout::Tree8) ? 1 : ((layout == M5VerifyLayout::Linear6) ? 2 : 0);
 }
 
+static inline uint32_t df_layout_expected_k(M5VerifyLayout layout) noexcept {
+    return (layout == M5VerifyLayout::Linear6) ? 6u : 8u;
+}
+
 bool ensure_verify_graph(M5Engine* eng, uint32_t B, uint32_t K, bool use_sparse_sdsa, M5LmHeadMode lm_mode = M5LmHeadMode::kExactFull,
                          M5VerifyLayout layout = M5VerifyLayout::Standard) {
     if (layout != M5VerifyLayout::Standard &&
         (B != 1 || lm_mode != M5LmHeadMode::kQ2Greedy ||
-         K != (layout == M5VerifyLayout::Linear6 ? 6u : 8u))) return false;
+         K != df_layout_expected_k(layout))) return false;
     const int bj_idx = (B == 1u && lm_mode == M5LmHeadMode::kQ2Greedy)
         ? M5DecodeGraphCache::bigjump_k_index(K) : -1;
     const uint32_t k_cap = (B == 1u) ? M5DecodeGraphCache::MAX_VERIFY_K : M5DecodeGraphCache::MAX_VERIFY_BATCH_K;
@@ -3314,6 +3413,15 @@ bool ensure_verify_graph(M5Engine* eng, uint32_t B, uint32_t K, bool use_sparse_
 
     layout = m5_verify_graph_layout(layout, eng->cfg.hidden_size);
     const int mode = use_sparse_sdsa ? 1 : 0;
+    const uint32_t gkey = (layout != M5VerifyLayout::Standard)
+        ? M5GraphKey::pack(M5GraphKind::VerifyDf, (uint8_t)mode, (uint8_t)df_layout_slot_idx(layout))
+        : (bj_idx >= 0)
+        ? M5GraphKey::pack(M5GraphKind::VerifyBigJump, (uint8_t)mode, (uint8_t)bj_idx)
+        : M5GraphKey::pack(
+              (lm_mode == M5LmHeadMode::kQ2Greedy)
+                  ? M5GraphKind::VerifyQ2
+                  : ((lm_mode == M5LmHeadMode::kExactStoch) ? M5GraphKind::VerifyStoch : M5GraphKind::VerifyFull),
+              (uint8_t)mode, (uint8_t)B, (uint8_t)K);
     M5DecodeGraphSlot& slot = layout != M5VerifyLayout::Standard
         ? eng->decode_graphs.verify_df[mode][df_layout_slot_idx(layout)]
         : (bj_idx >= 0)
@@ -3332,6 +3440,7 @@ bool ensure_verify_graph(M5Engine* eng, uint32_t B, uint32_t K, bool use_sparse_
         slot.failed = true;
         return false;
     }
+    m5_graph_cache_make_room(eng, 1u);
 
     M5MtpGdpCkptDesc ckpt{};
     if (!m5_mtp_get_gdp_ckpt_desc(eng->mtp, ckpt)) {
@@ -3396,6 +3505,7 @@ bool ensure_verify_graph(M5Engine* eng, uint32_t B, uint32_t K, bool use_sparse_
     if (eng->stream) {
         (void)cudaGraphUpload(slot.exec, eng->stream);
     }
+    m5_graph_cache_register(eng, gkey);
     if (!eng->decode_graphs.in_warmup) {
         eng->lazy_graph_captures.fetch_add(1ull, std::memory_order_relaxed);
         std::fprintf(stderr, "[m5_engine] LAZY verify graph capture: B=%u K=%u sparse=%d lm_mode=%d\n",
@@ -5404,6 +5514,10 @@ uint64_t m5_engine_lazy_graph_captures(const M5Engine* eng) {
     return eng ? eng->lazy_graph_captures.load(std::memory_order_relaxed) : 0ull;
 }
 
+uint64_t m5_engine_graph_evictions(const M5Engine* eng) {
+    return eng ? eng->graph_evictions.load(std::memory_order_relaxed) : 0ull;
+}
+
 void m5_engine_sync_stream(M5Engine* eng) {
     if (eng && eng->stream) {
         cudaStreamSynchronize(eng->stream);
@@ -7182,6 +7296,7 @@ bool m5_engine_forward_verify_batch(M5Engine* eng, uint32_t B, const uint32_t* s
                         cudaMemcpyHostToDevice, st);
         if (can_graph && ensure_verify_graph(eng, B, K, need_sparse, M5LmHeadMode::kExactStoch)) {
             const int mode = need_sparse ? 1 : 0;
+            m5_graph_cache_touch(eng, M5GraphKey::pack(M5GraphKind::VerifyStoch, (uint8_t)mode, (uint8_t)B, (uint8_t)K));
             if (cudaGraphLaunch(q2s->verify_stoch[mode][B][K].exec, st) != cudaSuccess) {
                 return false;
             }
@@ -7194,6 +7309,7 @@ bool m5_engine_forward_verify_batch(M5Engine* eng, uint32_t B, const uint32_t* s
         }
     } else if (can_graph && ensure_verify_graph(eng, B, K, need_sparse, M5LmHeadMode::kExactFull)) {
         const int mode = need_sparse ? 1 : 0;
+        m5_graph_cache_touch(eng, M5GraphKey::pack(M5GraphKind::VerifyFull, (uint8_t)mode, (uint8_t)B, (uint8_t)K));
         if (cudaGraphLaunch(gc.verify[mode][B][K].exec, st) != cudaSuccess) {
             return false;
         }
@@ -7296,7 +7412,7 @@ bool m5_engine_forward_verify_batch_q2(M5Engine* eng, uint32_t B, const uint32_t
                                        int32_t* h_out_tokens, __nv_bfloat16* d_hidden_out,
                                        const int32_t* d_tokens_in, M5VerifyLayout layout) {
     if (layout != M5VerifyLayout::Standard &&
-        (B != 1 || K != (layout == M5VerifyLayout::Linear6 ? 6u : 8u))) return false;
+        (B != 1 || K != df_layout_expected_k(layout))) return false;
     const int bj_idx = (B == 1u) ? M5DecodeGraphCache::bigjump_k_index(K) : -1;
     const uint32_t k_cap = (B == 1u) ? M5DecodeGraphCache::MAX_VERIFY_K : M5DecodeGraphCache::MAX_VERIFY_BATCH_K;
     if (!eng || !eng->q2_lm_head || !eng->q2_lm_head->ready ||
@@ -7368,7 +7484,7 @@ bool m5_engine_forward_verify_batch_q2(M5Engine* eng, uint32_t B, const uint32_t
         gc.h_verify_meta[3u * M5DecodeGraphCache::MAX_VERIFY_T + b] = s;
         for (uint32_t k = 0u; k < K; ++k) {
             const uint32_t idx = b * K + k;
-            gc.h_verify_meta[idx]                                         = s;
+            gc.h_verify_meta[idx] = s;
             gc.h_verify_meta[M5DecodeGraphCache::MAX_VERIFY_T + idx]      = sp + k;
             gc.h_verify_meta[2u * M5DecodeGraphCache::MAX_VERIFY_T + idx] = sp + k + 1u;
         }
@@ -7385,8 +7501,15 @@ bool m5_engine_forward_verify_batch_q2(M5Engine* eng, uint32_t B, const uint32_t
 
     if (can_graph && ensure_verify_graph(eng, B, K, need_sparse, M5LmHeadMode::kQ2Greedy, layout)) {
         const int mode = need_sparse ? 1 : 0;
-        cudaGraphExec_t exec = layout != M5VerifyLayout::Standard
-            ? gc.verify_df[mode][df_layout_slot_idx(layout)].exec
+        const M5VerifyLayout eff_layout = m5_verify_graph_layout(layout, eng->cfg.hidden_size);
+        const uint32_t gkey = (eff_layout != M5VerifyLayout::Standard)
+            ? M5GraphKey::pack(M5GraphKind::VerifyDf, (uint8_t)mode, (uint8_t)df_layout_slot_idx(eff_layout))
+            : (bj_idx >= 0)
+            ? M5GraphKey::pack(M5GraphKind::VerifyBigJump, (uint8_t)mode, (uint8_t)bj_idx)
+            : M5GraphKey::pack(M5GraphKind::VerifyQ2, (uint8_t)mode, (uint8_t)B, (uint8_t)K);
+        m5_graph_cache_touch(eng, gkey);
+        cudaGraphExec_t exec = eff_layout != M5VerifyLayout::Standard
+            ? gc.verify_df[mode][df_layout_slot_idx(eff_layout)].exec
             : (bj_idx >= 0) ? gc.verify_q2_bigjump[mode][bj_idx].exec
                                              : gc.verify_q2[mode][B][K].exec;
         if (cudaGraphLaunch(exec, st) != cudaSuccess) {
@@ -7637,6 +7760,7 @@ bool m5_engine_decode_slots(M5Engine* eng, uint32_t B, const uint32_t* slot_ids,
     if (use_q2_decode) {
         if (can_graph && ensure_decode_graph(eng, exec_B, need_sparse, M5LmHeadMode::kQ2Greedy)) {
             const int mode = need_sparse ? 1 : 0;
+            m5_graph_cache_touch(eng, M5GraphKey::pack(M5GraphKind::DecodeQ2, (uint8_t)mode, (uint8_t)exec_B));
             if (cudaGraphLaunch(eng->decode_graphs.decode_q2[mode][exec_B].exec, st) != cudaSuccess) {
                 return false;
             }
@@ -7646,6 +7770,7 @@ bool m5_engine_decode_slots(M5Engine* eng, uint32_t B, const uint32_t* slot_ids,
     } else if (use_stoch_decode) {
         if (can_graph && ensure_decode_graph(eng, exec_B, need_sparse, M5LmHeadMode::kExactStoch)) {
             const int mode = need_sparse ? 1 : 0;
+            m5_graph_cache_touch(eng, M5GraphKey::pack(M5GraphKind::DecodeStoch, (uint8_t)mode, (uint8_t)exec_B));
             if (cudaGraphLaunch(eng->q2_lm_head->decode_stoch[mode][exec_B].exec, st) != cudaSuccess) {
                 return false;
             }
@@ -7654,6 +7779,7 @@ bool m5_engine_decode_slots(M5Engine* eng, uint32_t B, const uint32_t* slot_ids,
         }
     } else if (can_graph && ensure_decode_graph(eng, exec_B, need_sparse, M5LmHeadMode::kExactFull)) {
         const int mode = need_sparse ? 1 : 0;
+        m5_graph_cache_touch(eng, M5GraphKey::pack(M5GraphKind::DecodeFull, (uint8_t)mode, (uint8_t)exec_B));
         if (cudaGraphLaunch(eng->decode_graphs.decode[mode][exec_B].exec, st) != cudaSuccess) {
             return false;
         }

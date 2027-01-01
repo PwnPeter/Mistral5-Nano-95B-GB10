@@ -2536,6 +2536,20 @@ static bool parse_and_render_chat_messages(const JsonValue& body,
                     topts.enable_thinking = et2->bval ? 1 : 0;
                 }
             }
+            if (const JsonValue* tk2 = ctk->get("thinking")) {
+                if (!tk2->is_null()) {
+                    if (!tk2->is_bool()) {
+                        err = "'chat_template_kwargs.thinking' must be a boolean";
+                        return false;
+                    }
+                    const int tk_val = tk2->bval ? 1 : 0;
+                    if (topts.enable_thinking != -1 && topts.enable_thinking != tk_val) {
+                        err = "Conflicting 'chat_template_kwargs.thinking' and 'chat_template_kwargs.enable_thinking' settings";
+                        return false;
+                    }
+                    topts.enable_thinking = tk_val;
+                }
+            }
             if (const JsonValue* re2 = ctk->get("reasoning_effort")) {
                 if (!re2->is_null()) {
                     if (!re2->is_string()) {

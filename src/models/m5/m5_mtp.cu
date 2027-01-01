@@ -14,6 +14,7 @@
 #include "m5_common.cuh"
 #include "m5_engine_internal.h"
 #include "m5_dflash2.h"
+#include "m5_copy_suffix.h"
 #include <cub/block/block_radix_sort.cuh>
 #include <cub/warp/warp_merge_sort.cuh>
 #include <cuda/std/functional>
@@ -152,6 +153,10 @@ struct M5MtpModule {
     std::vector<float>    b1_bj_den_ema;           /* [max_batch] Big-Jump acceptance denominator */
     std::vector<uint32_t> b1_bj_cooldown;          /* [max_batch] cooldown rounds after weak Big-Jump */
     std::vector<uint32_t> b1_bj_backoff;           /* [max_batch] exponential backoff (4->8->16->32) */
+    m5_df::CopySuffixController copy_suffix;       /* CPU <20us CopySuffix pre-drafter (K<=6..8, 0-sync stale guard) */
+    std::atomic<uint64_t> copy_suf_cycles{0ull};
+    std::atomic<uint64_t> copy_suf_drafted{0ull};
+    std::atomic<uint64_t> copy_suf_accepted{0ull};
     std::atomic<uint64_t> depth_hist[M5_MTP_MAX_DEPTH + 1u]{}; /* telemetry: spec cycles by actual_kd */
     std::atomic<uint64_t> suf_b1_cycles{0ull};
     std::atomic<uint64_t> suf_b1_drafted{0ull};
@@ -11395,20 +11400,61 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
     const bool df_hybrid_avail = (arbiter != nullptr);
     const m5_df::Regime pre_regime = arbiter ? arbiter->regime : m5_df::Regime::DFlash;
     const bool df_arbiter_mtp = df_hybrid_avail && arbiter->use_mtp();
-    // Zero-cost Suffix fast-path: if ConsensusSuffix has a strong unanimous match,
-    // bypass DFlash-2 for this round (<0.02 ms) while buffering taps via pending_taps.
+    // Zero-cost CPU < 20 us CopySuffix pre-drafter (K <= 6..8, per-request isolated, 0-sync stale guard):
+    // Proposes exact verbatim/structural continuations on code/JSON/refactoring BEFORE falling back to
+    // MTP <-> DFlash-2, while buffering DFlash-2 taps via deferred staging.
     // Skip during ProbeDFlash so the 2-cycle probe always completes cleanly.
     bool suffix_hot = false;
     bool suffix_observed_cur = false;
-    if (df_depth != 0u && df_hybrid_avail && !df_arbiter_mtp && !arbiter->is_probing() &&
-        is_greedy && sp_in.presence_penalty == 0.0f && eng->suffix_runtime_enabled() &&
-        eng->slot_suffix_has_repeat(sess)) {
-        eng->observe_slot_suffix_cur(sess, pre_pos, cur_tok);
-        suffix_observed_cur = true;
-        const auto sm = eng->lookup_slot_suffix(sess, nullptr, 0, 16, /*allow_2gram=*/true);
-        suffix_hot = (sm.match_len >= 12 && sm.count >= 5) || (sm.n_ties >= 2 && sm.count >= 5);
+    bool used_copy_suffix = false;
+    m5_df::CopySuffixProposal copy_prop{};
+    const bool df_would_run = (df_depth != 0u) && !df_arbiter_mtp;
+    if (allow_mtp && req_kd == 0u && is_greedy && sp_in.presence_penalty == 0.0f &&
+        eng->suffix_runtime_enabled() && !(arbiter && arbiter->is_probing())) {
+        if (m5_df::copy_suffix_env_enabled()) {
+            eng->observe_slot_suffix_cur(sess, pre_pos, cur_tok);
+            suffix_observed_cur = true;
+            if (const M5ConsensusSuffix* cs = eng->get_slot_suffix_const(sess)) {
+                uint32_t copy_avail_kd = std::min<uint32_t>({
+                    m5_df::CopySuffixProposal::MaxDraft,
+                    max_emit - 1u,
+                    eng->max_work_tokens > 1u ? (eng->max_work_tokens - 1u) : 0u
+                });
+                if (pre_pos + 1u + copy_avail_kd > eng->opts.max_ctx) {
+                    copy_avail_kd = (pre_pos + 1u < eng->opts.max_ctx) ? (eng->opts.max_ctx - pre_pos - 1u) : 0u;
+                }
+                if (eng->opts.paged_kv && copy_avail_kd > 0u) {
+                    const int32_t* pt = eng->h_page_tables.data() + (size_t)sess * eng->max_pages_per_seq;
+                    while (copy_avail_kd > 0u) {
+                        const uint32_t end_pg = (pre_pos + copy_avail_kd) / M5_KV_PAGE_TOKENS;
+                        if (end_pg < eng->max_pages_per_seq && pt[end_pg] >= 0) break;
+                        --copy_avail_kd;
+                    }
+                }
+                const bool in_think = arbiter && arbiter->thinking;
+                const int32_t min_norm = (eng->cfg.vocab_size > 1000u) ? 1000 : 0;
+                const M5VocabNumTable* ntbl = eng->vocab_num_table.ready ? &eng->vocab_num_table : nullptr;
+                copy_prop = mtp->copy_suffix.propose(
+                    sess, *cs, pre_pos, cur_tok, copy_avail_kd, in_think, min_norm, ntbl);
+                if (copy_prop.is_fresh(cs->epoch(), pre_pos, cur_tok)) {
+                    /* When DFlash-2 Tree8 is active, only preempt it on strong unanimous verbatim
+                     * matches (which also unlock Big-Jump K=16/32/64), letting DFlash-2 handle
+                     * short partial matches on identifier-renaming edits. In standalone MTP or
+                     * arbiter-MTP turns, accept all valid CopySuffix proposals (0 GPU draft cost). */
+                    if (!df_would_run || copy_prop.strong_consensus) {
+                        used_copy_suffix = true;
+                        suffix_hot       = copy_prop.strong_consensus;
+                    }
+                }
+            }
+        } else if (df_would_run && df_hybrid_avail && eng->slot_suffix_has_repeat(sess)) {
+            eng->observe_slot_suffix_cur(sess, pre_pos, cur_tok);
+            suffix_observed_cur = true;
+            const auto sm = eng->lookup_slot_suffix(sess, nullptr, 0, 16, /*allow_2gram=*/true);
+            suffix_hot = (sm.match_len >= 12 && sm.count >= 5) || (sm.n_ties >= 2 && sm.count >= 5);
+        }
     }
-    const bool use_df = (df_depth != 0u) && !df_arbiter_mtp && !suffix_hot;
+    const bool use_df = df_would_run && !used_copy_suffix && !suffix_hot;
     // Keep suffix index contiguous during DFlash cycles so switching to MTP has warm suffix hits.
     const bool track_suffix = (!use_df || df_hybrid_avail) && eng->suffix_runtime_enabled();
     const bool suffix_enabled = !use_df && track_suffix;
@@ -11587,7 +11633,39 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         }
     }
 
-    if (suffix_enabled && !allow_mtp) {
+    if (used_copy_suffix) {
+        const M5ConsensusSuffix* cs = eng->get_slot_suffix_const(sess);
+        if (cs && copy_prop.is_fresh(cs->epoch(), pre_pos, cur_tok)) {
+            actual_kd = copy_prop.kd;
+            for (uint32_t i = 0u; i < actual_kd; ++i) verify_seq[1u + i] = copy_prop.tokens[i];
+            used_suffix = true;
+            /* Preserve Wave 21A Big-Jump K=16/32/64 on ultra-long verbatim spans (>= 12 tok match). */
+            if (copy_prop.strong_consensus && avail_bj_kd >= 15u) {
+                const auto bj_m = eng->lookup_slot_suffix(sess, nullptr, 0, (int)avail_bj_kd, /*allow_2gram=*/true);
+                const bool in_bj_cool = (mtp->b1_bj_cooldown[sess] > 0u);
+                const bool allow_bj64 =
+                    (avail_bj_kd >= 63u) && (bj_m.match_len >= 20) && (bj_m.count >= 56) && (bj_m.raw_count >= 63) &&
+                    (!in_bj_cool || (bj_m.match_len >= 32 && bj_m.count >= 63));
+                const bool allow_bj32 =
+                    (avail_bj_kd >= 31u) && (bj_m.match_len >= 14) && (bj_m.count >= 24) && (bj_m.raw_count >= 31) &&
+                    (!in_bj_cool || (bj_m.match_len >= 24 && bj_m.count >= 31));
+                const bool allow_bj16 =
+                    (bj_m.count >= 15) &&
+                    ((bj_m.match_len >= 12) || (bj_m.match_len >= 10 && bj_m.n_ties >= 3)) &&
+                    (!in_bj_cool || (bj_m.match_len >= 20 && bj_m.count >= 15));
+                uint32_t pick_bj = allow_bj64 ? 63u : (allow_bj32 ? 31u : (allow_bj16 ? 15u : 0u));
+                if (pick_bj >= 15u) {
+                    actual_kd = pick_bj;
+                    for (uint32_t i = 0u; i < actual_kd; ++i) verify_seq[1u + i] = bj_m.tokens[i];
+                    used_bigjump     = true;
+                    used_copy_suffix = false;
+                }
+            }
+        } else {
+            used_copy_suffix = false;
+            suffix_hot       = false;
+        }
+    } else if (suffix_enabled && !allow_mtp) {
         const auto m = eng->lookup_slot_suffix(sess, nullptr, 0, (int)kd, /*allow_2gram=*/false);
         if (m.raw_count > 0) {
             actual_kd = m5_mtp_snap_b1_kd(mtp, (uint32_t)std::min((int)kd, m.raw_count));
@@ -12173,9 +12251,10 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         }
         const int32_t* host = draft_on_device_unsynced ? nullptr : verify_seq + stage_base;
         const int32_t* dev = draft_on_device_unsynced ? mtp->d_draft_seq + stage_base : nullptr;
-        if (tiled)
+        if (tiled) {
             return m5_engine_forward_verify_batch_q2(eng, 1, &sess, host, K, h_tgt, d_v_hidden, dev,
                 tree ? M5VerifyLayout::Tree8 : (tiled6 ? M5VerifyLayout::Linear6 : M5VerifyLayout::Linear8));
+        }
         if (use_q2_verify)
             return m5_engine_forward_verify_slot_q2(eng, sess, host, K, h_tgt + stage_base, d_v_hidden, dev);
         if (!m5_engine_forward_verify_slot(eng, sess, host, K, d_v_logits, d_v_hidden, dev)) return false;
@@ -12523,7 +12602,26 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
 
     const unsigned df_proposed = eos_truncated ? std::min(eos_trunc_idx + 1, actual_kd) : actual_kd;
     const unsigned df_accepted = eos_truncated ? df_proposed : n_acc;
-    if (use_df) {
+    if (used_copy_suffix) {
+        const uint32_t eval_d = eos_truncated ? std::min(eos_trunc_idx + 1u, actual_kd) : actual_kd;
+        const uint32_t eval_a = eos_truncated ? eval_d : n_acc;
+        drafted_cnt  += eval_d;
+        accepted_cnt += eval_a;
+        mtp->copy_suf_cycles.fetch_add(1ull, std::memory_order_relaxed);
+        mtp->copy_suf_drafted.fetch_add(eval_d, std::memory_order_relaxed);
+        mtp->copy_suf_accepted.fetch_add(eval_a, std::memory_order_relaxed);
+        mtp->suf_b1_cycles.fetch_add(1ull, std::memory_order_relaxed);
+        mtp->suf_b1_drafted.fetch_add(eval_d, std::memory_order_relaxed);
+        mtp->suf_b1_accepted.fetch_add(eval_a, std::memory_order_relaxed);
+        mtp->copy_suffix.observe(sess, copy_prop.request_epoch, eval_d, eval_a, eos_truncated);
+    } else {
+        if (const M5ConsensusSuffix* cs = eng->get_slot_suffix_const(sess)) {
+            mtp->copy_suffix.tick_non_copy_round(sess, cs->epoch());
+        }
+    }
+    if (used_copy_suffix) {
+        /* CopySuffix EMA/cooldown already updated above; keep MTP/BigJump EMAs untouched. */
+    } else if (use_df) {
         drafted_cnt += df_proposed;
         accepted_cnt += df_accepted;
     } else if (used_suffix) {
@@ -14380,6 +14478,7 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
     mtp->b1_bj_den_ema.assign(mtp->max_batch, 1.50f);
     mtp->b1_bj_cooldown.assign(mtp->max_batch, 0u);
     mtp->b1_bj_backoff.assign(mtp->max_batch, 4u);
+    mtp->copy_suffix.init(mtp->max_batch);
     mtp->batch_s1_num.assign(mtp->max_batch, 0.65f * 2.0f);
     mtp->batch_s1_den.assign(mtp->max_batch, 2.0f);
     mtp->batch_c2_num.assign(mtp->max_batch, 0.44f * 2.0f);
@@ -15188,6 +15287,7 @@ void m5_mtp_reset_slot(M5MtpModule* mtp, uint32_t sess) {
     mtp->b1_bj_den_ema[sess]    = 1.50f;
     mtp->b1_bj_cooldown[sess]   = 0u;
     mtp->b1_bj_backoff[sess]    = 4u;
+    mtp->copy_suffix.reset_slot(sess);
     mtp->batch_s1_num[sess]     = 0.65f * 2.0f;
     mtp->batch_s1_den[sess]     = 2.0f;
     mtp->batch_c2_num[sess]     = 0.44f * 2.0f;
@@ -15260,6 +15360,7 @@ bool m5_mtp_restore_slot_state(M5MtpModule* mtp, uint32_t sess,
     mtp->b1_bj_den_ema[sess]    = 1.50f;
     mtp->b1_bj_cooldown[sess]   = 0u;
     mtp->b1_bj_backoff[sess]    = 4u;
+    mtp->copy_suffix.reset_slot(sess);
     mtp->batch_s1_num[sess]     = 0.65f * 2.0f;
     mtp->batch_s1_den[sess]     = 2.0f;
     mtp->batch_c2_num[sess]     = 0.44f * 2.0f;

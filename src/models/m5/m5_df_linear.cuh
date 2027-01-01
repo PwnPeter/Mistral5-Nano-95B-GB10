@@ -61,20 +61,12 @@ static __global__ void stripe_scales(uint8_t* scales, unsigned cols) {
         stripe[j] = tile[(j % 16) * tiles + j / 16];
 }
 
-__device__ __forceinline__ uint4 ld_cs_u4(const uint4* ptr) {
-    uint4 v;
-    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(ptr));
-    return v;
-}
-
 __device__ __forceinline__ void load_scales(const uint8_t* scales, unsigned row, unsigned cols,
                                              unsigned i, uint4& lo, uint4& hi) {
     const auto* stripe = reinterpret_cast<const uint4*>(scales + (row / 16) * cols);
     const unsigned offset = i * 16 + row % 16;
-    lo = ld_cs_u4(stripe + offset);
-    hi = ld_cs_u4(stripe + offset + 8);
+    lo = sparkles::m5::m5_ld_evict_first_128b_const(stripe + offset);
+    hi = sparkles::m5::m5_ld_evict_first_128b_const(stripe + offset + 8);
 }
 
 __device__ __forceinline__ uint32_t expand(unsigned code, unsigned scale) {
