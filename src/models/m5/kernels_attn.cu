@@ -145,30 +145,30 @@ inline bool m5_sdsa_verify_mcta_topk_enabled() {
     return enabled;
 }
 
-/* Coherent global loads (NEVER .nc!) for PDL-dependent buffers after griddepcontrol.wait. */
+/* Coherent global loads (explicit ld.global.ca — NEVER .nc!) for PDL-dependent buffers after griddepcontrol.wait. */
 __device__ __forceinline__ uint8_t m5_pdl_ld_u8(const uint8_t* ptr) {
     uint32_t v;
-    asm volatile("ld.global.u8 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+    asm volatile("ld.global.ca.u8 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
     return (uint8_t)v;
 }
 __device__ __forceinline__ __nv_bfloat16 m5_pdl_ld_bf16(const __nv_bfloat16* ptr) {
     uint16_t v;
-    asm volatile("ld.global.u16 %0, [%1];" : "=h"(v) : "l"(ptr) : "memory");
+    asm volatile("ld.global.ca.u16 %0, [%1];" : "=h"(v) : "l"(ptr) : "memory");
     return *reinterpret_cast<const __nv_bfloat16*>(&v);
 }
 __device__ __forceinline__ uint2 m5_pdl_ld_u2(const void* ptr) {
     uint2 v;
-    asm volatile("ld.global.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(ptr) : "memory");
+    asm volatile("ld.global.ca.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(ptr) : "memory");
     return v;
 }
 __device__ __forceinline__ int32_t m5_pdl_ld_i32(const int32_t* ptr) {
     int32_t v;
-    asm volatile("ld.global.s32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+    asm volatile("ld.global.ca.s32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
     return v;
 }
 __device__ __forceinline__ uint32_t m5_pdl_ld_u32(const uint32_t* ptr) {
     uint32_t v;
-    asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+    asm volatile("ld.global.ca.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
     return v;
 }
 __device__ __forceinline__ float m5_pdl_ld_f32(const float* ptr) {
@@ -179,7 +179,7 @@ __device__ __forceinline__ float4 m5_pdl_ld_f4(const void* ptr) {
 }
 __device__ __forceinline__ uint4 m5_pdl_ld_u4(const void* ptr) {
     uint4 v;
-    asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+    asm volatile("ld.global.ca.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(ptr)
                  : "memory");

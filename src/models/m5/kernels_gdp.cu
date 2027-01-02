@@ -612,13 +612,8 @@ __device__ __forceinline__ void gdp_st_na_u32(void* ptr, uint32_t v, uint64_t po
 
 static inline bool m5_gdp_parse_bool_env(const char* env, bool def) {
     if (!env || env[0] == '\0') return def;
-    if (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 ||
-        std::strcmp(env, "FALSE") == 0 || std::strcmp(env, "off") == 0 ||
-        std::strcmp(env, "OFF") == 0 || std::strcmp(env, "no") == 0 ||
-        std::strcmp(env, "NO") == 0) {
-        return false;
-    }
-    return true;
+    return std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0 &&
+           std::strcmp(env, "FALSE") != 0 && std::strcmp(env, "off") != 0;
 }
 
 static inline bool m5_gdp_prefill_v4_enabled() {

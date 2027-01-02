@@ -1232,88 +1232,6 @@ private:
  *   coerced into JSON primitives; they stay safely JSON-quoted via json_escape().
  * - Malformed, truncated, or bare unquoted non-JSON strings are safely quoted via
  *   json_escape() so [ARGS] never emits broken unescaped JSON. */
-/* Exact decimal check: convert whole finite JSON numbers strictly inside the JS safe
- * integer range (-2^53, +2^53) (e.g. "120000.0", "-42.00", "1.2e5", "-0.0") to exact
- * int64 so JavaScript/SDK float round-trips do not bust Mistral 5 tool-replay KV prefix
- * caches. Fractional numbers (3.14, 120000.00000000000000001) and |x| >= 2^53 stay untouched. */
-static bool try_parse_exact_safe_int_decimal(std::string_view raw, int64_t& out) {
-    if (raw.empty()) return false;
-    size_t i = 0u;
-    const size_t n = raw.size();
-    bool neg = false;
-    if (raw[i] == '-') { neg = true; ++i; }
-    if (i >= n) return false;
-
-    std::string digits;
-    digits.reserve(n);
-    size_t frac_len = 0u;
-    bool has_dot_or_exp = false;
-    while (i < n && raw[i] >= '0' && raw[i] <= '9') { digits.push_back(raw[i++]); }
-    if (i < n && raw[i] == '.') {
-        has_dot_or_exp = true;
-        ++i;
-        while (i < n && raw[i] >= '0' && raw[i] <= '9') { digits.push_back(raw[i++]); ++frac_len; }
-    }
-    int64_t exp10 = 0;
-    if (i < n && (raw[i] == 'e' || raw[i] == 'E')) {
-        has_dot_or_exp = true;
-        ++i;
-        bool exp_neg = false;
-        if (i < n && (raw[i] == '+' || raw[i] == '-')) { exp_neg = (raw[i] == '-'); ++i; }
-        if (i >= n || raw[i] < '0' || raw[i] > '9') return false;
-        int64_t emag = 0;
-        while (i < n && raw[i] >= '0' && raw[i] <= '9') {
-            if (emag < 1000000LL) emag = emag * 10 + (int64_t)(raw[i] - '0');
-            ++i;
-        }
-        exp10 = exp_neg ? -emag : emag;
-    }
-    if (i != n || digits.empty() || !has_dot_or_exp) return false;
-
-    size_t first_nz = 0u;
-    while (first_nz < digits.size() && digits[first_nz] == '0') ++first_nz;
-    if (first_nz == digits.size()) {
-        out = 0;
-        return true;
-    }
-    size_t last_nz = digits.size();
-    while (last_nz > first_nz && digits[last_nz - 1u] == '0') --last_nz;
-
-    const int64_t scale = exp10 - (int64_t)frac_len + (int64_t)(digits.size() - last_nz);
-    if (scale < 0) return false; /* Non-zero fractional digits remain. */
-
-    const size_t sig_len = last_nz - first_nz;
-    if (scale > 16 || sig_len + (size_t)scale > 16u) return false;
-
-    uint64_t mag = 0ull;
-    for (size_t k = first_nz; k < last_nz; ++k) {
-        mag = mag * 10ull + (uint64_t)(digits[k] - '0');
-    }
-    for (int64_t z = 0; z < scale; ++z) {
-        mag *= 10ull;
-    }
-    constexpr uint64_t kJsMaxSafeIntExclusive = 9007199254740992ull; /* 2^53 */
-    if (mag >= kJsMaxSafeIntExclusive) return false;
-    out = neg ? -(int64_t)mag : (int64_t)mag;
-    return true;
-}
-
-static void canonicalize_m5_tool_arg_json_numbers(JsonValue& v, int depth = 0) {
-    if (depth > 64) return;
-    if (v.is_number() && !v.has_int64 && !v.has_uint64 && !v.num_raw.empty()) {
-        int64_t iv = 0;
-        if (try_parse_exact_safe_int_decimal(v.num_raw, iv)) {
-            v.has_int64 = true;
-            v.ival = iv;
-            v.num_raw.clear();
-        }
-    } else if (v.is_array()) {
-        for (auto& el : v.arr) canonicalize_m5_tool_arg_json_numbers(el, depth + 1);
-    } else if (v.is_object()) {
-        for (auto& kv : v.obj) canonicalize_m5_tool_arg_json_numbers(kv.second, depth + 1);
-    }
-}
-
 std::string format_m5_tool_arg_value_json(std::string_view raw_val) {
     auto is_json_ws = [](unsigned char c) {
         return c == ' ' || c == '\t' || c == '\r' || c == '\n';
@@ -1323,7 +1241,7 @@ std::string format_m5_tool_arg_value_json(std::string_view raw_val) {
         !is_json_ws((unsigned char)raw_val.back())) {
         JsonValue parsed;
         if (JsonParser::parse(raw_val, parsed)) {
-            canonicalize_m5_tool_arg_json_numbers(parsed);
+            canonicalize_json_whole_floats(parsed);
             return parsed.to_json(/*python_spacing=*/true);
         }
     }

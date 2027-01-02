@@ -121,6 +121,118 @@ def check_linked(directory, arch, cuobjdump):
     print(f"PASS {total} linked function instances, no embedded PTX")
 
 
+def validate_pdl_ops(family, binary, name, ops):
+    def require(condition, why):
+        if not condition:
+            raise SystemExit(f"{binary} {name} {why}")
+
+    if family == "dflash2_conv":
+        require("PREEXIT" in ops, "missing PDL launch_dependents")
+        sig = ops.index("PREEXIT")
+        require(any(op.startswith("STG.") for op in ops[sig + 1:]),
+                "folded conv_pre8_split4 signal did not precede output stores")
+        return
+
+    if family == "prefill_quant":
+        require(not any(".CONSTANT" in op for op in ops),
+                "prefill MXFP8 quantizer must not emit LDG.CONSTANT on dynamic activation X")
+        require(any(op.startswith("LDG.E") and (".128" in op or ".256" in op) for op in ops),
+                "prefill MXFP8 quantizer missing coherent vectorized LDG.E load of X")
+        require("ACQBULK" in ops and "PREEXIT" in ops, "missing PDL wait/signal in prefill quantizer")
+        require(ops.index("ACQBULK") < ops.index("PREEXIT"),
+                "prefill quantizer PREEXIT preceded ACQBULK")
+        return
+
+    require("ACQBULK" in ops, "missing dependency wait")
+    wait = ops.index("ACQBULK")
+    last_wait = max(i for i, op in enumerate(ops) if op == "ACQBULK")
+    before, after = ops[:wait], ops[wait + 1:]
+    after_last = ops[last_wait + 1:]
+    if family == "core":
+        require(sum(".256" in op for op in before) == 2, "expected two early weight loads before ACQBULK")
+        require(not any(".128" in op for op in before) and after[:1] == ["LDG.E.128"],
+                "activation vector is missing or precedes the wait")
+        require("PREEXIT" in after, "missing PDL launch_dependents")
+    elif family == "core_r1":
+        require(sum(".256" in op for op in before) >= 1, "expected early ROWS_PER_W=1 weight load before ACQBULK")
+        require(not any(".128" in op for op in before) and any(".128" in op for op in after),
+                "activation vector is missing or precedes the wait")
+        require("PREEXIT" in after, "missing PDL launch_dependents")
+    elif family == "prefill":
+        # Predicated cache-hinted and normal forms of the same W transfer.
+        require(before == ["UTMALDG.2D"] * 2 and after[:1] == ["UTMALDG.2D"],
+                "unexpected first W/X TMA sequence")
+        if "ILb0ELb0ELb1ELb1E" in name:
+            require("PREEXIT" in after and any(op.startswith("STG.") for op in after) and
+                    after.index("PREEXIT") < next(i for i, op in enumerate(after) if op.startswith("STG.")),
+                    "packed ReLU2 signal did not precede the epilogue stores")
+    elif family == "attn":
+        # One wait is on the out-of-range return path. Check the main path too.
+        copies = [i for i, op in enumerate(ops) if op.startswith("LDGSTS.")]
+        require(copies and min(copies) > last_wait
+                and ops.count("DEPBAR.LE") >= 3, "missing sparse K/V copy pipeline or waits")
+    elif family == "dflash2_proj":
+        require(any(".256" in op for op in before), "expected hoisted tile-0 NVFP4 weight load before ACQBULK")
+        require(not any(op.startswith("LDGSTS.") for op in before) and
+                any(op.startswith("LDGSTS.") for op in after),
+                "activation LDGSTS preceded ACQBULK or is missing")
+    elif family == "sdsa_decode":
+        require(not any(".128" in op and ".CONSTANT" in op for op in ops),
+                "SDSA decode idx_k_pool load must not use LDG.E.128.CONSTANT")
+        require(any(op.startswith("LDG.E") and ".128" in op and ".CONSTANT" not in op for op in after_last),
+                "SDSA decode missing coherent LDG.E.128 load of idx_k_pool after ACQBULK")
+    elif family == "sdsa_verify_qmma":
+        require(not any(".256" in op and ".CONSTANT" in op for op in ops),
+                "SDSA verify idx_k_pool load must not use LDG.E.256.CONSTANT")
+        require(any(op.startswith("LDG.E") and ".256" in op and ".CONSTANT" not in op for op in after_last),
+                "SDSA verify missing coherent LDG.E.256 load of idx_k_pool after ACQBULK")
+    elif family == "moe_acc_rmsnorm":
+        require("PREEXIT" in after_last, "missing PDL launch_dependents after ACQBULK")
+        sig = last_wait + 1 + after_last.index("PREEXIT")
+        require(not any(".CONSTANT" in op for op in ops[:sig]),
+                "MoE acc_scratch load before PREEXIT must not use LDG.CONSTANT")
+        require(any(op.startswith("LDG.E") and ".CONSTANT" not in op for op in ops[last_wait + 1:sig]),
+                "MoE acc_scratch missing coherent LDG.E load between ACQBULK and PREEXIT")
+    elif family == "gdp_finish":
+        require(not any(".128" in op and ".CONSTANT" in op for op in ops),
+                "GDP finish d_Z load must not use LDG.E.128.CONSTANT")
+        require(not any((".64" in op or ".128" in op) and ".CONSTANT" in op for op in after_last),
+                "GDP finish d_ssq_last/d_Z loads after ACQBULK must not use LDG.CONSTANT")
+        require(any(op.startswith("LDG.E") and ".128" in op and ".CONSTANT" not in op for op in after_last),
+                "GDP finish missing coherent LDG.E.128 load of d_Z after ACQBULK")
+    else:
+        require(not before and after[:2] == ["LDG.E", "LDG.E"], "unexpected router loads")
+
+
+def check_pdl_rules_self_test():
+    def expect_reject(family, ops):
+        try:
+            validate_pdl_ops(family, "synthetic.o", family, ops)
+        except SystemExit:
+            return
+        raise SystemExit(f"FAIL check_pdl self-test accepted invalid {family} ops: {ops}")
+
+    # Positive cases
+    validate_pdl_ops("sdsa_decode", "s.o", "f", ["ACQBULK", "LDG.E.128", "PREEXIT"])
+    validate_pdl_ops("sdsa_verify_qmma", "s.o", "f", ["ACQBULK", "LDG.E.256", "PREEXIT"])
+    validate_pdl_ops("moe_acc_rmsnorm", "s.o", "f", ["ACQBULK", "LDG.E", "PREEXIT", "LDG.E.CONSTANT", "STG.E"])
+    validate_pdl_ops("gdp_finish", "s.o", "f", ["LDG.E.64.CONSTANT", "ACQBULK", "LDG.E.64", "LDG.E.128", "PREEXIT"])
+    validate_pdl_ops("prefill_quant", "s.o", "f", ["LDG.E.256", "STG.E.128", "ACQBULK", "PREEXIT"])
+
+    # Negative counterexamples (hoisted .CONSTANT, missing post-wait coherent loads, reversed barriers)
+    expect_reject("sdsa_decode", ["LDG.E.128.CONSTANT", "ACQBULK"])
+    expect_reject("sdsa_decode", ["ACQBULK", "LDG.E.128.CONSTANT"])
+    expect_reject("sdsa_verify_qmma", ["LDG.E.256.CONSTANT", "ACQBULK"])
+    expect_reject("sdsa_verify_qmma", ["ACQBULK", "LDG.E.256.CONSTANT"])
+    expect_reject("moe_acc_rmsnorm", ["LDG.E.CONSTANT", "ACQBULK", "PREEXIT"])
+    expect_reject("moe_acc_rmsnorm", ["ACQBULK", "LDG.E.CONSTANT", "PREEXIT"])
+    expect_reject("gdp_finish", ["LDG.E.128.CONSTANT", "ACQBULK"])
+    expect_reject("gdp_finish", ["ACQBULK", "LDG.E.64.CONSTANT", "LDG.E.128"])
+    expect_reject("prefill_quant", ["LDG.E.256", "PREEXIT", "ACQBULK"])
+    expect_reject("prefill_quant", ["LDG.E.256.CONSTANT", "ACQBULK", "PREEXIT"])
+    print("PASS PDL SASS validator self-tests (5 positive + 10 negative cases)")
+
+
 def check_pdl(directory, cuobjdump):
     """Inspect CUDA 13.0 SM121a instruction order. This does not execute a graph."""
     families = {
@@ -174,70 +286,7 @@ def check_pdl(directory, cuobjdump):
         if (exact and len(found) != expected) or (not exact and len(found) < expected):
             raise SystemExit(f"{binary} expected {'exactly ' if exact else '>='}{expected} {family} variants, found {len(found)}")
         for name, ops in found.items():
-            def require(condition, why):
-                if not condition:
-                    raise SystemExit(f"{binary} {name} {why}")
-
-            if family == "dflash2_conv":
-                require("PREEXIT" in ops, "missing PDL launch_dependents")
-                sig = ops.index("PREEXIT")
-                require(any(op.startswith("STG.") for op in ops[sig + 1:]),
-                        "folded conv_pre8_split4 signal did not precede output stores")
-                continue
-
-            if family == "prefill_quant":
-                require(not any(".CONSTANT" in op for op in ops),
-                        "prefill MXFP8 quantizer must not emit LDG.CONSTANT on dynamic activation X")
-                require("ACQBULK" in ops and "PREEXIT" in ops, "missing PDL wait/signal in prefill quantizer")
-                continue
-
-            require("ACQBULK" in ops, "missing dependency wait")
-            wait = ops.index("ACQBULK")
-            before, after = ops[:wait], ops[wait + 1:]
-            if family == "core":
-                require(sum(".256" in op for op in before) == 2, "expected two early weight loads before ACQBULK")
-                require(not any(".128" in op for op in before) and after[:1] == ["LDG.E.128"],
-                        "activation vector is missing or precedes the wait")
-                require("PREEXIT" in after, "missing PDL launch_dependents")
-            elif family == "core_r1":
-                require(sum(".256" in op for op in before) >= 1, "expected early ROWS_PER_W=1 weight load before ACQBULK")
-                require(not any(".128" in op for op in before) and any(".128" in op for op in after),
-                        "activation vector is missing or precedes the wait")
-                require("PREEXIT" in after, "missing PDL launch_dependents")
-            elif family == "prefill":
-                # Predicated cache-hinted and normal forms of the same W transfer.
-                require(before == ["UTMALDG.2D"] * 2 and after[:1] == ["UTMALDG.2D"],
-                        "unexpected first W/X TMA sequence")
-                if "ILb0ELb0ELb1ELb1E" in name:
-                    require("PREEXIT" in after and any(op.startswith("STG.") for op in after) and
-                            after.index("PREEXIT") < next(i for i, op in enumerate(after) if op.startswith("STG.")),
-                            "packed ReLU2 signal did not precede the epilogue stores")
-            elif family == "attn":
-                # One wait is on the out-of-range return path. Check the main path too.
-                copies = [i for i, op in enumerate(ops) if op.startswith("LDGSTS.")]
-                require(copies and min(copies) > max(i for i, op in enumerate(ops) if op == "ACQBULK")
-                        and ops.count("DEPBAR.LE") >= 3, "missing sparse K/V copy pipeline or waits")
-            elif family == "dflash2_proj":
-                require(any(".256" in op for op in before), "expected hoisted tile-0 NVFP4 weight load before ACQBULK")
-                require(not any(op.startswith("LDGSTS.") for op in before) and
-                        any(op.startswith("LDGSTS.") for op in after),
-                        "activation LDGSTS preceded ACQBULK or is missing")
-            elif family == "sdsa_decode":
-                require(not any(".128" in op and ".CONSTANT" in op for op in after),
-                        "SDSA decode idx_k_pool load after ACQBULK must not use LDG.E.128.CONSTANT")
-            elif family == "sdsa_verify_qmma":
-                require(not any(".256" in op and ".CONSTANT" in op for op in after),
-                        "SDSA verify idx_k_pool load after ACQBULK must not use LDG.E.256.CONSTANT")
-            elif family == "moe_acc_rmsnorm":
-                require("PREEXIT" in after, "missing PDL launch_dependents")
-                pre = after[:after.index("PREEXIT")]
-                require(not any(".CONSTANT" in op for op in pre),
-                        "MoE acc_scratch load after ACQBULK must not use LDG.CONSTANT")
-            elif family == "gdp_finish":
-                require(not any((".64" in op or ".128" in op) and ".CONSTANT" in op for op in after),
-                        "GDP finish d_ssq_last/d_Z loads after ACQBULK must not use LDG.CONSTANT")
-            else:
-                require(not before and after[:2] == ["LDG.E", "LDG.E"], "unexpected router loads")
+            validate_pdl_ops(family, binary, name, ops)
         print(f"PASS {family} instruction order in {len(found)} SM121a variants")
 
 
@@ -253,6 +302,7 @@ if __name__ == "__main__":
         parser.error("--check-pdl requires --build-dir and --arch sm_121a")
     check_sources()
     check_widening()
+    check_pdl_rules_self_test()
     if args.ptxas_log:
         check_log(args.ptxas_log, args.arch)
     if args.build_dir:

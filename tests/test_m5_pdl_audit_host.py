@@ -116,6 +116,12 @@ def audit_repo(repo: Path) -> None:
     ):
         check_pdl_helper_uses_ca(gdp, fn)
     for fn in (
+        "m5_pdl_ld_u8",
+        "m5_pdl_ld_bf16",
+        "m5_pdl_ld_u2",
+        "m5_pdl_ld_i32",
+        "m5_pdl_ld_u32",
+        "m5_pdl_ld_u4",
         "mqa_ld_256b_ca",
         "m5_pdl_ld_f4_pipe",
         "m5_pdl_ld_f32_pipe",

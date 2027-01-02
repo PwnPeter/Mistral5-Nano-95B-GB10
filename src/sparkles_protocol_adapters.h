@@ -404,7 +404,9 @@ static inline bool populate_chat_tool_call_from_obj(const std::string& id,
 
     if (replay_lookup && !out_tc.id.empty()) {
         const size_t remaining = max_prompt_bytes - total_text_bytes;
-        const std::string canon = args_obj.is_object() ? args_obj.to_json(false) : "{}";
+        JsonValue norm_args = args_obj;
+        canonicalize_json_whole_floats(norm_args);
+        const std::string canon = norm_args.is_object() ? norm_args.to_json(false) : "{}";
         bool exceeded = false;
         std::string raw_xml;
         if (replay_lookup(out_tc.id, out_tc.name, canon, remaining, raw_xml, exceeded)) {

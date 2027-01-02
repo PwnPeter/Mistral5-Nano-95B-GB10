@@ -183,7 +183,15 @@ public:
     void put(const std::string& call_id, const std::string& name,
              const std::string& canonical_args_json, const std::string& raw_xml_body) {
         if (call_id.empty() || raw_xml_body.empty()) return;
-        const size_t ebytes = call_id.size() + name.size() + canonical_args_json.size() + raw_xml_body.size();
+        std::string norm_key = canonical_args_json;
+        if (norm_key.size() <= max_entry_bytes_) {
+            JsonValue parsed;
+            if (JsonParser::parse(norm_key, parsed)) {
+                canonicalize_json_whole_floats(parsed);
+                norm_key = parsed.to_json(false);
+            }
+        }
+        const size_t ebytes = call_id.size() + name.size() + norm_key.size() + raw_xml_body.size();
         if (ebytes > max_entry_bytes_ || ebytes > max_total_bytes_) return;
 
         std::lock_guard<std::mutex> lk(mu_);
@@ -203,7 +211,7 @@ public:
         }
         order_.push_back(call_id);
         auto oit = std::prev(order_.end());
-        map_.emplace(call_id, Entry{name, canonical_args_json, raw_xml_body, ebytes, oit});
+        map_.emplace(call_id, Entry{name, std::move(norm_key), raw_xml_body, ebytes, oit});
         total_bytes_ += ebytes;
     }
 
@@ -2288,7 +2296,9 @@ static bool parse_assistant_tool_calls(const JsonValue* tcv,
         if (replay_cache && !tc.id.empty()) {
             const size_t remaining = max_prompt_bytes - total_text_bytes;
             std::string canon_json;
-            if (serialize_json_bounded(*args_ptr, false, std::min<size_t>(max_prompt_bytes, 1u * 1024u * 1024u), canon_json)) {
+            JsonValue norm_args = *args_ptr;
+            canonicalize_json_whole_floats(norm_args);
+            if (serialize_json_bounded(norm_args, false, std::min<size_t>(max_prompt_bytes, 1u * 1024u * 1024u), canon_json)) {
                 bool exceeded = false;
                 std::string raw_xml;
                 if (replay_cache->lookup_bounded(tc.id, tc.name, canon_json, remaining, raw_xml, exceeded)) {

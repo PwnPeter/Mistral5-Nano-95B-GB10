@@ -5887,6 +5887,27 @@ int test_m5_w18_consolidation_and_tool_replay() {
     CHECK(sparkles::format_m5_tool_args_override_json(R"({"timeout":120000.0})") == R"({"timeout":120000.0})",
           "ToolReplayCache raw override stays verbatim");
 
+    /* Exponent-overflow guard (must NOT silently clamp huge negative exponents to int!) */
+    {
+        std::string huge = "1";
+        huge.append(1000000u, '0');
+        huge += "e-10000000";
+        int64_t iv = -1;
+        CHECK(!sparkles::try_parse_exact_safe_int_decimal(huge, iv),
+              "saturated huge exponent must reject safe-int canonicalization");
+    }
+
+    /* ToolReplayCache canonical key alignment: {"timeout":120000} == {"timeout":120000.0} */
+    {
+        sparkles::JsonValue a, b;
+        CHECK(sparkles::JsonParser::parse(R"({"timeout":120000,"n":-0.0,"f":0.5})", a), "parse a");
+        CHECK(sparkles::JsonParser::parse(R"({"timeout":120000.0,"n":0,"f":0.5})", b), "parse b");
+        sparkles::canonicalize_json_whole_floats(a);
+        sparkles::canonicalize_json_whole_floats(b);
+        CHECK(a.to_json(false) == b.to_json(false),
+              "canonicalize_json_whole_floats aligns ToolReplayCache keys across JS float replay");
+    }
+
     std::puts("[PASS] W18 consolidation (pico12 NR=4 T<=32, tier1_ext monotonic backoff, ScreenBound guard, JS whole-float tool-arg canonicalization)");
     return 0;
 }
