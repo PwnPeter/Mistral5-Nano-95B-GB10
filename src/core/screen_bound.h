@@ -32,6 +32,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 #if defined(__CUDACC__)
 #define SPARKLES_SB_HD __host__ __device__ __forceinline__
@@ -348,6 +349,170 @@ SPARKLES_SB_HD Q4NucleusCertResult certify_q4_screened_nucleus(
                           (acc_at_cut0 >= top_p * (Z + z_pruned_ub) * (1.0f + 1e-5f));
     const bool lower_ok = (cut0 == 0u) || (acc_prev < top_p * Z * (1.0f - 1e-5f));
     res.certified = upper_ok && lower_ok;
+    return res;
+}
+
+/* Pure-C++ IEEE-754 FP16 round-to-nearest-even helper for host unit tests of B1 AffQ4-b64 MSE fit. */
+inline float affq4_round_f16_host(float f) noexcept {
+    if (!sb_isfinite(f)) return 0.0f;
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &f, sizeof(bits));
+    const uint32_t sign = (bits >> 16) & 0x8000u;
+    int32_t exp = (int32_t)((bits >> 23) & 0xFFu) - 127 + 15;
+    uint32_t man = bits & 0x007FFFFFu;
+    uint16_t h = 0u;
+    if (exp <= 0) {
+        if (exp < -10) {
+            h = (uint16_t)sign;
+        } else {
+            man |= 0x00800000u;
+            const uint32_t shift = (uint32_t)(14 - exp);
+            const uint32_t half_bit = 1u << (shift - 1u);
+            const uint32_t rem = man & ((1u << shift) - 1u);
+            uint32_t frac = man >> shift;
+            if (rem > half_bit || (rem == half_bit && (frac & 1u))) ++frac;
+            h = (uint16_t)(sign | frac);
+        }
+    } else if (exp >= 31) {
+        h = (uint16_t)(sign | 0x7BFFu);
+    } else {
+        const uint32_t rem = man & 0x1FFFu;
+        uint32_t frac = man >> 13;
+        if (rem > 0x1000u || (rem == 0x1000u && (frac & 1u))) {
+            ++frac;
+            if (frac == 0x400u) { frac = 0u; ++exp; }
+        }
+        h = (exp >= 31) ? (uint16_t)(sign | 0x7BFFu) : (uint16_t)(sign | ((uint32_t)exp << 10) | frac);
+    }
+    const uint32_t hs = ((uint32_t)(h & 0x8000u)) << 16;
+    const uint32_t he = (h >> 10) & 0x1Fu;
+    const uint32_t hm = h & 0x3FFu;
+    uint32_t obits = 0u;
+    if (he == 0u) {
+        if (hm == 0u) {
+            obits = hs;
+        } else {
+            uint32_t m = hm;
+            int32_t e = -14;
+            while ((m & 0x400u) == 0u) { m <<= 1; --e; }
+            obits = hs | ((uint32_t)(e + 127) << 23) | ((m & 0x3FFu) << 13);
+        }
+    } else {
+        obits = hs | ((he + 112u) << 23) | (hm << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &obits, sizeof(out));
+    return out;
+}
+
+struct AffQ4Block64Fit {
+    float   scale_q     = 0.0f;
+    float   min_q       = 0.0f;
+    float   err2        = 0.0f;
+    float   wq2         = 0.0f;
+    float   minmax_err2 = 0.0f;
+    uint8_t q[64]{};
+};
+
+/* Host mirror of lm_head_pca32.cuh::quant_block64_inline (9-clip-ratio + 1-step OLS + FP16 snap). */
+inline AffQ4Block64Fit affq4_fit_block64_mse_host(const float w_in[64]) noexcept {
+    AffQ4Block64Fit res{};
+    float v[64];
+    float w_min = 65000.0f, w_max = -65000.0f, sum_v = 0.0f;
+    for (int i = 0; i < 64; ++i) {
+        const float cl = (w_in[i] < -65000.0f) ? -65000.0f : ((w_in[i] > 65000.0f) ? 65000.0f : w_in[i]);
+        v[i] = cl;
+        if (cl < w_min) w_min = cl;
+        if (cl > w_max) w_max = cl;
+        sum_v += cl;
+    }
+    const float mean    = sum_v * (1.0f / 64.0f);
+    const float d_hi    = w_max - mean;
+    const float d_lo    = mean - w_min;
+    const float max_dev = (d_hi > d_lo) ? d_hi : d_lo;
+
+    auto quant4 = [](float val, float m, float s) -> uint8_t {
+        if (!(s > 0.0f)) return 0u;
+        float t = (val - m) / s;
+        if (t < 0.0f) t = 0.0f;
+        if (t > 15.0f) t = 15.0f;
+        return (uint8_t)std::nearbyintf(t);
+    };
+    auto eval_fp16 = [&](float s_in, float m_in, float& out_sq, float& out_mq) -> float {
+        const float s_cl = (s_in < 0.0f) ? 0.0f : ((s_in > 65000.0f) ? 65000.0f : s_in);
+        const float m_cl = (m_in < -65000.0f) ? -65000.0f : ((m_in > 65000.0f) ? 65000.0f : m_in);
+        out_sq = affq4_round_f16_host(s_cl);
+        out_mq = affq4_round_f16_host(m_cl);
+        float e2 = 0.0f;
+        for (int i = 0; i < 64; ++i) {
+            const uint8_t qi = quant4(v[i], out_mq, out_sq);
+            const float e = v[i] - (out_mq + (float)qi * out_sq);
+            e2 += e * e;
+        }
+        return e2;
+    };
+
+    float best_sq = 0.0f, best_mq = 0.0f;
+    float best_err2 = eval_fp16((w_max - w_min) / 15.0f, w_min, best_sq, best_mq);
+    res.minmax_err2 = best_err2;
+
+    if (max_dev > 0.0f) {
+        for (int c = 0; c < 9; ++c) {
+            const float r_c  = 1.0f - 0.08f * (float)c;
+            const float lo_r = mean - max_dev * r_c;
+            const float hi_r = mean + max_dev * r_c;
+            const float lo_c = (lo_r > w_min) ? lo_r : w_min;
+            const float hi_c = (hi_r < w_max) ? hi_r : w_max;
+            const float s_c  = (hi_c - lo_c) / 15.0f;
+            if (c > 0) {
+                float d_sq = 0.0f, d_mq = 0.0f;
+                const float d_err2 = eval_fp16(s_c, lo_c, d_sq, d_mq);
+                if (d_err2 < best_err2) {
+                    best_err2 = d_err2;
+                    best_sq   = d_sq;
+                    best_mq   = d_mq;
+                }
+            }
+            float sq = 0.0f, sq2 = 0.0f, svq = 0.0f;
+            for (int i = 0; i < 64; ++i) {
+                const float qf = (float)quant4(v[i], lo_c, s_c);
+                sq  += qf;
+                sq2 += qf * qf;
+                svq += v[i] * qf;
+            }
+            const float denom = 64.0f * sq2 - sq * sq;
+            float s_cand = s_c, m_cand = lo_c;
+            if (denom > 1e-6f) {
+                const float s_ols = (64.0f * svq - sq * sum_v) / denom;
+                const float s_pos = (s_ols > 0.0f) ? s_ols : 0.0f;
+                const float m_ols = (sum_v - s_pos * sq) / 64.0f;
+                if (sb_isfinite(s_pos) && sb_isfinite(m_ols)) {
+                    s_cand = s_pos;
+                    m_cand = m_ols;
+                }
+            }
+            float c_sq = 0.0f, c_mq = 0.0f;
+            const float c_err2 = eval_fp16(s_cand, m_cand, c_sq, c_mq);
+            if (c_err2 < best_err2) {
+                best_err2 = c_err2;
+                best_sq   = c_sq;
+                best_mq   = c_mq;
+            }
+        }
+    }
+
+    res.scale_q = best_sq;
+    res.min_q   = best_mq;
+    float e2 = 0.0f, wq2 = 0.0f;
+    for (int i = 0; i < 64; ++i) {
+        res.q[i] = quant4(v[i], best_mq, best_sq);
+        const float wq = best_mq + (float)res.q[i] * best_sq;
+        const float e  = v[i] - wq;
+        e2  += e * e;
+        wq2 += wq * wq;
+    }
+    res.err2 = e2;
+    res.wq2  = wq2;
     return res;
 }
 

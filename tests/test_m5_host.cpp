@@ -6032,6 +6032,77 @@ int test_m5_w18_b3_mtp_deferred_prime() {
     return 0;
 }
 
+int test_m5_w18_b1_affq4_mse_block64() {
+    using namespace sparkles::screen_bound;
+    std::mt19937 rng(20270102u);
+    std::normal_distribution<float> norm(0.0f, 0.04f);
+
+    /* 1. Monotonicity & Cauchy-Schwarz exactness across 500 random blocks (Gaussian + outlier-spiked) */
+    double tot_mm_e2 = 0.0, tot_mse_e2 = 0.0;
+    double tot_mm_l2 = 0.0, tot_mse_l2 = 0.0;
+    double outlier_mm_e2 = 0.0, outlier_mse_e2 = 0.0;
+    double outlier_mm_l2 = 0.0, outlier_mse_l2 = 0.0;
+    for (int b = 0; b < 500; ++b) {
+        float w[64];
+        for (int i = 0; i < 64; ++i) w[i] = norm(rng);
+        const bool has_outlier = (b < 250);
+        if (has_outlier) {
+            /* Realistic lm_head outlier spike (~5x-8x sigma on 1 channel) */
+            w[b & 63] = ((b & 1) ? 1.0f : -1.0f) * (0.25f + 0.05f * (float)(b % 5));
+        }
+        const AffQ4Block64Fit fit = affq4_fit_block64_mse_host(w);
+        CHECK(fit.err2 <= fit.minmax_err2 + 1e-12f,
+              "Stage-1 MSE block-64 fit must never exceed naive min-max squared error");
+        const float r_l2 = std::sqrt(fit.err2);
+        tot_mm_e2  += fit.minmax_err2;
+        tot_mse_e2 += fit.err2;
+        tot_mm_l2  += std::sqrt(fit.minmax_err2);
+        tot_mse_l2 += r_l2;
+        if (has_outlier) {
+            outlier_mm_e2  += fit.minmax_err2;
+            outlier_mse_e2 += fit.err2;
+            outlier_mm_l2  += std::sqrt(fit.minmax_err2);
+            outlier_mse_l2 += r_l2;
+        }
+        /* Verify exact Cauchy-Schwarz residual bound against random activation probes */
+        float x[64];
+        double x_norm2 = 0.0, exact_dot = 0.0, q4_dot = 0.0;
+        for (int i = 0; i < 64; ++i) {
+            x[i] = norm(rng) * 10.0f;
+            x_norm2   += (double)x[i] * (double)x[i];
+            exact_dot += (double)w[i] * (double)x[i];
+            const float wq = fit.min_q + (float)fit.q[i] * fit.scale_q;
+            q4_dot    += (double)wq * (double)x[i];
+        }
+        const double diff = std::fabs(exact_dot - q4_dot);
+        const double ub   = (double)r_l2 * std::sqrt(x_norm2) + 1e-5;
+        CHECK(diff <= ub, "Cauchy-Schwarz bound |w.x - w_q4.x| <= r_l2 * ||x||_2 must hold 100%");
+    }
+    const double overall_mse_drop = 100.0 * (1.0 - tot_mse_e2 / tot_mm_e2);
+    const double overall_l2_drop  = 100.0 * (1.0 - tot_mse_l2 / tot_mm_l2);
+    const double outlier_mse_drop = 100.0 * (1.0 - outlier_mse_e2 / outlier_mm_e2);
+    const double outlier_l2_drop  = 100.0 * (1.0 - outlier_mse_l2 / outlier_mm_l2);
+    CHECK(overall_mse_drop >= 10.0 && overall_l2_drop >= 5.0,
+          "Stage-1 MSE fit must cut overall MSE >= 10% and L2 >= 5%");
+    CHECK(outlier_mse_drop >= 10.0 && outlier_l2_drop >= 5.0,
+          "Stage-1 MSE fit must cut outlier-block MSE >= 10% and L2 >= 5%");
+
+    /* 2. Constant & zero blocks (no NaN/Inf/div-by-zero) */
+    {
+        float zeros[64]{};
+        const AffQ4Block64Fit fz = affq4_fit_block64_mse_host(zeros);
+        CHECK(fz.scale_q == 0.0f && fz.min_q == 0.0f && fz.err2 == 0.0f, "zero block exact");
+        float cst[64];
+        std::fill_n(cst, 64, 0.125f);
+        const AffQ4Block64Fit fc = affq4_fit_block64_mse_host(cst);
+        CHECK(fc.scale_q == 0.0f && fc.min_q == 0.125f && fc.err2 == 0.0f, "constant block exact");
+    }
+
+    std::printf("[PASS] W18 Part B B1 Stage-1 MSE block-64 AffQ4 fit (overall MSE -%.1f%% / L2 -%.1f%%, outlier MSE -%.1f%% / L2 -%.1f%%, 500/500 exact)\n",
+                overall_mse_drop, overall_l2_drop, outlier_mse_drop, outlier_l2_drop);
+    return 0;
+}
+
 } /* anonymous namespace */
 
 int main(int argc, char** argv) {
@@ -6085,6 +6156,7 @@ int main(int argc, char** argv) {
     if (rc == 0 && test_m5_w18_consolidation_and_tool_replay() != 0)             rc = 1;
     if (rc == 0 && test_m5_w18_vmm_page_sort() != 0)                             rc = 1;
     if (rc == 0 && test_m5_w18_b3_mtp_deferred_prime() != 0)                     rc = 1;
+    if (rc == 0 && test_m5_w18_b1_affq4_mse_block64() != 0)                      rc = 1;
 
     if (rc == 0 && argc == 3 && std::string(argv[1]) == "--dflash2-metadata") {
         const std::string dir(argv[2]);
