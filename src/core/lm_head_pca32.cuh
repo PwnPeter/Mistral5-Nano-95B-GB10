@@ -706,7 +706,8 @@ __global__ void __launch_bounds__(256, 2) k_build_q4_b64_table(
         if (tid < 16u) {
             const uint32_t row = r_base + tid;
             if (row < V) {
-                if (s_nf[tid] != 0u || !isfinite(s_err2[tid]) || !isfinite(s_sq2[tid]) || !isfinite(s_m2[tid])) {
+                if (s_nf[tid] != 0u || !isfinite(s_err2[tid]) || !isfinite(s_wq2[tid]) ||
+                    !isfinite(s_sq2[tid]) || !isfinite(s_m2[tid])) {
                     /* Force exact BF16/MXFP8 fallback for rows with non-finite weights via saw_nan. */
                     dst_row_err_l2[row] = nanf("");
                 } else {

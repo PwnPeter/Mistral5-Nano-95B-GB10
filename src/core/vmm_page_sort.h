@@ -186,7 +186,8 @@ private:
 
     struct MappedSlab {
         CUdeviceptr                               va           = 0;
-        size_t                                    mapped_bytes = 0u;
+        size_t                                    va_bytes     = 0u; /* reserved VA range owned by this slab (0 if sub-range) */
+        size_t                                    mapped_bytes = 0u; /* currently mapped bytes needing cuMemUnmap */
         std::vector<CUmemGenericAllocationHandle> handles;
     };
 
@@ -282,15 +283,20 @@ inline bool VmmPageKindAllocator::release_mapped_slab(MappedSlab& s) {
     bool all_ok = true;
     if (s.va != 0 && s.mapped_bytes > 0u) {
         if (api.cuMemUnmap(s.va, s.mapped_bytes) == CUDA_SUCCESS) {
-            if (api.cuMemAddressFree(s.va, s.mapped_bytes) == CUDA_SUCCESS) {
-                s.va           = 0;
-                s.mapped_bytes = 0u;
-            } else {
-                all_ok = false;
-            }
+            /* Mark unmapped immediately so a retry after cuMemAddressFree/cuMemRelease
+             * failure never double-unmaps an already-unmapped VA range. */
+            s.mapped_bytes = 0u;
         } else {
             /* Do NOT free VA or release handles while mapping could still be live. */
             return false;
+        }
+    }
+    if (s.mapped_bytes == 0u && s.va != 0 && s.va_bytes > 0u) {
+        if (api.cuMemAddressFree(s.va, s.va_bytes) == CUDA_SUCCESS) {
+            s.va       = 0;
+            s.va_bytes = 0u;
+        } else {
+            all_ok = false;
         }
     }
     std::vector<CUmemGenericAllocationHandle> remaining;
@@ -341,13 +347,22 @@ inline bool VmmPageKindAllocator::destroy_probe_resources() {
                     all_ok   = false;
                 }
             }
-            if (unmap_ok && stream_ok) {
+            bool probe_va_quarantined = false;
+            for (const MappedSlab& q : quarantined_slabs_) {
+                if (q.mapped_bytes > 0u && q.va >= probe_va_ && q.va < probe_va_ + probe_va_size_) {
+                    probe_va_quarantined = true;
+                    break;
+                }
+            }
+            if (unmap_ok && stream_ok && !probe_va_quarantined) {
                 if (api.cuMemAddressFree(probe_va_, probe_va_size_) == CUDA_SUCCESS) {
                     probe_va_      = 0;
                     probe_va_size_ = 0u;
                 } else {
                     all_ok = false;
                 }
+            } else if (probe_va_quarantined) {
+                all_ok = false;
             }
         }
         if (anchor_handle_ != 0 && !anchor_mapped_ && stream_ok) {
@@ -426,7 +441,13 @@ inline bool VmmPageKindAllocator::probe_batch(size_t n_pages, bool initial_gate)
     for (size_t i = 0u; i < n_pages; ++i) {
         CUmemGenericAllocationHandle h = 0;
         if (api.cuMemCreate(&h, page_bytes_, &prop, 0) != CUDA_SUCCESS || h == 0) {
-            for (CUmemGenericAllocationHandle oh : cands) (void)api.cuMemRelease(oh);
+            for (CUmemGenericAllocationHandle oh : cands) {
+                if (api.cuMemRelease(oh) != CUDA_SUCCESS) {
+                    MappedSlab q{};
+                    q.handles.push_back(oh);
+                    quarantined_slabs_.push_back(std::move(q));
+                }
+            }
             return false;
         }
         cands.push_back(h);
@@ -540,7 +561,13 @@ inline bool VmmPageKindAllocator::probe_batch(size_t n_pages, bool initial_gate)
         const bool pass = classify_page_latencies(timings, min_spread, kinds, spread, &p50);
         stats_.spread_pct = spread;
         if (!pass) {
-            for (CUmemGenericAllocationHandle h : cands) (void)api.cuMemRelease(h);
+            for (CUmemGenericAllocationHandle h : cands) {
+                if (api.cuMemRelease(h) != CUDA_SUCCESS) {
+                    MappedSlab q{};
+                    q.handles.push_back(h);
+                    quarantined_slabs_.push_back(std::move(q));
+                }
+            }
             return false;
         }
         ref_p50_ms_ = p50;
@@ -687,6 +714,7 @@ inline bool VmmPageKindAllocator::alloc_sorted(size_t bytes, void*& out_ptr) {
 
     MappedSlab slab{};
     slab.va           = va;
+    slab.va_bytes     = aligned;
     slab.mapped_bytes = aligned;
     slab.handles.reserve(n_pages);
 

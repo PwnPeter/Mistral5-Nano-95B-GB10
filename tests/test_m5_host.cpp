@@ -6061,20 +6061,23 @@ int test_m5_w18_b1_affq4_mse_block64() {
     std::mt19937 rng(20270102u);
     std::normal_distribution<float> norm(0.0f, 0.04f);
 
-    /* Helper: exact IEEE-754 FP16 4-term depth-4 FMA chain simulator matching k_q4_screen_gemv_t1 */
+    /* Helper: exact IEEE-754 FP16 4-term depth-4 FMA chain simulator matching k_q4_screen_gemv_t1's
+     * EXACT stride-4 dot_q4_u32_pair lane layout (4 groups of 16, each with 4 stride-4 HFMA2 lanes!). */
     auto sim_fp16_block64_dot = [](const AffQ4Block64Fit& fit, const float x[64]) -> float {
         float acc_q = 0.0f;
         float sum_x = 0.0f;
-        for (int chain = 0; chain < 16; ++chain) {
-            float c = 0.0f;
-            for (int k = 0; k < 4; ++k) {
-                const int idx = chain * 4 + k;
-                const float qf = affq4_round_f16_host((float)fit.q[idx]);
-                const float xf = affq4_round_f16_host(x[idx]);
-                c = affq4_round_f16_host(std::fma(qf, xf, c));
-                sum_x += xf;
+        for (int grp = 0; grp < 4; ++grp) {
+            float lane_acc[4]{0.0f, 0.0f, 0.0f, 0.0f};
+            for (int step = 0; step < 4; ++step) {
+                for (int sub = 0; sub < 4; ++sub) {
+                    const int idx = grp * 16 + step * 4 + sub;
+                    const float qf = affq4_round_f16_host((float)fit.q[idx]);
+                    const float xf = affq4_round_f16_host(x[idx]);
+                    lane_acc[sub] = affq4_round_f16_host(std::fma(qf, xf, lane_acc[sub]));
+                    sum_x += xf;
+                }
             }
-            acc_q += c;
+            acc_q += (lane_acc[0] + lane_acc[1]) + (lane_acc[2] + lane_acc[3]);
         }
         return fit.scale_q * acc_q + fit.min_q * sum_x;
     };
@@ -6130,18 +6133,22 @@ int test_m5_w18_b1_affq4_mse_block64() {
           "Stage-1 MSE fit must cut outlier-block MSE >= 10% and L2 >= 5%");
 
     /* 2. P0-01 Adversarial Catastrophic Affine Cancellation Counterexample (H=3072, 48 blocks of 64):
-     *    w[0] = -15/128, w[1..63] = 0; x[0..3] = 0; x[4k..4k+3] = (4, 2.09375, 2.09375, 2.09375).
+     *    w[0] = -15/128, w[1..63] = 0; in k_q4_screen_gemv_t1 stride-4 layout, lane sub=0 of group 0
+     *    carries elem 0 (zeroed), while the other 15 depth-4 FMA chains carry (4, 2.09375, 2.09375, 2.09375).
      *    Exact dot = 0, exact weight residual = 0, yet FP16 depth-4 FMA loses -0.52734375!
      *    Sound Higham bound MUST guarantee z_hat + err_l2 * ||x||_2 >= z_exact = 0. */
     {
         float w_blk[64]{};
         w_blk[0] = -15.0f / 128.0f;
         float x_blk[64]{};
-        for (int ch = 1; ch < 16; ++ch) {
-            x_blk[ch * 4 + 0] = 4.0f;
-            x_blk[ch * 4 + 1] = 2.09375f;
-            x_blk[ch * 4 + 2] = 2.09375f;
-            x_blk[ch * 4 + 3] = 2.09375f;
+        for (int grp = 0; grp < 4; ++grp) {
+            for (int sub = 0; sub < 4; ++sub) {
+                if (grp == 0 && sub == 0) continue; /* zero the chain containing w[0] */
+                x_blk[grp * 16 + 0 * 4 + sub] = 4.0f;
+                x_blk[grp * 16 + 1 * 4 + sub] = 2.09375f;
+                x_blk[grp * 16 + 2 * 4 + sub] = 2.09375f;
+                x_blk[grp * 16 + 3 * 4 + sub] = 2.09375f;
+            }
         }
         const AffQ4Block64Fit fit = affq4_fit_block64_mse_host(w_blk);
         CHECK(!fit.nonfinite && fit.err2 == 0.0f, "adversarial block has zero quantization residual");
@@ -6153,12 +6160,17 @@ int test_m5_w18_b1_affq4_mse_block64() {
         const float err_l2_row = affq4_row_err_bound_host(
             48.0f * fit.err2, 48.0f * fit.sq2, 48.0f * fit.m2, fit.nonfinite);
         const double ub_row = z_hat_row + (double)err_l2_row * std::sqrt(x_norm2_row);
-        CHECK(z_hat_row < -0.50, "reproduced exact FP16 FMA cancellation error (~ -0.52734375)");
+        CHECK(z_hat_row < -0.50, "reproduced exact FP16 FMA cancellation error (~ -0.52734375) on CUDA stride-4 layout");
         CHECK(ub_row >= 0.0, "P0-01 sound bound MUST dominate z_exact=0 on catastrophic affine cancellation!");
     }
 
-    /* 3. P0-02 Unclipped source weight (> 65000) & non-finite fallback */
+    /* 3. P0-02 Unclipped source weight (> 65000), IEEE FP16 overflow, & non-finite fallback */
     {
+        CHECK(std::isinf(affq4_round_f16_host(65520.0f)) && affq4_round_f16_host(65520.0f) > 0.0f,
+              "IEEE-754 FP16 overflow at >= 65520 must return +Inf matching CUDA __float2half_rn");
+        CHECK(std::isinf(affq4_round_f16_host(-65520.0f)) && affq4_round_f16_host(-65520.0f) < 0.0f,
+              "IEEE-754 FP16 overflow at <= -65520 must return -Inf matching CUDA __float2half_rn");
+
         float w_big[64]{};
         w_big[0] = 65536.0f; /* finite BF16 > 65000 */
         const AffQ4Block64Fit fb = affq4_fit_block64_mse_host(w_big);

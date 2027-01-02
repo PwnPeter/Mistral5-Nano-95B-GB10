@@ -352,9 +352,10 @@ SPARKLES_SB_HD Q4NucleusCertResult certify_q4_screened_nucleus(
     return res;
 }
 
-/* Pure-C++ IEEE-754 FP16 round-to-nearest-even helper for host unit tests of B1 AffQ4-b64 MSE fit. */
+/* Pure-C++ IEEE-754 FP16 round-to-nearest-even helper matching CUDA __float2half_rn
+ * (including ±Inf overflow at |f| >= 65520 and NaN propagation) for host unit tests of B1. */
 inline float affq4_round_f16_host(float f) noexcept {
-    if (!sb_isfinite(f)) return 0.0f;
+    if (!sb_isfinite(f)) return f;
     uint32_t bits = 0u;
     std::memcpy(&bits, &f, sizeof(bits));
     const uint32_t sign = (bits >> 16) & 0x8000u;
@@ -374,7 +375,7 @@ inline float affq4_round_f16_host(float f) noexcept {
             h = (uint16_t)(sign | frac);
         }
     } else if (exp >= 31) {
-        h = (uint16_t)(sign | 0x7BFFu);
+        h = (uint16_t)(sign | 0x7C00u);
     } else {
         const uint32_t rem = man & 0x1FFFu;
         uint32_t frac = man >> 13;
@@ -382,7 +383,7 @@ inline float affq4_round_f16_host(float f) noexcept {
             ++frac;
             if (frac == 0x400u) { frac = 0u; ++exp; }
         }
-        h = (exp >= 31) ? (uint16_t)(sign | 0x7BFFu) : (uint16_t)(sign | ((uint32_t)exp << 10) | frac);
+        h = (exp >= 31) ? (uint16_t)(sign | 0x7C00u) : (uint16_t)(sign | ((uint32_t)exp << 10) | frac);
     }
     const uint32_t hs = ((uint32_t)(h & 0x8000u)) << 16;
     const uint32_t he = (h >> 10) & 0x1Fu;
@@ -397,6 +398,8 @@ inline float affq4_round_f16_host(float f) noexcept {
             while ((m & 0x400u) == 0u) { m <<= 1; --e; }
             obits = hs | ((uint32_t)(e + 127) << 23) | ((m & 0x3FFu) << 13);
         }
+    } else if (he == 31u) {
+        obits = hs | 0x7F800000u | (hm << 13);
     } else {
         obits = hs | ((he + 112u) << 23) | (hm << 13);
     }

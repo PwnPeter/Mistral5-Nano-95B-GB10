@@ -5727,7 +5727,7 @@ bool try_launch_gdp_w16(
     unsigned T, unsigned heads, float norm_eps, bool has_g_clamp, float g_clamp_val,
     cudaStream_t stream)
 {
-    static const bool enabled = m5_gdp_parse_bool_env("SPARKLES_M5_GDP_PREFILL_W16", true);
+    static const bool enabled = m5_gdp_parse_bool_env(std::getenv("SPARKLES_M5_GDP_PREFILL_W16"), true);
     if (!enabled) return false;
     if (GdpWyScratchState::is_stream_capturing(stream)) return false;
 

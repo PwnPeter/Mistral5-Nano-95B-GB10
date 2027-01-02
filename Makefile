@@ -1,6 +1,7 @@
 CUDA_HOME ?= /usr/local/cuda-13.5
+CUDA_ARCH ?= 121a
 NVCC      := $(CUDA_HOME)/bin/nvcc
-ARCH_FLAG := -gencode arch=compute_121a,code=sm_121a
+ARCH_FLAG ?= -gencode arch=compute_$(CUDA_ARCH),code=sm_$(CUDA_ARCH)
 NVCCFLAGS := $(ARCH_FLAG) -O3 -lineinfo -std=c++17 --ptxas-options=--warn-on-local-memory-usage -Xcompiler "-Wall -Wextra -Wno-unused-parameter -pthread" -Isrc -I$(CUDA_HOME)/include
 LDFLAGS   := -L$(CUDA_HOME)/lib64 -Xlinker -rpath,$(CUDA_HOME)/compat:$(CUDA_HOME)/lib64 -lcublasLt -lcublas -lpthread
 
