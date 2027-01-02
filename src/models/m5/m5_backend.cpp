@@ -524,6 +524,19 @@ public:
         return m5_engine_set_slot_vocab_mask(eng_, sess, mask_words, num_words);
     }
 
+    bool supports_in_step_grammar_verify() const override { return true; }
+
+    void set_slot_grammar_verifier(uint32_t sess, const SlotGrammarVerifier* verifier) override {
+        if (!verifier || !verifier->validate_and_fill_mask) {
+            m5_engine_set_slot_grammar_verifier(eng_, sess, nullptr);
+            return;
+        }
+        M5SlotGrammarVerifier mv{};
+        mv.validate_and_fill_mask = verifier->validate_and_fill_mask;
+        mv.ctx                    = verifier->ctx;
+        m5_engine_set_slot_grammar_verifier(eng_, sess, &mv);
+    }
+
 private:
     M5Engine*           eng_ = nullptr;
     BackendCapabilities caps_{};

@@ -5545,6 +5545,9 @@ void m5_engine_set_active_slots(M5Engine* eng, uint32_t active_slots) {
 
 void m5_engine_reset_session(M5Engine* eng, uint32_t sess) {
     if (!eng || sess >= eng->opts.max_batch) return;
+    if (sess < eng->slot_grammar_verifier.size()) {
+        eng->slot_grammar_verifier[sess] = M5SlotGrammarVerifier{};
+    }
     eng->clear_slot_snap_links(sess);
     eng->sess_pos[sess] = 0u;
     m5_df_reset(eng, sess);
@@ -5581,6 +5584,15 @@ void m5_engine_set_slot_spec_stop_token(M5Engine* eng, uint32_t sess, int32_t st
         eng->slot_spec_stop_tok.resize(eng->opts.max_batch, -1);
     }
     eng->slot_spec_stop_tok[sess] = stop_tok;
+}
+
+void m5_engine_set_slot_grammar_verifier(M5Engine* eng, uint32_t sess,
+                                         const M5SlotGrammarVerifier* verifier) {
+    if (!eng || sess >= eng->opts.max_batch) return;
+    if (sess >= eng->slot_grammar_verifier.size()) {
+        eng->slot_grammar_verifier.resize(eng->opts.max_batch, M5SlotGrammarVerifier{});
+    }
+    eng->slot_grammar_verifier[sess] = verifier ? *verifier : M5SlotGrammarVerifier{};
 }
 
 bool m5_engine_set_slot_vocab_mask(M5Engine* eng, uint32_t sess, const uint32_t* mask_words, uint32_t num_words) {

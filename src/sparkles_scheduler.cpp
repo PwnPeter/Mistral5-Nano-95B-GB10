@@ -55,6 +55,13 @@ static uint32_t ckpt_nminus1_chat_min_tokens() {
     return cached;
 }
 
+static bool parse_json_spec_env() {
+    const char* v = getenv("SPARKLES_JSON_SPEC");
+    if (!v || !*v) return true;
+    return strcmp(v, "0") != 0 && strcmp(v, "false") != 0 &&
+           strcmp(v, "FALSE") != 0 && strcmp(v, "off") != 0;
+}
+
 static uint32_t parse_concurrent_prefill_quantum_env(uint32_t default_val) {
     const uint32_t fallback = std::max(16u, default_val);
     const char* v = getenv("SPARKLES_CONCURRENT_PREFILL_QUANTUM");
@@ -1186,6 +1193,9 @@ struct SparklesScheduler::Impl {
     int32_t           last_prefill_slot = -1;
     uint32_t          prefill_leader_streak = 0u;
     bool              decoupled_spec_turn = false;
+    uint32_t          decoupled_fresh_burst = 0u;
+    bool              json_spec_enabled = true;
+    bool              completion_aligned_prefill = true;
     uint32_t          srpt_fifo_band = 4096u;
     PrefillGangConfig prefill_gang{};   /* Long-prompt gang prefill (sparkles_prefill_gang.h) */
 
@@ -1233,6 +1243,8 @@ struct SparklesScheduler::Impl {
         max_pages_per_seq = caps.max_pages_per_seq;
         srpt_fifo_band    = parse_srpt_fifo_band_env();
         prefill_gang      = prefill_gang_config_from_env();
+        json_spec_enabled = parse_json_spec_env();
+        completion_aligned_prefill = completion_aligned_prefill_from_env();
         concurrent_prefill_q     = parse_concurrent_prefill_quantum_env(cfg.concurrent_prefill_quantum);
         uma_evict_min_free_bytes = resolve_uma_evict_min_free_bytes(cfg.uma_evict_min_free_gib);
         if (paged_kv) {
@@ -1574,8 +1586,78 @@ struct SparklesScheduler::Impl {
         return cfg.tool_call_open_id >= 0 && cfg.tool_args_id >= 0 && tool_name_guard_env_enabled();
     }
 
+    static uint32_t constrained_session_validate_and_fill_cb(
+        void* ctx,
+        const int32_t* unmasked_toks,
+        uint32_t cnt,
+        uint32_t* mask_words,
+        uint32_t num_words)
+    {
+        const auto* sess = static_cast<const ConstrainedDecodeSession*>(ctx);
+        if (!sess) return cnt;
+        ConstrainedDecodeSession state_at_fail = *sess;
+        const uint32_t valid_k = sess->count_valid_prefix(unmasked_toks, cnt, &state_at_fail);
+        if (valid_k < cnt && mask_words && num_words > 0u) {
+            state_at_fail.fill_allowed_mask(mask_words, num_words);
+        }
+        return valid_k;
+    }
+
+    static bool slot_is_greedy_no_pres(const ActiveRequest& ar) {
+        return (ar.sampling.temperature <= 0.0f || ar.sampling.top_k == 1u) &&
+               (ar.sampling.presence_penalty == 0.0f);
+    }
+
+    bool slot_can_spec_with_grammar(const ActiveRequest& ar) const {
+        if (!ar.constrained_session) return true;
+        if (!json_spec_enabled || ar.spec.return_gen_logprobs) return false;
+        if (!backend->supports_in_step_grammar_verify()) return false;
+        if (!ar.constrained_session->needs_mask()) {
+            if (ar.constrained_session->phase() == ConstrainedDecodeSession::Phase::IN_THINK) {
+                return cfg.think_close_id >= 0;
+            }
+            return true;
+        }
+        return caps.has_vocab_mask && slot_is_greedy_no_pres(ar);
+    }
+
+    bool slot_should_init_spec(const ActiveRequest& ar, const Slot& sl) const {
+        if (!(sl.mtp_valid || sl.df_valid)) return false;
+        if (!ar.constrained_session) return true;
+        if (slot_can_spec_with_grammar(ar)) return true;
+        /* Keep MTP/DF2 warm across prefill if THINK_MAY_OPEN can open [THINK] on step 0. */
+        return json_spec_enabled &&
+               backend->supports_in_step_grammar_verify() &&
+               cfg.think_close_id >= 0 &&
+               ar.constrained_session->phase() == ConstrainedDecodeSession::Phase::THINK_MAY_OPEN;
+    }
+
     bool slot_has_active_decode_mask(const ActiveRequest& ar) const {
-        return (ar.constrained_session != nullptr) || ar.tool_name_guard.active();
+        if (ar.tool_name_guard.active()) return true;
+        if (ar.constrained_session != nullptr) {
+            return !slot_can_spec_with_grammar(ar);
+        }
+        return false;
+    }
+
+    void apply_slot_grammar_verifier(const Slot& sl) {
+        if (!backend->supports_in_step_grammar_verify()) return;
+        if (sl.req && sl.req->constrained_session &&
+            json_spec_enabled && caps.has_vocab_mask &&
+            slot_is_greedy_no_pres(*sl.req)) {
+            SparklesBackend::SlotGrammarVerifier gv{};
+            gv.validate_and_fill_mask = &constrained_session_validate_and_fill_cb;
+            gv.ctx                    = sl.req->constrained_session.get();
+            backend->set_slot_grammar_verifier(sl.slot_id, &gv);
+        } else {
+            backend->set_slot_grammar_verifier(sl.slot_id, nullptr);
+        }
+    }
+
+    void clear_slot_grammar_verifier(const Slot& sl) {
+        if (backend->supports_in_step_grammar_verify()) {
+            backend->set_slot_grammar_verifier(sl.slot_id, nullptr);
+        }
     }
 
     uint32_t find_tool_guard_trunc_len(const ActiveRequest& ar,
@@ -1640,7 +1722,13 @@ struct SparklesScheduler::Impl {
 
     void apply_slot_spec_stop(const Slot& sl) {
         int32_t stop_tok = -1;
-        if (sl.req && tool_name_guard_config_supported()) {
+        if (sl.req && sl.req->constrained_session &&
+            sl.req->constrained_session->phase() == ConstrainedDecodeSession::Phase::IN_THINK &&
+            cfg.think_close_id >= 0) {
+            /* Transactional stop right at [/THINK] before entering JSON_BODY (protects
+             * stochastic T>0 requests & guarantees clean phase handoff). */
+            stop_tok = cfg.think_close_id;
+        } else if (sl.req && tool_name_guard_config_supported()) {
             const ActiveRequest& ar = *sl.req;
             /* Always arm [TOOL_CALLS] stop token (including during [THINK]) so a single burst
              * emitting `[/THINK] [TOOL_CALLS] invalid_name` truncates cleanly at [TOOL_CALLS];
@@ -1739,6 +1827,7 @@ struct SparklesScheduler::Impl {
             backend->set_slot_steering(sl.slot_id, -1, 0.0f, 0.0f, false, false);
         }
         clear_slot_vocab_mask(sl);
+        clear_slot_grammar_verifier(sl);
         backend->set_slot_spec_stop_token(sl.slot_id, -1);
     }
 
@@ -3038,6 +3127,7 @@ struct SparklesScheduler::Impl {
             backend->set_slot_steering(sl.slot_id, -1, 0.0f, 0.0f, false, false);
         }
         clear_slot_vocab_mask(sl);
+        clear_slot_grammar_verifier(sl);
         backend->set_slot_spec_stop_token(sl.slot_id, -1);
         if (keep_warm_idle && sl.pos > 0u) {
             sl.state = SlotState::IDLE;
@@ -3527,7 +3617,7 @@ struct SparklesScheduler::Impl {
             return true;
         }
 
-        const bool init_spec = !ar.constrained_session && (sl.mtp_valid || sl.df_valid);
+        const bool init_spec = slot_should_init_spec(ar, sl);
         if (!init_spec) {
             sl.mtp_valid = false;
             sl.df_valid  = false;
@@ -3610,6 +3700,13 @@ struct SparklesScheduler::Impl {
 
         complete_slot_prefill_chunk(sl, chunk, save_ckpt_type, ckpt_idx_hit, is_last, first_tok, mono_sec(),
                                     first_tok_lp, has_first_tok_lp);
+        /* W18 B2: Same-tick post-snapshot tiny-tail flush when no active decoders compete. */
+        if (sl.state == SlotState::PREFILLING && sl.req && !use_logprob_prefill) {
+            const uint32_t rem_tail = (uint32_t)sl.req->effective_tokens.size() - sl.req->prefill_offset;
+            if (should_flush_post_snapshot_tail(completion_aligned_prefill, active_decodes, save_ckpt_type, rem_tail)) {
+                return run_prefill_slice(sl, active_decodes);
+            }
+        }
         return true;
     }
 
@@ -3660,6 +3757,7 @@ struct SparklesScheduler::Impl {
                                          sticky.data(), in_gang.data());
         }
         bool gang_pending = (gang_n >= 2u);
+        bool finished_any = false;
 
         for (size_t i = 0u; i < K && rem_budget > 0u && active_in_wave < max_wave_seqs; ++i) {
             if (in_gang[i]) {
@@ -3677,6 +3775,7 @@ struct SparklesScheduler::Impl {
                         if (planned > 0u) {
                             alloc[j]    = planned;
                             hit_ckpt[j] = (ckpt_t != 0u);
+                            if (ckpt_t == 0u && planned >= rem[j]) finished_any = true;
                             rem_budget -= planned;
                             ++active_in_wave;
                             ++served;
@@ -3689,6 +3788,11 @@ struct SparklesScheduler::Impl {
                 /* Budget too small for a meaningful split: plain SRPT for this wave. */
                 std::fill(in_gang.begin(), in_gang.end(), 0u);
             }
+            const uint32_t wave_tokens = budget - rem_budget;
+            if (should_yield_completion_aligned_wave(
+                    completion_aligned_prefill, finished_any, rem[i], rem_budget, wave_tokens, budget)) {
+                break;
+            }
             const uint32_t cap_i = is_starved[i] ? std::min(rem[i], starve_cap) : rem[i];
             uint32_t take = std::min(cap_i, rem_budget);
             if (take < rem[i] && (active_in_wave > 0u || take >= 32u)) {
@@ -3700,13 +3804,14 @@ struct SparklesScheduler::Impl {
                 if (planned > 0u) {
                     alloc[i]    = planned;
                     hit_ckpt[i] = (ckpt_t != 0u);
+                    if (ckpt_t == 0u && planned >= rem[i]) finished_any = true;
                     const uint32_t charge = (ckpt_t != 0u && planned >= (budget >> 1)) ? take : planned;
                     rem_budget -= charge;
                     ++active_in_wave;
                 }
             }
         }
-        if (rem_budget > 0u) {
+        if (rem_budget > 0u && !(completion_aligned_prefill && finished_any)) {
             for (size_t i = 0u; i < K && rem_budget > 0u; ++i) {
                 if (alloc[i] == 0u || hit_ckpt[i]) continue;
                 const uint32_t avail = rem[i] - alloc[i];
@@ -3955,7 +4060,7 @@ struct SparklesScheduler::Impl {
             const WaveEntry& we = wave[i];
             Slot& sl = slots[we.slot_idx];
             ActiveRequest& ar = *sl.req;
-            const bool init_spec = !ar.constrained_session && (sl.mtp_valid || sl.df_valid);
+            const bool init_spec = slot_should_init_spec(ar, sl);
             if (!init_spec) {
                 sl.mtp_valid = false;
                 sl.df_valid  = false;
@@ -3985,10 +4090,108 @@ struct SparklesScheduler::Impl {
         }
 
         const double now = mono_sec();
+        std::vector<uint32_t> tail_flush_slots;
+        bool any_gang_member_still_long = false;
         for (uint32_t i = 0u; i < W; ++i) {
             const WaveEntry& we = wave[i];
-            complete_slot_prefill_chunk(slots[we.slot_idx], we.chunk, we.ckpt_type, we.ckpt_idx,
+            Slot& sl = slots[we.slot_idx];
+            complete_slot_prefill_chunk(sl, we.chunk, we.ckpt_type, we.ckpt_idx,
                                         we.is_last, first_toks[i], now);
+        }
+        for (uint32_t s = 0u; s < max_batch; ++s) {
+            if (slots[s].state == SlotState::PREFILLING && slots[s].req &&
+                slots[s].req->prefill_gang_member) {
+                const uint32_t r = (uint32_t)slots[s].req->effective_tokens.size() - slots[s].req->prefill_offset;
+                if (r > kPostSnapshotTailFlushMaxTokens) {
+                    any_gang_member_still_long = true;
+                    break;
+                }
+            }
+        }
+        for (uint32_t i = 0u; i < W; ++i) {
+            const WaveEntry& we = wave[i];
+            Slot& sl = slots[we.slot_idx];
+            if (sl.state == SlotState::PREFILLING && sl.req) {
+                if (sl.req->prefill_gang_member && any_gang_member_still_long) continue;
+                const uint32_t rem_tail = (uint32_t)sl.req->effective_tokens.size() - sl.req->prefill_offset;
+                if (should_flush_post_snapshot_tail(completion_aligned_prefill, active_decodes, we.ckpt_type, rem_tail)) {
+                    tail_flush_slots.push_back(we.slot_idx);
+                }
+            }
+        }
+        /* W18 B2: Same-tick post-snapshot tiny-tail flush when active_decodes == 0.
+         * Finishes N-1 / pre-[THINK][/THINK] <=256-token tails immediately without stalling
+         * behind another long prompt's multi-thousand-token chunk. */
+        if (tail_flush_slots.size() == 1u) {
+            run_prefill_slice(slots[tail_flush_slots[0]], 0u);
+        } else if (tail_flush_slots.size() >= 2u) {
+            std::vector<WaveEntry> tail_wave;
+            tail_wave.reserve(tail_flush_slots.size());
+            for (uint32_t ts : tail_flush_slots) {
+                Slot& sl = slots[ts];
+                if (sl.state != SlotState::PREFILLING || !sl.req) continue;
+                ActiveRequest& ar = *sl.req;
+                const uint32_t total_len = (uint32_t)ar.effective_tokens.size();
+                if (ar.prefill_offset >= total_len) continue;
+                const uint32_t rem_t = total_len - ar.prefill_offset;
+                WaveEntry tw{};
+                tw.slot_idx = ts;
+                plan_slot_prefill_chunk(sl, rem_t, tw.chunk, tw.ckpt_type, tw.ckpt_idx);
+                if (tw.chunk == 0u) continue;
+                if (!reserve_slot_pages(sl, sl.pos + tw.chunk)) {
+                    finish_slot_request(sl, "error", false);
+                    continue;
+                }
+                tw.is_last  = (ar.prefill_offset + tw.chunk == total_len);
+                tw.comp_tok = tw.is_last && (ar.spec.max_tokens > 0u);
+                tail_wave.push_back(tw);
+            }
+            if (!tail_wave.empty()) {
+                bool up_ok = true;
+                for (const WaveEntry& tw : tail_wave) {
+                    if (!upload_slot_pages(slots[tw.slot_idx])) { up_ok = false; break; }
+                }
+                if (!up_ok) {
+                    backend->sync_stream();
+                    for (const WaveEntry& tw : tail_wave) finish_slot_request(slots[tw.slot_idx], "error", false);
+                    return true;
+                }
+                const uint32_t Wt = (uint32_t)tail_wave.size();
+                std::vector<RaggedChunkItem> titems(Wt);
+                std::vector<int32_t> tfirst(Wt, 0);
+                for (uint32_t i = 0u; i < Wt; ++i) {
+                    const WaveEntry& tw = tail_wave[i];
+                    Slot& sl = slots[tw.slot_idx];
+                    ActiveRequest& ar = *sl.req;
+                    const bool init_spec = slot_should_init_spec(ar, sl);
+                    if (!init_spec) { sl.mtp_valid = false; sl.df_valid = false; }
+                    titems[i].sess               = sl.slot_id;
+                    titems[i].tokens             = ar.effective_tokens.data() + ar.prefill_offset;
+                    titems[i].tok_len            = tw.chunk;
+                    titems[i].compute_next_token = tw.comp_tok;
+                    titems[i].sampling           = ar.sampling;
+                    titems[i].init_spec          = init_spec;
+                    titems[i].images             = ar.suffix_prefill_images.empty() ? nullptr : ar.suffix_prefill_images.data();
+                    titems[i].num_images         = (uint32_t)ar.suffix_prefill_images.size();
+                    titems[i].prompt_tok_offset  = ar.suffix_prefill_images.empty() ? 0u : (ar.prefill_offset - ar.cached_tokens);
+                    if (tw.comp_tok) ar.sampling.counter += 1ull;
+                    apply_slot_steering(sl);
+                    apply_slot_vocab_mask(sl, tw.comp_tok);
+                }
+                backend->set_active_slots(count_active_slots());
+                backend->set_decode_think_phase(false, -1);
+                if (!backend->prefill_ragged_chunks(Wt, titems.data(), tfirst.data())) {
+                    backend->sync_stream();
+                    for (const WaveEntry& tw : tail_wave) finish_slot_request(slots[tw.slot_idx], "error", false);
+                    return true;
+                }
+                const double tnow = mono_sec();
+                for (uint32_t i = 0u; i < Wt; ++i) {
+                    const WaveEntry& tw = tail_wave[i];
+                    complete_slot_prefill_chunk(slots[tw.slot_idx], tw.chunk, tw.ckpt_type, tw.ckpt_idx,
+                                                tw.is_last, tfirst[i], tnow);
+                }
+            }
         }
         return true;
     }
@@ -4164,7 +4367,7 @@ struct SparklesScheduler::Impl {
             const WaveEntry& we = pref_wave[i];
             Slot& sl = slots[we.slot_idx];
             ActiveRequest& ar = *sl.req;
-            const bool init_spec = !ar.constrained_session && (sl.mtp_valid || sl.df_valid);
+            const bool init_spec = slot_should_init_spec(ar, sl);
             if (!init_spec) {
                 sl.mtp_valid = false;
                 sl.df_valid  = false;
@@ -4187,7 +4390,7 @@ struct SparklesScheduler::Impl {
             Slot& sl = slots[dec_wave[j]];
             ActiveRequest& ar = *sl.req;
             dec_in_toks[j] = ar.cur_token;
-            const bool init_spec = !ar.constrained_session && (sl.mtp_valid || sl.df_valid);
+            const bool init_spec = slot_should_init_spec(ar, sl);
             if (!init_spec) {
                 sl.mtp_valid = false;
                 sl.df_valid  = false;
@@ -4400,6 +4603,7 @@ struct SparklesScheduler::Impl {
                     apply_slot_steering(sl);
                     clear_slot_vocab_mask(sl);
                     apply_slot_spec_stop(sl);
+                    apply_slot_grammar_verifier(sl);
                     const bool trunc_at_think_close = backend->needs_think_phase_truncation();
                     const bool step_in_think = ar.in_think;
                     const int32_t spec_stop_tok =
@@ -4407,9 +4611,11 @@ struct SparklesScheduler::Impl {
                             ? cfg.think_close_id
                             : -1;
                     backend->set_decode_think_phase(step_in_think, spec_stop_tok);
-                    if (!backend->spec_step_slot_ex(
+                    const bool spec_ok = backend->spec_step_slot_ex(
                             sl.slot_id, ar.cur_token, rem_emit, sl.mtp_valid, sl.df_valid, emitted,
-                            &step_drafted, &step_accepted, &ar.sampling, ar.spec.ignore_eos)) {
+                            &step_drafted, &step_accepted, &ar.sampling, ar.spec.ignore_eos);
+                    clear_slot_grammar_verifier(sl);
+                    if (!spec_ok) {
                         backend->sync_stream();
                         finish_slot_request(sl, "error", false);
                         return true;
@@ -4590,6 +4796,7 @@ struct SparklesScheduler::Impl {
                         apply_slot_steering(sl);
                         clear_slot_vocab_mask(sl);
                         apply_slot_spec_stop(sl);
+                        apply_slot_grammar_verifier(sl);
                     }
                     const bool trunc_at_think_close = backend->needs_think_phase_truncation();
                     const int32_t spec_stop_tok =
@@ -4601,9 +4808,11 @@ struct SparklesScheduler::Impl {
                     BatchSpecResult sres{};
                     sres.out_tokens_stride8 = out_toks_8x.data();
                     sres.out_counts         = out_cnt.data();
-                    if (!backend->spec_step_batch_ex(
+                    const bool bspec_ok = backend->spec_step_batch_ex(
                             BatchSpecMode::BLOCK_SPEC, B, slot_ids.data(), in_toks.data(),
-                            max_emits.data(), all_df_ok, sres, sp_arr.data(), ignore_eos_mask.data())) {
+                            max_emits.data(), all_df_ok, sres, sp_arr.data(), ignore_eos_mask.data());
+                    for (uint32_t i = 0u; i < B; ++i) clear_slot_grammar_verifier(slots[active_slots[i]]);
+                    if (!bspec_ok) {
                         backend->sync_stream();
                         for (uint32_t i = 0u; i < B; ++i) {
                             finish_slot_request(slots[active_slots[i]], "error", false);
@@ -4797,6 +5006,7 @@ struct SparklesScheduler::Impl {
                         apply_slot_steering(sl);
                         clear_slot_vocab_mask(sl);
                         apply_slot_spec_stop(sl);
+                        apply_slot_grammar_verifier(sl);
                     }
                     const bool trunc_at_think_close = backend->needs_think_phase_truncation();
                     const int32_t spec_stop_tok =
@@ -4810,9 +5020,11 @@ struct SparklesScheduler::Impl {
                     sres.out_counts         = out_cnt.data();
                     sres.req_kd             = caps.mtp_adaptive ? eff_kd : 0u;
                     const double t_mtp0 = use_adaptive ? mono_sec() : 0.0;
-                    if (!backend->spec_step_batch_ex(
+                    const bool mspec_ok = backend->spec_step_batch_ex(
                             BatchSpecMode::MTP1, B, slot_ids.data(), in_toks.data(),
-                            nullptr, false, sres, sp_arr.data(), ignore_eos_mask.data())) {
+                            nullptr, false, sres, sp_arr.data(), ignore_eos_mask.data());
+                    for (uint32_t i = 0u; i < B; ++i) clear_slot_grammar_verifier(slots[active_slots[i]]);
+                    if (!mspec_ok) {
                         backend->sync_stream();
                         for (uint32_t i = 0u; i < B; ++i) {
                             finish_slot_request(slots[active_slots[i]], "error", false);
@@ -5105,28 +5317,46 @@ struct SparklesScheduler::Impl {
                 /* Decoupled Batched Spec Tick + Full SRPT Prefill Wave:
                  * Alternate one SRPT prefill chunk (up to 4096 tokens) with one full batched
                  * speculative decode step (emitting 2..4+ tokens per active decoder) instead of
-                 * trapping active decoders in 1-token AR Sarathi piggybacking across long prefills. */
-                if (decoupled_spec_turn) {
+                 * trapping active decoders in 1-token AR Sarathi piggybacking across long prefills.
+                 * W18 B2: If any decoder is freshly started (generated_count == 1, e.g. [THINK]),
+                 * grant an immediate visible-token flush (strictly capped at 2 bursts) before
+                 * the next multi-thousand-token prefill chunk blocks the GPU. */
+                bool any_fresh_decoder = false;
+                if (completion_aligned_prefill && decoupled_fresh_burst < 2u) {
+                    for (uint32_t s = 0u; s < max_batch; ++s) {
+                        if (slots[s].state == SlotState::DECODING && slots[s].req &&
+                            slots[s].req->generated_count == 1u) {
+                            any_fresh_decoder = true;
+                            break;
+                        }
+                    }
+                }
+                if (decoupled_spec_turn || any_fresh_decoder) {
+                    if (any_fresh_decoder) ++decoupled_fresh_burst;
                     did_work = run_decode_step(true, any_waiting, /*allow_slot0_spec=*/true) || did_work;
                     admit_waiting_requests();
                     decoupled_spec_turn = false;
                 } else {
+                    decoupled_fresh_burst = 0u;
                     did_work = run_prefill_ragged_wave(n_decoding) || did_work;
                     admit_waiting_requests();
                     decoupled_spec_turn = true;
                 }
             } else {
+                decoupled_fresh_burst = 0u;
                 did_work = run_mixed_prefill_decode_wave(any_waiting) || did_work;
                 admit_waiting_requests();
                 decoupled_spec_turn = false;
             }
         } else if (n_decoding > 0u) {
+            decoupled_fresh_burst = 0u;
             did_work = run_decode_step(false, any_waiting) || did_work;
             admit_waiting_requests();
             last_prefill_slot = -1;
             prefill_leader_streak = 0u;
             decoupled_spec_turn = false;
         } else if (n_prefilling > 0u) {
+            decoupled_fresh_burst = 0u;
             did_work = run_prefill_ragged_wave(0u) || did_work;
             decoupled_spec_turn = true;
         }

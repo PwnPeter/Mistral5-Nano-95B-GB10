@@ -247,10 +247,40 @@ static void test_env_parsing() {
     unsetenv("SPARKLES_LONG_PREFILL_GANG_SLACK_PCT");
 }
 
+static void test_w18_b2_completion_aligned_helpers() {
+    CHECK(!should_yield_completion_aligned_wave(false, true, 16000u, 4096u, 4096u, 8192u));
+    CHECK(!should_yield_completion_aligned_wave(true, false, 16000u, 4096u, 4096u, 8192u));
+    CHECK(!should_yield_completion_aligned_wave(true, true, 2000u, 4096u, 4096u, 8192u));
+    CHECK(!should_yield_completion_aligned_wave(true, true, 16000u, 4095u, 1u, 4096u));
+    CHECK(!should_yield_completion_aligned_wave(true, true, 16000u, 3584u, 512u, 4096u));
+    CHECK(!should_yield_completion_aligned_wave(true, true, 16000u, 3073u, 1023u, 4096u));
+    CHECK(should_yield_completion_aligned_wave(true, true, 16000u, 3072u, 1024u, 4096u));
+    CHECK(should_yield_completion_aligned_wave(true, true, 16000u, 5692u, 2500u, 8192u));
+    CHECK(should_yield_completion_aligned_wave(true, true, 16000u, 128u, 128u, 256u));
+
+    CHECK(should_flush_post_snapshot_tail(true, 0u, 3u, 1u));
+    CHECK(should_flush_post_snapshot_tail(true, 0u, 3u, 2u));
+    CHECK(should_flush_post_snapshot_tail(true, 0u, 3u, 256u));
+    CHECK(!should_flush_post_snapshot_tail(false, 0u, 3u, 1u));
+    CHECK(!should_flush_post_snapshot_tail(true, 1u, 3u, 1u));
+    CHECK(!should_flush_post_snapshot_tail(true, 0u, 2u, 1u));
+    CHECK(!should_flush_post_snapshot_tail(true, 0u, 3u, 0u));
+    CHECK(!should_flush_post_snapshot_tail(true, 0u, 3u, 257u));
+
+    unsetenv("SPARKLES_COMPLETION_ALIGNED_PREFILL");
+    CHECK(completion_aligned_prefill_from_env());
+    setenv("SPARKLES_COMPLETION_ALIGNED_PREFILL", "0", 1);
+    CHECK(!completion_aligned_prefill_from_env());
+    setenv("SPARKLES_COMPLETION_ALIGNED_PREFILL", "1", 1);
+    CHECK(completion_aligned_prefill_from_env());
+    unsetenv("SPARKLES_COMPLETION_ALIGNED_PREFILL");
+}
+
 int main() {
     test_selection();
     test_split_and_equal_finish();
     test_env_parsing();
+    test_w18_b2_completion_aligned_helpers();
     std::printf("test_prefill_gang: all %d checks passed\n", g_checks);
     return 0;
 }

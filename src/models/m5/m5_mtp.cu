@@ -10544,6 +10544,141 @@ bool ensure_mtp_batch_draft_graph(M5Engine* eng, M5MtpModule* mtp,
     return true;
 }
 
+/* W18 A1: Fallback AR decode wrapper that preserves active per-slot greedy grammar masks
+ * whenever speculative drafting bails out to single-token m5_engine_decode_slots(). */
+bool mtp_decode_slots_with_grammar(
+    M5Engine* eng, uint32_t B, const uint32_t* slot_ids,
+    const int32_t* input_tokens, const M5SamplingParams* sampling_params,
+    int32_t* out_toks)
+{
+    if (!eng || !slot_ids || B == 0u) return false;
+    const uint32_t mask_words = (eng->cfg.vocab_size + 31u) / 32u;
+    std::vector<uint32_t> mask_scratch;
+    std::vector<uint32_t> masked_slots;
+    for (uint32_t b = 0u; b < B; ++b) {
+        const uint32_t s = slot_ids[b];
+        if (s < eng->slot_grammar_verifier.size() &&
+            eng->slot_grammar_verifier[s].validate_and_fill_mask != nullptr) {
+            if (mask_scratch.size() != mask_words) mask_scratch.assign(mask_words, 0u);
+            const int32_t probe_invalid = -1;
+            const auto& gv = eng->slot_grammar_verifier[s];
+            gv.validate_and_fill_mask(gv.ctx, &probe_invalid, 1u, mask_scratch.data(), mask_words);
+            if (!m5_engine_set_slot_vocab_mask(eng, s, mask_scratch.data(), mask_words)) {
+                for (uint32_t ms : masked_slots) m5_engine_set_slot_vocab_mask(eng, ms, nullptr, 0u);
+                return false;
+            }
+            masked_slots.push_back(s);
+        }
+    }
+    const bool ok = m5_engine_decode_slots(eng, B, slot_ids, input_tokens, sampling_params, out_toks);
+    for (uint32_t ms : masked_slots) {
+        m5_engine_set_slot_vocab_mask(eng, ms, nullptr, 0u);
+    }
+    return ok;
+}
+
+/* W18 A1: Compute exact 0-ULP masked greedy argmax for a single verified hidden/logits row.
+ * Uses dedicated mtp->d_target_probs [V] as scratch so d_v_logits stays unmasked for sibling slots. */
+bool mtp_sample_masked_row_greedy(
+    M5Engine* eng,
+    M5MtpModule* mtp,
+    uint32_t sess,
+    const __nv_bfloat16* d_row_hidden,
+    const float* d_row_logits_or_null,
+    const uint32_t* mask_words,
+    uint32_t num_words,
+    cudaStream_t st,
+    int32_t* out_tok)
+{
+    if (!eng || !mtp || !out_tok || !mask_words || num_words == 0u || !mtp->d_target_probs) {
+        return false;
+    }
+    const uint32_t V = eng->cfg.vocab_size;
+    if (!m5_engine_set_slot_vocab_mask(eng, sess, mask_words, num_words)) return false;
+
+    float* d_masked_logits = mtp->d_target_probs;
+    if (d_row_logits_or_null) {
+        if (cudaMemcpyAsync(d_masked_logits, d_row_logits_or_null,
+                            (size_t)V * sizeof(float), cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+            m5_engine_set_slot_vocab_mask(eng, sess, nullptr, 0u);
+            return false;
+        }
+    } else {
+        if (!d_row_hidden) {
+            m5_engine_set_slot_vocab_mask(eng, sess, nullptr, 0u);
+            return false;
+        }
+        launch_lm_head_fp32(d_row_hidden, eng->lm_head, d_masked_logits, 1u, st);
+    }
+
+    const uint32_t one_slot = sess;
+    if (cudaMemcpyAsync(eng->d_slot_ids, &one_slot, sizeof(uint32_t),
+                        cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        m5_engine_set_slot_vocab_mask(eng, sess, nullptr, 0u);
+        return false;
+    }
+    launch_apply_vocab_bitmask(d_masked_logits, eng->d_vocab_masks, eng->d_vocab_mask_active,
+                               eng->d_slot_ids, 1u, V, eng->vocab_mask_words, st);
+    launch_sample_tokens(d_masked_logits, 1u, V, mtp->d_greedy_sp, mtp->d_tok_scalar, st,
+                         nullptr, nullptr, 0u);
+    int32_t sampled = 0;
+    const bool ok =
+        cudaMemcpyAsync(&sampled, mtp->d_tok_scalar, sizeof(int32_t),
+                        cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+        cudaStreamSynchronize(st) == cudaSuccess;
+    m5_engine_set_slot_vocab_mask(eng, sess, nullptr, 0u);
+    if (!ok) return false;
+    *out_tok = sampled;
+    return true;
+}
+
+/* W18 A1: In-step verify-then-validate for one linear-row greedy slot.
+ * Sets *did_override_out = true iff unmasked argmax violated the active grammar at some
+ * position valid_k < cnt, in which case out_b[valid_k] is replaced by the exact 0-ULP
+ * masked argmax and (acc, cnt) are truncated to (valid_k, valid_k + 1). */
+bool mtp_apply_slot_grammar_verify(
+    M5Engine* eng,
+    M5MtpModule* mtp,
+    uint32_t sess,
+    uint32_t row_base,
+    bool use_q2_verify,
+    const __nv_bfloat16* d_v_hidden,
+    const float* d_v_logits,
+    const M5SlotGrammarVerifier& gv,
+    int32_t* out_b,
+    uint32_t& acc,
+    uint32_t& cnt,
+    cudaStream_t st,
+    bool* did_override_out = nullptr)
+{
+    if (did_override_out) *did_override_out = false;
+    if (!gv.validate_and_fill_mask || cnt == 0u) return true;
+    const uint32_t V          = eng->cfg.vocab_size;
+    const uint32_t mask_words = (V + 31u) / 32u;
+    std::vector<uint32_t> mask_scratch(mask_words, 0u);
+    const uint32_t valid_k = gv.validate_and_fill_mask(
+        gv.ctx, out_b, cnt, mask_scratch.data(), mask_words);
+    if (valid_k >= cnt) return true;
+
+    const uint32_t phys_row = row_base + valid_k;
+    int32_t masked_tok = out_b[valid_k];
+    if (!mtp_sample_masked_row_greedy(
+            eng, mtp, sess,
+            d_v_hidden + (size_t)phys_row * mtp->hidden_size,
+            use_q2_verify ? nullptr : (d_v_logits + (size_t)phys_row * V),
+            mask_scratch.data(), mask_words, st, &masked_tok)) {
+        return false;
+    }
+    out_b[valid_k] = masked_tok;
+    acc            = valid_k;
+    cnt            = valid_k + 1u;
+    if (sess < eng->slot_last_logits_stale.size()) {
+        eng->slot_last_logits_stale[sess] = 1u;
+    }
+    if (did_override_out) *did_override_out = true;
+    return true;
+}
+
 /* Transactional Batched (B = 2..8) MTP-1..3 Speculative Step:
  *   1. Batched Fork-Join MTP draft (reading MTP weights ONCE across all B slots)
  *   2. Batched Fork-Join Trunk verify (reading all 53 GiB trunk weights ONCE across T = B * K <= 32 tokens!)
@@ -10560,7 +10695,7 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                                   const uint8_t* ignore_eos_mask) {
     auto fallback_ar = [&]() -> bool {
         std::vector<int32_t> ar_toks(B, 0);
-        if (!m5_engine_decode_slots(eng, B, slot_ids, input_tokens, sampling_params, ar_toks.data())) {
+        if (!mtp_decode_slots_with_grammar(eng, B, slot_ids, input_tokens, sampling_params, ar_toks.data())) {
             return false;
         }
         for (uint32_t b = 0u; b < B; ++b) {
@@ -11036,6 +11171,15 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
             if (acc == lim) {
                 out_b[cnt++] = h_tgt[lim];
             }
+            /* W18 A1: 0-ULP in-step greedy grammar verification before EOS/stop truncation. */
+            if (slot_ids[b] < eng->slot_grammar_verifier.size() &&
+                eng->slot_grammar_verifier[slot_ids[b]].validate_and_fill_mask != nullptr) {
+                if (!mtp_apply_slot_grammar_verify(
+                        eng, mtp, slot_ids[b], b * K, use_q2_verify, d_v_hidden, d_v_logits,
+                        eng->slot_grammar_verifier[slot_ids[b]], out_b, acc, cnt, st)) {
+                    return false;
+                }
+            }
             /* Transactional EOS truncation: when !ignore_eos and an accepted draft token
              * j (0 <= j < acc) equals the model's real eos_token_id, truncate strictly at j
              * and roll back GDP/KV/sess_pos/slot_hidden/MTP state to pre-EOS ckpt_idx = j
@@ -11076,7 +11220,7 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
             }
         }
     } else {
-        auto run_host_verify_slot = [&](uint32_t b) {
+        auto run_host_verify_slot = [&](uint32_t b) -> bool {
             const uint32_t s = slot_ids[b];
             uint32_t* slot_mask = (eng->d_seen_mask && eng->seen_mask_words > 0u)
                 ? (eng->d_seen_mask + (size_t)s * eng->seen_mask_words)
@@ -11127,6 +11271,20 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                     cudaMemcpyAsync(&bonus, mtp->d_tok_scalar, sizeof(int32_t), cudaMemcpyDeviceToHost, st);
                     cudaStreamSynchronize(st);
                     out_b[cnt++] = bonus;
+                }
+                if (sp_in.presence_penalty == 0.0f &&
+                    s < eng->slot_grammar_verifier.size() &&
+                    eng->slot_grammar_verifier[s].validate_and_fill_mask != nullptr) {
+                    bool did_override = false;
+                    if (!mtp_apply_slot_grammar_verify(
+                            eng, mtp, s, b * K, /*use_q2_verify=*/false, d_v_hidden, d_v_logits,
+                            eng->slot_grammar_verifier[s], out_b, acc, cnt, st, &did_override)) {
+                        return false;
+                    }
+                    if (did_override && eos_truncated[b] && eos_trunc_idx[b] >= acc) {
+                        eos_truncated[b] = false;
+                        eos_trunc_idx[b] = 0u;
+                    }
                 }
             } else {
                 for (uint32_t d = 0u; d < lim; ++d) {
@@ -11188,6 +11346,7 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
             }
             n_acc[b]      = acc;
             out_counts[b] = cnt;
+            return true;
         };
 
         if (use_fast_batch_stoch) {
@@ -11264,7 +11423,7 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                 const int32_t* src_b = mtp->h_stoch_out + (size_t)b * 8u;
                 if (src_b[0] < 0) {
                     /* Pathological flat-distribution overflow (> STOCH_CAND_CAP nucleus): exact fallback! */
-                    run_host_verify_slot(b);
+                    if (!run_host_verify_slot(b)) return false;
                     continue;
                 }
                 int32_t*       out_b = out_tokens_stride8 + (size_t)b * 8u;
@@ -11276,6 +11435,18 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                 }
                 uint32_t eff_acc = acc;
                 uint32_t eff_cnt = cnt;
+                const bool slot_is_greedy_no_pres =
+                    (sp_arr[b].temperature <= 0.0f || sp_arr[b].top_k == 1u) &&
+                    (sp_arr[b].presence_penalty == 0.0f);
+                if (slot_is_greedy_no_pres &&
+                    slot_ids[b] < eng->slot_grammar_verifier.size() &&
+                    eng->slot_grammar_verifier[slot_ids[b]].validate_and_fill_mask != nullptr) {
+                    if (!mtp_apply_slot_grammar_verify(
+                            eng, mtp, slot_ids[b], b * K, /*use_q2_verify=*/false, d_v_hidden, d_v_logits,
+                            eng->slot_grammar_verifier[slot_ids[b]], out_b, eff_acc, eff_cnt, st)) {
+                        return false;
+                    }
+                }
                 const bool slot_ignore_eos = (ignore_eos_mask != nullptr && ignore_eos_mask[b] != 0u);
                 const int32_t stop_b = (slot_ids[b] < eng->slot_spec_stop_tok.size())
                     ? eng->slot_spec_stop_tok[slot_ids[b]]
@@ -11299,7 +11470,7 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
             /* General lossless per-slot acceptance (presence_penalty != 0 or missing fast buffers) */
             cudaStreamSynchronize(st); /* h_batch_verify_seq is ready */
             for (uint32_t b = 0u; b < B; ++b) {
-                run_host_verify_slot(b);
+                if (!run_host_verify_slot(b)) return false;
             }
         }
     }
@@ -11501,7 +11672,7 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
     const bool is_greedy = (sp_in.temperature <= 0.0f || sp_in.top_k == 1u);
     if (max_emit == 1u) {
         int32_t tok = 0;
-        if (!m5_engine_decode_slots(eng, 1u, &sess, &cur_tok, sampling, &tok)) return false;
+        if (!mtp_decode_slots_with_grammar(eng, 1u, &sess, &cur_tok, sampling, &tok)) return false;
         out_tokens[0] = tok;
         out_count = 1u;
         return true;
@@ -11684,7 +11855,7 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
     }
     if (kd == 0u) {
         int32_t tok = 0;
-        if (!m5_engine_decode_slots(eng, 1u, &sess, &cur_tok, sampling, &tok)) return false;
+        if (!mtp_decode_slots_with_grammar(eng, 1u, &sess, &cur_tok, sampling, &tok)) return false;
         out_tokens[0] = tok;
         out_count = 1u;
         return true;
@@ -12325,7 +12496,7 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
 
     if (actual_kd == 0u) {
         int32_t tok = 0;
-        if (!m5_engine_decode_slots(eng, 1u, &sess, &cur_tok, sampling, &tok)) return false;
+        if (!mtp_decode_slots_with_grammar(eng, 1u, &sess, &cur_tok, sampling, &tok)) return false;
         out_tokens[0] = tok;
         out_count = 1u;
         return true;
@@ -12419,8 +12590,16 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
             path = m5_df::TreePath::select(verify_seq, h_tgt);
             actual_kd = path.depth();
         }
+        const M5SlotGrammarVerifier gv =
+            (sess < eng->slot_grammar_verifier.size()) ? eng->slot_grammar_verifier[sess] : M5SlotGrammarVerifier{};
         for (uint32_t d = 0u; d < actual_kd; ++d) {
             if (staged && d == stage_base + K) {
+                // Before advancing stage_base and committing stage 0, ensure all emitted
+                // tokens in this stage satisfy any active grammar verifier.
+                if (gv.validate_and_fill_mask &&
+                    gv.validate_and_fill_mask(gv.ctx, out_tokens, out_count, nullptr, 0u) < out_count) {
+                    break;
+                }
                 // All K predictions matched, including the next stage's
                 // anchor. Preserve the K input readouts before reusing them.
                 if (!m5_df_commit(eng, sess, pre_pos + stage_base, 0, K)) return false;
@@ -12439,6 +12618,31 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         }
         if (n_acc == actual_kd) {
             out_tokens[out_count++] = h_tgt[actual_kd];
+        }
+        /* W18 A1: 0-ULP in-step greedy grammar verification (handles DF2 Tree8, Linear6/8,
+         * staged BigJump, CopySuffix, and solo MTP-3/5/7 before GDP/KV/MTP commit!). */
+        if (gv.validate_and_fill_mask && out_count > 0u) {
+            const uint32_t mask_words = (V + 31u) / 32u;
+            std::vector<uint32_t> mask_scratch(mask_words, 0u);
+            const uint32_t valid_k = gv.validate_and_fill_mask(
+                gv.ctx, out_tokens, out_count, mask_scratch.data(), mask_words);
+            if (valid_k < out_count) {
+                const uint32_t phys_row = tree ? path.physical(valid_k) : (valid_k - stage_base);
+                int32_t masked_tok = out_tokens[valid_k];
+                if (!mtp_sample_masked_row_greedy(
+                        eng, mtp, sess,
+                        d_v_hidden + (size_t)phys_row * mtp->hidden_size,
+                        use_q2_verify ? nullptr : (d_v_logits + (size_t)phys_row * V),
+                        mask_scratch.data(), mask_words, st, &masked_tok)) {
+                    return false;
+                }
+                out_tokens[valid_k] = masked_tok;
+                n_acc               = valid_k;
+                out_count           = valid_k + 1u;
+                if (sess < eng->slot_last_logits_stale.size()) {
+                    eng->slot_last_logits_stale[sess] = 1u;
+                }
+            }
         }
         if (!use_df && mtp_q2_stats_enabled() && !used_suffix && actual_kd > 0u) {
             mtp->q2d_cycles.fetch_add(1ull, std::memory_order_relaxed);
@@ -15979,7 +16183,7 @@ bool m5_mtp_run_spec_step_batch(M5Engine* eng, M5MtpModule* mtp,
 
     if (B > mtp->max_batch_spec) {
         std::vector<int32_t> ar_toks(B, 0);
-        if (!m5_engine_decode_slots(eng, B, slot_ids, input_tokens, sampling_params, ar_toks.data())) {
+        if (!mtp_decode_slots_with_grammar(eng, B, slot_ids, input_tokens, sampling_params, ar_toks.data())) {
             return false;
         }
         for (uint32_t b = 0u; b < B; ++b) {

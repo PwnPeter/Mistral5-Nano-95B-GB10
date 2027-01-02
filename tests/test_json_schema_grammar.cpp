@@ -598,8 +598,71 @@ static void test_vocab_trie_exact_equivalence_and_sessions() {
         uint32_t pop = 0u;
         for (uint32_t w : mask) pop += (uint32_t)__builtin_popcount(w);
         CHECK(pop == 1u && bit_set(mask, ID_EOS), "EXPECT_EOS allows ONLY EOS");
+        int32_t forced_eos = -1;
+        CHECK(sess.try_forced_single_token(forced_eos) && forced_eos == ID_EOS,
+              "EXPECT_EOS try_forced_single_token returns single EOS");
         sess.advance(ID_EOS);
         CHECK(sess.phase() == ConstrainedDecodeSession::Phase::DONE, "EOS -> DONE");
+    }
+
+    /* W18 A1: Exhaustive bit-for-bit parity between is_token_allowed(id) and fill_allowed_mask()
+     * across ALL tokens [0..vocab_size) and ALL ConstrainedDecodeSession phases, plus count_valid_prefix()! */
+    {
+        auto assert_is_allowed_matches_mask = [&](const ConstrainedDecodeSession& s, const char* label) {
+            std::vector<uint32_t> mask(trie->mask_words(), 0u);
+            s.fill_allowed_mask(mask.data(), trie->mask_words());
+            for (uint32_t id = 0u; id < trie->vocab_size(); ++id) {
+                const bool in_mask = bit_set(mask, (int32_t)id);
+                const bool direct  = s.is_token_allowed((int32_t)id);
+                if (in_mask != direct) {
+                    std::fprintf(stderr, "[FAIL] is_token_allowed mismatch at %s tok=%u (mask=%d direct=%d)\n",
+                                 label, id, (int)in_mask, (int)direct);
+                    ++g_failures;
+                    return;
+                }
+            }
+            CHECK(!s.is_token_allowed(-1), "negative token rejected");
+            CHECK(!s.is_token_allowed((int32_t)trie->vocab_size()), "out-of-range token rejected");
+        };
+
+        ConstrainedDecodeSession sess(g, trie, {ID_EOS}, ID_THINK_OPEN, ID_THINK_END,
+                                      /*thinking_prefilled_open=*/false, /*thinking_disabled=*/false);
+        assert_is_allowed_matches_mask(sess, "THINK_MAY_OPEN");
+
+        ConstrainedDecodeSession s_think = sess;
+        s_think.advance(ID_THINK_OPEN);
+        assert_is_allowed_matches_mask(s_think, "IN_THINK");
+        s_think.advance(ID_THINK_END);
+        assert_is_allowed_matches_mask(s_think, "JSON_BODY_start");
+
+        const std::string body = "{\"name\":\"Alice\",\"age\":42}";
+        std::vector<int32_t> body_toks;
+        for (unsigned char ch : body) body_toks.push_back(4 + (int32_t)ch);
+        body_toks.push_back(ID_EOS);
+
+        CHECK(s_think.count_valid_prefix(body_toks.data(), (uint32_t)body_toks.size()) == (uint32_t)body_toks.size(),
+              "count_valid_prefix accepts full valid JSON + EOS burst");
+
+        std::vector<int32_t> bad_burst = body_toks;
+        bad_burst[5] = ID_PROSE;
+        ConstrainedDecodeSession state_at_5 = s_think;
+        const uint32_t k_bad = s_think.count_valid_prefix(bad_burst.data(), (uint32_t)bad_burst.size(), &state_at_5);
+        CHECK(k_bad == 5u, "count_valid_prefix stops at first invalid token (index 5)");
+        CHECK(!state_at_5.is_token_allowed(ID_PROSE), "state_at_5 rejects ID_PROSE");
+        CHECK(state_at_5.is_token_allowed(body_toks[5]), "state_at_5 accepts true token 5");
+
+        const int32_t bad0[2] = {ID_PROSE, body_toks[0]};
+        ConstrainedDecodeSession state_at_0 = s_think;
+        CHECK(s_think.count_valid_prefix(bad0, 2u, &state_at_0) == 0u,
+              "count_valid_prefix returns 0 on step-0 violation");
+        CHECK(state_at_0.is_token_allowed(ID_LBRACE), "state_at_0 preserves initial JSON state");
+
+        for (size_t i = 0; i < body_toks.size(); ++i) {
+            assert_is_allowed_matches_mask(s_think, "JSON_BODY_step");
+            s_think.advance(body_toks[i]);
+        }
+        CHECK(s_think.phase() == ConstrainedDecodeSession::Phase::DONE, "reached DONE");
+        assert_is_allowed_matches_mask(s_think, "DONE");
     }
 
     /* Path B: M5 mode (!prefilled), model skips thinking and emits '{' directly at step 0 */

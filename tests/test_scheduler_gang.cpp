@@ -68,6 +68,7 @@ public:
         pages_.resize(caps_.max_batch);
         vocab_masks_.resize(caps_.max_batch);
         spec_stop_toks_.assign(caps_.max_batch, -1);
+        grammar_verifiers_.assign(caps_.max_batch, SlotGrammarVerifier{});
     }
 
     BackendCapabilities& mutable_caps() { return caps_; }
@@ -85,6 +86,7 @@ public:
         pages_[sess].clear();
         vocab_masks_[sess].clear();
         if (sess < spec_stop_toks_.size()) spec_stop_toks_[sess] = -1;
+        if (sess < grammar_verifiers_.size()) grammar_verifiers_[sess] = SlotGrammarVerifier{};
     }
 
     uint32_t session_pos(uint32_t sess) const override { return pos_[sess]; }
@@ -132,6 +134,14 @@ public:
         if (sess < spec_stop_toks_.size()) {
             spec_stop_toks_[sess] = stop_tok;
             if (stop_tok >= 0) ++spec_stop_sets;
+        }
+    }
+
+    bool supports_in_step_grammar_verify() const override { return enable_in_step_grammar_verify; }
+
+    void set_slot_grammar_verifier(uint32_t sess, const SlotGrammarVerifier* verifier) override {
+        if (sess < grammar_verifiers_.size()) {
+            grammar_verifiers_[sess] = verifier ? *verifier : SlotGrammarVerifier{};
         }
     }
 
@@ -273,21 +283,55 @@ public:
     bool spec_step_slot_ex(uint32_t sess, int32_t cur_tok, uint32_t max_emit, bool, bool,
                            std::vector<int32_t>& emitted_out,
                            uint64_t* out_drafted, uint64_t* out_accepted,
-                           const SamplingParams*, bool) override {
+                           const SamplingParams* sp, bool ignore_eos) override {
         ++spec_slot0_calls;
         const uint32_t emit_n = std::min<uint32_t>(max_emit, 4u);
         const int32_t stop_tok = (sess < spec_stop_toks_.size()) ? spec_stop_toks_[sess] : -1;
+        const uint32_t pre_pos = pos_[sess];
+        const size_t   pre_script_cur = scripted_cursor;
+        std::vector<uint64_t> step_hash;
+        std::vector<int32_t>  step_unmasked;
         emitted_out.clear();
         int32_t tok = cur_tok;
         for (uint32_t k = 0u; k < emit_n; ++k) {
             advance_token(sess, tok);
+            step_hash.push_back(hash_[sess]);
             const int32_t nt = predict_next(sess);
+            step_unmasked.push_back(nt);
             emitted_out.push_back(nt);
             tok = nt;
-            if (stop_tok >= 0 && nt == stop_tok) break; /* M5 transactional spec-stop truncation */
+            if ((!ignore_eos && caps_.is_eos_token(nt)) || (stop_tok >= 0 && nt == stop_tok)) break;
         }
+        const bool is_greedy_no_pres =
+            (!sp || ((sp->temperature <= 0.0f || sp->top_k == 1u) && sp->presence_penalty == 0.0f));
+        if (is_greedy_no_pres && sess < grammar_verifiers_.size() &&
+            grammar_verifiers_[sess].validate_and_fill_mask != nullptr && !emitted_out.empty()) {
+            const uint32_t nwords = (caps_.vocab_size + 31u) / 32u;
+            std::vector<uint32_t> mask(nwords, 0u);
+            const auto& gv = grammar_verifiers_[sess];
+            const uint32_t valid_k = gv.validate_and_fill_mask(
+                gv.ctx, emitted_out.data(), (uint32_t)emitted_out.size(), mask.data(), nwords);
+            if (valid_k < emitted_out.size()) {
+                /* Mirror M5 transactional rollback to ckpt_idx = valid_k + masked row valid_k! */
+                const uint32_t target_pos = pre_pos + 1u + valid_k;
+                hist_[sess].resize(target_pos);
+                pos_[sess]  = target_pos;
+                hash_[sess] = step_hash[valid_k];
+                if (!scripted_outputs.empty()) {
+                    scripted_cursor = std::min(scripted_outputs.size(), pre_script_cur + valid_k + 1u);
+                }
+                vocab_masks_[sess] = mask;
+                ++vocab_mask_sets;
+                const int32_t masked_tok = apply_mask_to_candidate(sess, step_unmasked[valid_k]);
+                vocab_masks_[sess].clear();
+                emitted_out.resize(valid_k + 1u);
+                emitted_out[valid_k] = masked_tok;
+                ++grammar_spec_overrides;
+            }
+        }
+        const uint32_t final_n = (uint32_t)emitted_out.size();
         if (out_drafted)  *out_drafted  = 3ull;
-        if (out_accepted) *out_accepted = (emit_n > 0u) ? (uint64_t)(emit_n - 1u) : 0ull;
+        if (out_accepted) *out_accepted = (final_n > 0u) ? (uint64_t)(final_n - 1u) : 0ull;
         sim_time_sec += 0.045;
         event_log.push_back('S');
         return true;
@@ -296,23 +340,55 @@ public:
     bool spec_step_batch_ex(BatchSpecMode mode, uint32_t B, const uint32_t* slot_ids,
                             const int32_t* input_tokens, const uint32_t*,
                             bool, BatchSpecResult& result,
-                            const SamplingParams*, const uint8_t*) override {
+                            const SamplingParams* sp_arr, const uint8_t* ignore_eos_mask) override {
         assert(mode == BatchSpecMode::MTP1);
         ++spec_batch_calls;
         uint64_t drafted = 0ull, accepted = 0ull;
         for (uint32_t i = 0u; i < B; ++i) {
             const uint32_t s = slot_ids[i];
+            const uint32_t pre_pos = pos_[s];
+            const int32_t stop_tok = (s < spec_stop_toks_.size()) ? spec_stop_toks_[s] : -1;
+            const bool ig_eos = (ignore_eos_mask != nullptr && ignore_eos_mask[i] != 0u);
             int32_t tok = input_tokens[i];
             const uint32_t emit_n = 3u;
-            result.out_counts[i] = emit_n;
+            int32_t* row = result.out_tokens_stride8 + (size_t)i * BatchSpecResult::MAX_EMIT_PER_SLOT;
+            std::vector<uint64_t> step_hash;
+            std::vector<int32_t>  step_unmasked;
+            uint32_t cnt = 0u;
             for (uint32_t k = 0u; k < emit_n; ++k) {
                 advance_token(s, tok);
+                step_hash.push_back(hash_[s]);
                 const int32_t nt = predict_next(s);
-                result.out_tokens_stride8[(size_t)i * BatchSpecResult::MAX_EMIT_PER_SLOT + k] = nt;
+                step_unmasked.push_back(nt);
+                row[cnt++] = nt;
                 tok = nt;
+                if ((!ig_eos && caps_.is_eos_token(nt)) || (stop_tok >= 0 && nt == stop_tok)) break;
             }
+            const bool is_greedy_no_pres =
+                (!sp_arr || ((sp_arr[i].temperature <= 0.0f || sp_arr[i].top_k == 1u) &&
+                             sp_arr[i].presence_penalty == 0.0f));
+            if (is_greedy_no_pres && s < grammar_verifiers_.size() &&
+                grammar_verifiers_[s].validate_and_fill_mask != nullptr && cnt > 0u) {
+                const uint32_t nwords = (caps_.vocab_size + 31u) / 32u;
+                std::vector<uint32_t> mask(nwords, 0u);
+                const auto& gv = grammar_verifiers_[s];
+                const uint32_t valid_k = gv.validate_and_fill_mask(gv.ctx, row, cnt, mask.data(), nwords);
+                if (valid_k < cnt) {
+                    const uint32_t target_pos = pre_pos + 1u + valid_k;
+                    hist_[s].resize(target_pos);
+                    pos_[s]  = target_pos;
+                    hash_[s] = step_hash[valid_k];
+                    vocab_masks_[s] = mask;
+                    ++vocab_mask_sets;
+                    row[valid_k] = apply_mask_to_candidate(s, step_unmasked[valid_k]);
+                    vocab_masks_[s].clear();
+                    cnt = valid_k + 1u;
+                    ++grammar_spec_overrides;
+                }
+            }
+            result.out_counts[i] = cnt;
             drafted  += 3ull;
-            accepted += 2ull;
+            accepted += (cnt > 0u) ? (uint64_t)(cnt - 1u) : 0ull;
         }
         result.drafted  = drafted;
         result.accepted = accepted;
@@ -350,8 +426,10 @@ public:
     uint32_t              vocab_mask_sets    = 0u;
     uint32_t              vocab_mask_clears  = 0u;
     uint32_t              spec_stop_sets     = 0u;
+    uint32_t              grammar_spec_overrides = 0u;
     uint32_t              rewind_calls       = 0u;
     bool                  disable_rewind     = false;
+    bool                  enable_in_step_grammar_verify = false;
     int                   fail_save_snapshot_count   = 0;
     bool                  fail_next_restore_snapshot = false;
     bool                  fail_next_deserialize      = false;
@@ -378,15 +456,8 @@ private:
         return ((vocab_masks_[sess][w] >> ((uint32_t)tok & 31u)) & 1u) != 0u;
     }
 
-    int32_t predict_next(uint32_t sess) {
-        int32_t cand = 0;
-        if (scripted_cursor < scripted_outputs.size()) {
-            cand = scripted_outputs[scripted_cursor++];
-        } else {
-            cand = (int32_t)((hash_[sess] >> 16) % 1000ull) + 1;
-        }
+    int32_t apply_mask_to_candidate(uint32_t sess, int32_t cand) const {
         if (is_token_allowed(sess, cand)) return cand;
-        /* Pick lowest allowed bit in active vocab mask (deterministic masked sampling). */
         const auto& m = vocab_masks_[sess];
         for (size_t w = 0u; w < m.size(); ++w) {
             if (m[w] != 0u) {
@@ -398,6 +469,16 @@ private:
         return cand;
     }
 
+    int32_t predict_next(uint32_t sess) {
+        int32_t cand = 0;
+        if (scripted_cursor < scripted_outputs.size()) {
+            cand = scripted_outputs[scripted_cursor++];
+        } else {
+            cand = (int32_t)((hash_[sess] >> 16) % 1000ull) + 1;
+        }
+        return apply_mask_to_candidate(sess, cand);
+    }
+
     BackendCapabilities               caps_{};
     std::vector<uint32_t>             pos_;
     std::vector<uint64_t>             hash_;
@@ -405,6 +486,7 @@ private:
     std::vector<std::vector<int32_t>> pages_;
     std::vector<std::vector<uint32_t>> vocab_masks_;
     std::vector<int32_t>               spec_stop_toks_;
+    std::vector<SlotGrammarVerifier>   grammar_verifiers_;
 };
 
 struct ScopedEnv {
@@ -1589,6 +1671,352 @@ static void test_w17_disk_corruption_and_fallback() {
     cleanup_dir();
 }
 
+/* W18 Part B A1: Multi-slot 0-ULP JSON/grammar speculative decode boost.
+ * Proves exact token-for-token parity between A1 speculative verify-then-validate and
+ * always-masked AR decode across B=1 solo, B=4 mixed (2x JSON + 2x chat, 0 batch split!),
+ * stochastic IN_THINK -> [/THINK] -> JSON_BODY handoff, and SPARKLES_JSON_SPEC=0 kill switch. */
+static void test_w18_a1_json_spec_parity() {
+    std::printf("[w18 A1] Multi-slot 0-ULP JSON/grammar speculative decode (B=1, B=4 mixed, IN_THINK, kill switch)\n");
+    ScopedEnv jspec_env("SPARKLES_JSON_SPEC");
+    jspec_env.unset();
+
+    /* Synthetic 1024-token vocabulary:
+     *   34 = [THINK] (special), 35 = [/THINK] (special), 1023 = EOS (special)
+     *   10 = "{\"ok\":", 11 = "true", 12 = "}", 13 = "false", 14 = "INVALID_PROSE"
+     *   100..227 = single ASCII chars (100 + ch) so spaces come AFTER structural tokens
+     *   and lowest-bit masked fallback naturally completes {"ok":true} within 4 tokens! */
+    constexpr int32_t TOK_OPEN_OK = 10;
+    constexpr int32_t TOK_TRUE    = 11;
+    constexpr int32_t TOK_RBRACE  = 12;
+    constexpr int32_t TOK_PROSE   = 14;
+    auto vt = VocabTrieIndex::build(
+        1024u,
+        [](int32_t id) -> std::string {
+            if (id == 10) return "{\"ok\":";
+            if (id == 11) return "true";
+            if (id == 12) return "}";
+            if (id == 13) return "false";
+            if (id == 14) return "INVALID_PROSE";
+            if (id >= 100 && id < 228) {
+                char c = (char)(id - 100);
+                if (c >= 0x20 && c < 0x7f) return std::string(1, c);
+            }
+            return "z";
+        },
+        [](int32_t id) -> bool {
+            return id == 34 || id == 35 || id == MockGangBackend::MOCK_EOS;
+        });
+    REQUIRE(vt != nullptr);
+
+    JsonValue schema{};
+    std::string jerr;
+    REQUIRE(JsonParser::parse(
+        R"({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false})",
+        schema, &jerr));
+    auto grammar = JsonSchemaGrammar::compile(schema, jerr);
+    REQUIRE(grammar != nullptr);
+
+    /* 1. B=1 Greedy JSON spec with scripted valid + invalid burst vs always-masked AR witness */
+    {
+        /* Scripted unmasked outputs:
+         * Prefill emits 300 ("{\"ok\":") -> valid!
+         * Spec burst tries: 301 ("true", valid), 303 ("INVALID_PROSE" -> invalid at k=1 -> masked to 225? or 132 ' ' -> wait: lowest allowed after true is space 132 or '}'!)
+         * To make deterministic parity 100% independent of scripted_cursor, use hash-driven deterministic outputs! */
+        const auto prompt = make_prompt(701u, 32u);
+
+        /* Always-masked AR witness (has_speculation = false) */
+        MockGangBackend mock_ar(4096u, 512u, 512u);
+        mock_ar.mutable_caps().has_vocab_mask  = true;
+        mock_ar.mutable_caps().has_speculation = false;
+        SchedulerConfig scfg{};
+        scfg.think_open_id  = 34;
+        scfg.think_close_id = 35;
+        SparklesScheduler sched_ar(&mock_ar, scfg);
+
+        RequestSpec r_ar{};
+        r_ar.prompt_tokens              = prompt;
+        r_ar.max_tokens                 = 32u;
+        r_ar.allow_think_before_grammar = false;
+        r_ar.grammar                    = grammar;
+        r_ar.vocab_trie                 = vt;
+        const auto got_ar = run_single_req(sched_ar, std::move(r_ar));
+        REQUIRE(!got_ar.empty());
+
+        /* Reconstruct emitted JSON and verify RFC 8259 validity! */
+        std::string json_ar;
+        for (int32_t t : got_ar) json_ar += std::string(vt->token_bytes(t));
+        JsonValue parsed_ar{};
+        REQUIRE(JsonParser::parse(json_ar, parsed_ar, &jerr));
+        REQUIRE(parsed_ar.is_object() && parsed_ar.get("ok") && parsed_ar.get("ok")->is_bool());
+
+        /* A1 Speculative run (has_speculation = true, in_step_grammar_verify = true, NO rewind!) */
+        MockGangBackend mock_spec(4096u, 512u, 512u);
+        mock_spec.mutable_caps().has_vocab_mask        = true;
+        mock_spec.mutable_caps().has_speculation       = true;
+        mock_spec.disable_rewind                       = true;
+        mock_spec.enable_in_step_grammar_verify        = true;
+        SparklesScheduler sched_spec(&mock_spec, scfg);
+
+        RequestSpec r_sp{};
+        r_sp.prompt_tokens              = prompt;
+        r_sp.max_tokens                 = 32u;
+        r_sp.allow_think_before_grammar = false;
+        r_sp.grammar                    = grammar;
+        r_sp.vocab_trie                 = vt;
+        const auto got_sp = run_single_req(sched_spec, std::move(r_sp));
+        REQUIRE(got_sp == got_ar); /* 0-ULP bit-exact token-for-token parity! */
+        REQUIRE(mock_spec.spec_slot0_calls >= 1u);
+        REQUIRE(mock_spec.decode_batch_calls == 0u);
+    }
+
+    /* 1b. B=1 scripted valid multi-token JSON burst -> 0 mask overrides on valid JSON burst! */
+    {
+        MockGangBackend mock_sp(4096u, 512u, 512u);
+        mock_sp.mutable_caps().has_vocab_mask         = true;
+        mock_sp.mutable_caps().has_speculation        = true;
+        mock_sp.disable_rewind                        = true;
+        mock_sp.enable_in_step_grammar_verify         = true;
+        mock_sp.scripted_outputs = {TOK_OPEN_OK, TOK_TRUE, TOK_RBRACE, MockGangBackend::MOCK_EOS};
+
+        SchedulerConfig scfg{};
+        scfg.think_open_id  = 34;
+        scfg.think_close_id = 35;
+        SparklesScheduler sched_sp(&mock_sp, scfg);
+
+        RequestSpec r{};
+        r.prompt_tokens              = make_prompt(702u, 32u);
+        r.max_tokens                 = 16u;
+        r.allow_think_before_grammar = false;
+        r.grammar                    = grammar;
+        r.vocab_trie                 = vt;
+        const auto got = run_single_req(sched_sp, std::move(r));
+        const std::vector<int32_t> expected = {TOK_OPEN_OK, TOK_TRUE, TOK_RBRACE}; /* EOS stops without emitting token event */
+        REQUIRE(got == expected);
+        REQUIRE(mock_sp.spec_slot0_calls == 1u);       /* ENTIRE JSON body + EOS verified in 1 spec burst! */
+        REQUIRE(mock_sp.grammar_spec_overrides == 0u); /* ZERO mask overrides needed! */
+        REQUIRE(mock_sp.decode_batch_calls == 0u);
+    }
+
+    /* 2. B=4 Mixed Wave (2x Greedy JSON-Schema + 2x Unconstrained Chat) -> ZERO batch splits + 0-ULP parity! */
+    {
+        const std::vector<std::vector<int32_t>> prompts = {
+            make_prompt(710u, 32u),
+            make_prompt(711u, 32u),
+            make_prompt(712u, 32u),
+            make_prompt(713u, 32u),
+        };
+        const bool is_json[4] = {true, false, true, false};
+
+        /* Compute exact C=1 always-masked AR witnesses for each of the 4 requests */
+        std::vector<std::vector<int32_t>> witnesses(4);
+        for (int i = 0; i < 4; ++i) {
+            MockGangBackend m_ref(4096u, 512u, 512u);
+            m_ref.mutable_caps().has_vocab_mask  = true;
+            m_ref.mutable_caps().has_speculation = false;
+            SchedulerConfig scfg{};
+            scfg.think_open_id  = 34;
+            scfg.think_close_id = 35;
+            SparklesScheduler s_ref(&m_ref, scfg);
+            RequestSpec r{};
+            r.prompt_tokens              = prompts[i];
+            r.max_tokens                 = 24u;
+            r.ignore_eos                 = !is_json[i];
+            r.allow_think_before_grammar = false;
+            if (is_json[i]) { r.grammar = grammar; r.vocab_trie = vt; }
+            witnesses[i] = run_single_req(s_ref, std::move(r));
+            REQUIRE(!witnesses[i].empty());
+        }
+
+        /* Now run ALL 4 concurrently in ONE A1 batched speculative scheduler! */
+        MockGangBackend m_mix(4096u, 2048u, 512u, /*any_slot_spec=*/true);
+        m_mix.mutable_caps().has_vocab_mask        = true;
+        m_mix.mutable_caps().has_speculation       = true;
+        m_mix.disable_rewind                       = true;
+        m_mix.enable_in_step_grammar_verify        = true;
+        SchedulerConfig scfg{};
+        scfg.think_open_id  = 34;
+        scfg.think_close_id = 35;
+        SparklesScheduler s_mix(&m_mix, scfg);
+
+        std::vector<StreamTrace> tr(4);
+        for (int i = 0; i < 4; ++i) {
+            RequestSpec r{};
+            r.prompt_tokens              = prompts[i];
+            r.max_tokens                 = 24u;
+            r.ignore_eos                 = !is_json[i];
+            r.allow_think_before_grammar = false;
+            if (is_json[i]) { r.grammar = grammar; r.vocab_trie = vt; }
+            tr[i].h = s_mix.submit(std::move(r));
+        }
+        uint32_t step = 0u;
+        while (s_mix.has_pending_work()) {
+            s_mix.step_once();
+            drain(tr, m_mix, ++step);
+            REQUIRE(step < 10000u);
+        }
+        for (int i = 0; i < 4; ++i) {
+            REQUIRE(tr[i].got == witnesses[i]); /* 0-ULP bit-exact on BOTH JSON AND chat slots! */
+        }
+        REQUIRE(m_mix.spec_batch_calls >= 1u);
+        REQUIRE(m_mix.decode_batch_calls == 0u); /* ZERO batch splits! */
+    }
+
+    /* 3. Stochastic (T = 0.7) JSON-schema request in IN_THINK: speculates through [THINK]...[/THINK],
+     *    stops transactionally at [/THINK], then switches cleanly to masked AR decode for JSON_BODY! */
+    {
+        MockGangBackend m_st(4096u, 512u, 512u);
+        m_st.mutable_caps().has_vocab_mask        = true;
+        m_st.mutable_caps().has_speculation       = true;
+        m_st.disable_rewind                       = true;
+        m_st.enable_in_step_grammar_verify        = true;
+        /* Prefill emits TOK_PROSE (thinking prose); spec burst emits TOK_PROSE, 35 ([/THINK] -> stops!);
+         * JSON_BODY runs masked AR: TOK_OPEN_OK, TOK_TRUE, TOK_RBRACE, EOS! */
+        m_st.scripted_outputs = {TOK_PROSE, TOK_PROSE, 35, TOK_OPEN_OK, TOK_TRUE, TOK_RBRACE, MockGangBackend::MOCK_EOS};
+
+        SchedulerConfig scfg{};
+        scfg.think_open_id  = 34;
+        scfg.think_close_id = 35;
+        SparklesScheduler s_st(&m_st, scfg);
+
+        RequestSpec r{};
+        r.prompt_tokens              = make_prompt(720u, 32u);
+        r.max_tokens                 = 16u;
+        r.start_in_think             = true;
+        r.sampling.temperature       = 0.7f;
+        r.sampling.top_k             = 0u;
+        r.grammar                    = grammar;
+        r.vocab_trie                 = vt;
+        const auto got = run_single_req(s_st, std::move(r));
+        const std::vector<int32_t> expected = {TOK_PROSE, TOK_PROSE, 35, TOK_OPEN_OK, TOK_TRUE, TOK_RBRACE};
+        REQUIRE(got == expected);
+        REQUIRE(m_st.spec_slot0_calls == 1u);   /* IN_THINK accelerated by speculation! */
+        REQUIRE(m_st.decode_batch_calls >= 3u); /* Stochastic JSON_BODY safely masked AR! */
+        REQUIRE(m_st.vocab_mask_sets >= 3u);
+    }
+
+    /* 4. SPARKLES_JSON_SPEC=0 kill switch cleanly restores pure unspeculated masked decode */
+    {
+        jspec_env.set("0");
+        MockGangBackend m_off(4096u, 512u, 512u);
+        m_off.mutable_caps().has_vocab_mask        = true;
+        m_off.mutable_caps().has_speculation       = true;
+        m_off.enable_in_step_grammar_verify        = true;
+        m_off.scripted_outputs = {TOK_OPEN_OK, TOK_TRUE, TOK_RBRACE, MockGangBackend::MOCK_EOS};
+
+        SchedulerConfig scfg{};
+        scfg.think_open_id  = 34;
+        scfg.think_close_id = 35;
+        SparklesScheduler s_off(&m_off, scfg);
+
+        RequestSpec r{};
+        r.prompt_tokens              = make_prompt(721u, 32u);
+        r.max_tokens                 = 16u;
+        r.allow_think_before_grammar = false;
+        r.grammar                    = grammar;
+        r.vocab_trie                 = vt;
+        const auto got = run_single_req(s_off, std::move(r));
+        const std::vector<int32_t> expected = {TOK_OPEN_OK, TOK_TRUE, TOK_RBRACE};
+        REQUIRE(got == expected);
+        REQUIRE(m_off.spec_slot0_calls == 0u);
+        REQUIRE(m_off.decode_batch_calls >= 3u);
+        jspec_env.unset();
+    }
+}
+
+/* W18 Part B B2: Completion-aligned prefill wave yield, same-tick post-snapshot tail flush,
+ * and configurable 18432 concurrent prefill quantum. */
+static void test_w18_b2_completion_aligned_prefill() {
+    std::printf("[w18 B2] Completion-aligned prefill wave yield, post-snapshot tail flush & 18432 quantum\n");
+    ScopedEnv ca_env("SPARKLES_COMPLETION_ALIGNED_PREFILL");
+    ScopedEnv cq_env("SPARKLES_CONCURRENT_PREFILL_QUANTUM");
+
+    /* 1. Completion-aligned wave yield: 2500t prompt + 16000t prompt under 8192 solo budget
+     *    yields immediately after 2500t instead of tacking on 5664t of the 16K prompt! */
+    auto run_pair = [&](bool enable_ca, bool enable_ckpt, uint32_t short_len, double& short_ttft,
+                        uint32_t& first_wave_toks, bool& saw_nm1_ckpt) {
+        if (enable_ca) ca_env.set("1"); else ca_env.set("0");
+        MockGangBackend mock(40960u, 16384u, 8192u);
+        SchedulerConfig scfg{};
+        scfg.solo_prefill_quantum   = 8192u;
+        scfg.max_prefix_checkpoints = enable_ckpt ? 4u : 0u;
+        SparklesScheduler sched(&mock, scfg);
+
+        const auto p0 = make_prompt(801u, short_len);
+        const auto p1 = make_prompt(802u, 16000u);
+        const auto r0 = MockGangBackend::reference_generate(p0, 8u);
+        const auto r1 = MockGangBackend::reference_generate(p1, 8u);
+
+        std::vector<StreamTrace> tr(2);
+        { RequestSpec s{}; s.prompt_tokens = p0; s.max_tokens = 8u; s.ignore_eos = true; tr[0].h = sched.submit(std::move(s)); }
+        { RequestSpec s{}; s.prompt_tokens = p1; s.max_tokens = 8u; s.ignore_eos = true; tr[1].h = sched.submit(std::move(s)); }
+        uint32_t step = 0u;
+        while (sched.has_pending_work()) {
+            sched.step_once();
+            drain(tr, mock, ++step);
+            REQUIRE(step < 5000u);
+        }
+        REQUIRE(tr[0].got == r0 && tr[1].got == r1);
+        short_ttft      = tr[0].first_ts;
+        first_wave_toks = mock.prefill_wave_sizes.empty() ? 0u : mock.prefill_wave_sizes[0];
+        saw_nm1_ckpt    = std::find(mock.saved_snapshot_positions.begin(),
+                                    mock.saved_snapshot_positions.end(),
+                                    short_len - 1u) != mock.saved_snapshot_positions.end();
+    };
+
+    double ttft_on = 0.0, ttft_off = 0.0;
+    uint32_t w0_on = 0u, w0_off = 0u;
+    bool ck_on = false, ck_off = false;
+    run_pair(true,  false, 2500u, ttft_on,  w0_on,  ck_on);
+    run_pair(false, false, 2500u, ttft_off, w0_off, ck_off);
+    std::printf("  yield: on_ttft=%.3fs (w0=%u) vs off_ttft=%.3fs (w0=%u)\n", ttft_on, w0_on, ttft_off, w0_off);
+    REQUIRE(w0_on == 2500u);
+    REQUIRE(w0_off > 7000u);
+    REQUIRE(ttft_on < ttft_off - 0.50);
+
+    /* 2. Same-tick post-snapshot N-1 tail flush (active_decodes == 0) */
+    double ft_on = 0.0, ft_off = 0.0;
+    uint32_t fw_on = 0u, fw_off = 0u;
+    bool fck_on = false, fck_off = false;
+    run_pair(true,  true, 3000u, ft_on,  fw_on,  fck_on);
+    run_pair(false, true, 3000u, ft_off, fw_off, fck_off);
+    std::printf("  tail-flush: on_ttft=%.3fs vs off_ttft=%.3fs (ckpt=%d)\n", ft_on, ft_off, (int)fck_on);
+    REQUIRE(fck_on);
+    REQUIRE(ft_on < ft_off - 0.30);
+
+    /* 3. Configurable 18432 concurrent prefill quantum via SPARKLES_CONCURRENT_PREFILL_QUANTUM */
+    {
+        ca_env.unset();
+        cq_env.set("18432");
+        MockGangBackend mock(40960u, 16384u, 18432u);
+        SchedulerConfig scfg{};
+        scfg.solo_prefill_quantum   = 18432u;
+        scfg.max_prefix_checkpoints = 0u;
+        SparklesScheduler sched(&mock, scfg);
+
+        const auto p_dec  = make_prompt(810u, 256u);
+        const auto p_long = make_prompt(811u, 24000u);
+        const auto ref_d  = MockGangBackend::reference_generate(p_dec, 16u);
+        const auto ref_l  = MockGangBackend::reference_generate(p_long, 8u);
+        std::vector<StreamTrace> tr(2);
+        { RequestSpec s{}; s.prompt_tokens = p_dec; s.max_tokens = 16u; s.ignore_eos = true; tr[0].h = sched.submit(std::move(s)); }
+        sched.step_once(); /* p_dec finishes prefill -> enters DECODING! */
+        drain(tr, mock, 1u);
+        { RequestSpec s{}; s.prompt_tokens = p_long; s.max_tokens = 8u; s.ignore_eos = true; tr[1].h = sched.submit(std::move(s)); }
+        uint32_t step = 1u;
+        while (sched.has_pending_work()) {
+            sched.step_once();
+            drain(tr, mock, ++step);
+            REQUIRE(step < 5000u);
+        }
+        REQUIRE(tr[0].got == ref_d && tr[1].got == ref_l);
+        uint32_t max_wave = 0u;
+        for (uint32_t w : mock.prefill_wave_sizes) max_wave = std::max(max_wave, w);
+        REQUIRE(max_wave == 18432u);
+    }
+    ca_env.unset();
+    cq_env.unset();
+}
+
 } /* anonymous namespace */
 
 int main() {
@@ -1606,6 +2034,8 @@ int main() {
     test_w17_decode_tool_name_guard();
     test_w17_parked_kv_loan_reclamation();
     test_w17_disk_corruption_and_fallback();
-    std::printf("test_scheduler_gang: all scheduler gang/SRPT/W17 tests passed\n");
+    test_w18_a1_json_spec_parity();
+    test_w18_b2_completion_aligned_prefill();
+    std::printf("test_scheduler_gang: all scheduler gang/SRPT/W17/W18 tests passed\n");
     return 0;
 }

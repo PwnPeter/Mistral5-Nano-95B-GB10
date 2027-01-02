@@ -610,6 +610,18 @@ bool m5_engine_get_logits_fp32(M5Engine* eng, uint32_t sess, float* host_out_voc
 void m5_engine_set_debug_layers(M5Engine* eng, bool enabled);
 bool m5_engine_set_slot_vocab_mask(M5Engine* eng, uint32_t sess, const uint32_t* mask_words, uint32_t num_words);
 
+/* Optional per-slot 0-ULP in-step greedy grammar verification callback (W18 A1). */
+struct M5SlotGrammarVerifier {
+    uint32_t (*validate_and_fill_mask)(void* ctx,
+                                       const int32_t* unmasked_toks,
+                                       uint32_t cnt,
+                                       uint32_t* mask_words,
+                                       uint32_t num_words) = nullptr;
+    void* ctx = nullptr;
+};
+void m5_engine_set_slot_grammar_verifier(M5Engine* eng, uint32_t sess,
+                                         const M5SlotGrammarVerifier* verifier);
+
 /* Diagnostic / oracle verification: prefill tokens[0..T-1] on slot 0 and dump FP32 logits
  * [num_eval, vocab_size] at eval_positions[0..num_eval-1], optionally emitting per-layer
  * hidden-state L2 / RMS / max-abs stats for layer-probe parity debugging. */

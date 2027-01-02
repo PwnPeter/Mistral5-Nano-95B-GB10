@@ -427,6 +427,27 @@ public:
         (void)num_words;
         return false;
     }
+
+    /* ---- 10. Optional Per-Slot 0-ULP In-Step Greedy Grammar Verification (W18 A1) ----
+     * Enables speculative verification (B=1 solo & B>=2 batched) to validate unmasked greedy
+     * target argmax tokens BEFORE committing transactional recurrent/KV state. When unmasked
+     * token k violates the active grammar, the backend invokes `validate_and_fill_mask` to
+     * obtain the exact bitmask at state k, computes the exact masked argmax for row k in-place,
+     * and rolls back GDP/KV/MTP cleanly to ckpt_idx = k (zero extra trunk forward, zero batch split). */
+    struct SlotGrammarVerifier {
+        uint32_t (*validate_and_fill_mask)(void* ctx,
+                                           const int32_t* unmasked_toks,
+                                           uint32_t cnt,
+                                           uint32_t* mask_words,
+                                           uint32_t num_words) = nullptr;
+        void* ctx = nullptr;
+    };
+
+    virtual bool supports_in_step_grammar_verify() const { return false; }
+    virtual void set_slot_grammar_verifier(uint32_t sess, const SlotGrammarVerifier* verifier) {
+        (void)sess;
+        (void)verifier;
+    }
 };
 
 } /* namespace sparkles */

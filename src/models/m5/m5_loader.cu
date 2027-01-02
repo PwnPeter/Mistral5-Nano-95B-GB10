@@ -3745,6 +3745,7 @@ M5Engine* m5_engine_create(const char* model_dir,
     eng->slot_last_logits_stale.assign(eng->opts.max_batch, 0u);
     eng->h_vocab_mask_active.assign(eng->opts.max_batch, 0u);
     eng->slot_spec_stop_tok.assign(eng->opts.max_batch, -1);
+    eng->slot_grammar_verifier.assign(eng->opts.max_batch, M5SlotGrammarVerifier{});
     eng->suffix_indices.resize(eng->opts.max_batch);
 
     /* Scratch buffers: persistent cross-layer/cross-step buffers + 256B-aligned

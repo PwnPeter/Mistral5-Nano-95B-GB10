@@ -382,6 +382,24 @@ public:
      * Guaranteed NEVER to return an all-zero mask (falls back to EOS if needed). */
     void fill_allowed_mask(uint32_t* mask_words, uint32_t num_words) const;
 
+    /* Fast O(token_bytes) single-token validity check for 0-ULP greedy speculative decode (W18 A1).
+     * Zero false positives: whenever is_token_allowed(tok) returns true, bit `tok` is
+     * mathematically guaranteed to be 1 in fill_allowed_mask(). */
+    bool is_token_allowed(int32_t token_id) const;
+
+    /* O(1) check for a uniquely forced single next token (e.g. EXPECT_EOS with single EOS ID). */
+    bool try_forced_single_token(int32_t& out_tok) const;
+
+    /* Verify-then-validate prefix counter for greedy speculative decode (W18 A1):
+     * Walks unmasked greedy target argmax tokens `toks[0..cnt-1]` on a lightweight state clone.
+     * Returns the longest valid prefix length `k` (0 <= k <= cnt). By optimality over the full
+     * vocabulary, every token in toks[0..k-1] is 0-ULP identical to the exact masked argmax.
+     * When k < cnt and `out_state_at_first_invalid != nullptr`, writes the exact session state
+     * at step k so the caller can generate the single masked fallback mask for row k. */
+    uint32_t count_valid_prefix(const int32_t* toks,
+                                uint32_t cnt,
+                                ConstrainedDecodeSession* out_state_at_first_invalid = nullptr) const;
+
     /* Advance session state after emitting `token_id`. */
     void advance(int32_t token_id);
 

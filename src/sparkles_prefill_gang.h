@@ -161,4 +161,41 @@ inline uint32_t split_prefill_gang_budget(size_t K, const uint32_t* rem, const u
     return (uint32_t)((uint64_t)budget - leftover);
 }
 
+/* Completion-aligned packed prefill wave yield (W18 B2):
+ * Once at least one non-gang prompt in the wave has completed its full remaining prefill
+ * (`finished_any == true`) AND the wave has already accumulated meaningful Tensor-Core work
+ * (`wave_tokens >= min(budget / 2, 1024)`), stop packing partial slices of longer prompts
+ * (`next_rem > rem_budget`) so the completing prompt flushes its first token immediately
+ * without extra TTFT latency or launching a tiny <= 512-token cliff wave. */
+inline bool completion_aligned_prefill_from_env() {
+    return prefill_gang_parse_env_u32("SPARKLES_COMPLETION_ALIGNED_PREFILL", 1u, 0u, 1u) != 0u;
+}
+
+inline bool should_yield_completion_aligned_wave(bool enabled,
+                                                 bool finished_any,
+                                                 uint32_t next_rem,
+                                                 uint32_t rem_budget,
+                                                 uint32_t wave_tokens,
+                                                 uint32_t budget) {
+    if (!enabled || !finished_any || next_rem <= rem_budget) return false;
+    const uint32_t half_b = budget / 2u;
+    const uint32_t min_tc_work = (half_b < 1024u) ? half_b : 1024u;
+    return wave_tokens >= min_tc_work;
+}
+
+/* Post-snapshot tiny-tail flush predicate (W18 B2):
+ * When no active decoders are competing (`active_decodes == 0`) and a prompt just landed on a
+ * prompt-end / pre-[THINK][/THINK] snapshot (`save_ckpt_type == 3`) leaving a tiny tail
+ * (`1 <= rem_tail <= 256` tokens), flush that tiny tail immediately in the same scheduler tick
+ * so its first token emits immediately instead of waiting behind another long prompt's chunk. */
+inline constexpr uint32_t kPostSnapshotTailFlushMaxTokens = 256u;
+
+inline bool should_flush_post_snapshot_tail(bool enabled,
+                                            uint32_t active_decodes,
+                                            uint32_t save_ckpt_type,
+                                            uint32_t rem_tail) {
+    return enabled && active_decodes == 0u && save_ckpt_type == 3u &&
+           rem_tail > 0u && rem_tail <= kPostSnapshotTailFlushMaxTokens;
+}
+
 } // namespace sparkles

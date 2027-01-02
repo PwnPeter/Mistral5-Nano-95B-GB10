@@ -3822,6 +3822,81 @@ void ConstrainedDecodeSession::fill_allowed_mask(uint32_t* mask_words, uint32_t 
     }
 }
 
+bool ConstrainedDecodeSession::is_token_allowed(int32_t token_id) const {
+    if (token_id < 0) return false;
+    if (vocab_trie_ && (uint32_t)token_id >= vocab_trie_->vocab_size()) return false;
+
+    if (phase_ == Phase::IN_THINK || phase_ == Phase::TOOL_CALL || phase_ == Phase::DONE) {
+        return true;
+    }
+    if (phase_ == Phase::EXPECT_EOS) {
+        return is_eos(token_id);
+    }
+
+    if (phase_ == Phase::THINK_MAY_OPEN) {
+        if (think_open_id_ >= 0 && token_id == think_open_id_) return true;
+        if (can_open_tool_call() && token_id == tool_call_open_id_) return true;
+        /* Fall through to non-special JSON token validation. */
+    } else if (phase_ == Phase::JSON_BODY) {
+        if (can_open_tool_call() && token_id == tool_call_open_id_) return true;
+        if (is_eos(token_id)) {
+            if (grammar_ && grammar_->is_accepting(state_)) return true;
+            /* When grammar_/vocab_trie_ is null or state_ is dead (note can_open_tool_call() is
+             * false when state_.branches is empty), fill_allowed_mask() hits any_bit == 0 and
+             * unconditionally enables EOS via its completeness safety guard. */
+            if (!grammar_ || !vocab_trie_ || state_.is_dead()) return true;
+            /* Conservative false on non-dead non-accepting state: triggers exact fill_allowed_mask()
+             * fallback if the vocabulary happens to have zero valid non-special tokens. */
+            return false;
+        }
+    }
+
+    if (!grammar_ || !vocab_trie_ || state_.is_dead()) {
+        return false;
+    }
+    if (vocab_trie_->is_special(token_id)) {
+        return false;
+    }
+    const std::string_view sv = vocab_trie_->token_bytes(token_id);
+    if (sv.empty()) {
+        return false;
+    }
+    if (grammar_->is_unbounded_plain_string(state_) &&
+        VocabTrieIndex::is_plain_json_string_utf8(sv)) {
+        return true;
+    }
+    JsonSchemaGrammar::ParserState tmp = state_;
+    return grammar_->advance_bytes(tmp, sv);
+}
+
+bool ConstrainedDecodeSession::try_forced_single_token(int32_t& out_tok) const {
+    if (phase_ == Phase::EXPECT_EOS && eos_token_ids_.size() == 1u && eos_token_ids_[0] >= 0) {
+        out_tok = eos_token_ids_[0];
+        return true;
+    }
+    return false;
+}
+
+uint32_t ConstrainedDecodeSession::count_valid_prefix(
+    const int32_t* toks,
+    uint32_t cnt,
+    ConstrainedDecodeSession* out_state_at_first_invalid) const
+{
+    if (!toks || cnt == 0u) {
+        if (out_state_at_first_invalid) *out_state_at_first_invalid = *this;
+        return 0u;
+    }
+    ConstrainedDecodeSession probe(*this);
+    for (uint32_t k = 0u; k < cnt; ++k) {
+        if (!probe.is_token_allowed(toks[k])) {
+            if (out_state_at_first_invalid) *out_state_at_first_invalid = std::move(probe);
+            return k;
+        }
+        probe.advance(toks[k]);
+    }
+    return cnt;
+}
+
 void ConstrainedDecodeSession::advance(int32_t token_id) {
     if (phase_ == Phase::DONE) return;
     if (is_eos(token_id)) {

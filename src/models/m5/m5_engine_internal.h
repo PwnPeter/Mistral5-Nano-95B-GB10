@@ -1776,6 +1776,7 @@ struct M5Engine {
     uint32_t             vocab_mask_words      = 0u;
     std::vector<uint8_t> h_vocab_mask_active;             /* [max_batch] */
     std::vector<int32_t> slot_spec_stop_tok;              /* [max_batch] optional transactional spec stop (-1 = off) */
+    std::vector<M5SlotGrammarVerifier> slot_grammar_verifier; /* [max_batch] W18 A1 greedy grammar verifier */
     uint32_t             active_vocab_mask_cnt = 0u;
 
     /* Wave 2 & Wave 3 optional modules + Sprint 3 Full-Step Decode CUDA Graphs */
