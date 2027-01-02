@@ -231,6 +231,8 @@ ifeq ($(ENABLE_QWEN4),1)
 	./$(BUILD_DIR)/test_qwen4_bpe
 endif
 ifeq ($(ENABLE_M5),1)
+	$(PYTHON) tests/check_m5_ptx.py
+	$(PYTHON) tests/test_m5_pdl_audit_host.py
 	./$(BUILD_DIR)/test_m5_host
 endif
 ifeq ($(ENABLE_GLIMMER),1)
@@ -280,6 +282,7 @@ test-inkling2: $(SERVER) $(BUILD_DIR)/test_dspark_parity
 
 test-m5: $(BUILD_DIR)/test_m5_host $(BUILD_DIR)/test_m5_df_q2 $(BUILD_DIR)/test_m5_tree_gdp $(BUILD_DIR)/test_m5_dflash2_attn $(BUILD_DIR)/test_m5_parity $(M5_ENGINE) $(SERVER)
 	$(PYTHON) tests/check_m5_ptx.py
+	$(PYTHON) tests/test_m5_pdl_audit_host.py
 	./$(BUILD_DIR)/test_m5_host
 	./$(BUILD_DIR)/test_m5_dflash2_attn
 	./$(BUILD_DIR)/test_m5_df_q2

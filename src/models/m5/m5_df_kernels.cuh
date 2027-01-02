@@ -944,7 +944,7 @@ __global__ void __launch_bounds__(256) refine(const bf* __restrict__ x, const vo
     const unsigned lane = tid & 31u;
     const uint4* x_u4 = reinterpret_cast<const uint4*>(x + size_t(row) * H);
     for (unsigned v = tid; v < VEC8; v += 256u) {
-        s_x[v] = x_u4[v];
+        s_x[v] = sparkles::m5::m5_pdl_ld_u4(x_u4 + v);
     }
     __syncthreads();
 

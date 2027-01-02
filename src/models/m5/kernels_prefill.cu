@@ -203,17 +203,17 @@ thread_local bool g_m5_prefill_moe_1term_scope   = true;
 
 __device__ __forceinline__ uint32_t m5_pdl_ld_u32(const uint32_t* ptr) {
     uint32_t v;
-    asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+    asm volatile("ld.global.ca.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
     return v;
 }
 __device__ __forceinline__ uint2 m5_pdl_ld_u2(const uint2* ptr) {
     uint2 v;
-    asm volatile("ld.global.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(ptr) : "memory");
+    asm volatile("ld.global.ca.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(ptr) : "memory");
     return v;
 }
 __device__ __forceinline__ uint4 m5_pdl_ld_u4(const uint4* ptr) {
     uint4 v;
-    asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+    asm volatile("ld.global.ca.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr) : "memory");
     return v;
 }
@@ -596,10 +596,10 @@ __global__ void __launch_bounds__(256) k_m5_quant_bf16_to_mxfp8(
     if (active) {
         const uint4* src = reinterpret_cast<const uint4*>(X + elem_off);
         if ((((uintptr_t)X) & 31u) == 0u) {
-            m5_ld_evict_first_256b(src, ef_pol, u0, u1);
+            m5_pdl_ld_rw_ef_256b(src, ef_pol, u0, u1);
         } else {
-            u0 = ld_evict_first_u4(src, ef_pol);
-            u1 = ld_evict_first_u4(src + 1, ef_pol);
+            u0 = m5_pdl_ld_rw_ef_u4(src, ef_pol);
+            u1 = m5_pdl_ld_rw_ef_u4(src + 1, ef_pol);
         }
     }
     uint32_t sf03;
@@ -771,13 +771,13 @@ __global__ void __launch_bounds__(256) k_m5_layernorm_quant_bf16_to_mxfp8_2pass(
     const float inv_K = fast_rcp_f32((float)K);
     float sum = 0.0f;
     for (uint32_t i = tid; i < K; i += 256u) {
-        sum += __bfloat162float(row_in[i]);
+        sum += __bfloat162float(m5_pdl_ld_bf16(row_in + i));
     }
     const float mean = block_sum(sum, s_red) * inv_K;
 
     float var_sum = 0.0f;
     for (uint32_t i = tid; i < K; i += 256u) {
-        const float d = __bfloat162float(row_in[i]) - mean;
+        const float d = __bfloat162float(m5_pdl_ld_bf16(row_in + i)) - mean;
         var_sum += d * d;
     }
     const float inv_std = rsqrtf(block_sum(var_sum, s_red) * inv_K + eps);
@@ -790,7 +790,7 @@ __global__ void __launch_bounds__(256) k_m5_layernorm_quant_bf16_to_mxfp8_2pass(
         const uint32_t blk = blk0 + warp;
         if (blk < n_blk32) {
             const uint32_t col = blk * 32u + lane;
-            const float n  = (__bfloat162float(row_in[col]) - mean) * inv_std;
+            const float n  = (__bfloat162float(m5_pdl_ld_bf16(row_in + col)) - mean) * inv_std;
             const float gw = ln_w ? __bfloat162float(ln_w[col]) : 1.0f;
             const float gb = ln_b ? __bfloat162float(ln_b[col]) : 0.0f;
             const float yf = __bfloat162float(__float2bfloat16_rn(n * gw + gb));
@@ -1742,10 +1742,10 @@ __global__ void __launch_bounds__(NT) k_m5_quant_bf16_to_nvfp4_2term(
             if (active) {
                 const uint4* src = reinterpret_cast<const uint4*>(x_row + (size_t)tid * 16u);
                 if (a32) {
-                    m5_ld_evict_first_256b(src, ef_pol, u0, u1);
+                    m5_pdl_ld_rw_ef_256b(src, ef_pol, u0, u1);
                 } else {
-                    u0 = ld_evict_first_u4(src, ef_pol);
-                    u1 = ld_evict_first_u4(src + 1, ef_pol);
+                    u0 = m5_pdl_ld_rw_ef_u4(src, ef_pol);
+                    u1 = m5_pdl_ld_rw_ef_u4(src + 1, ef_pol);
                 }
                 if constexpr (WHT16) {
                     m5_pf_unpack_bf16x16_f32(u0, u1, v0, v1, v2, v3, v4, v5, v6, v7,
@@ -1830,8 +1830,8 @@ __global__ void __launch_bounds__(NT) k_m5_quant_bf16_to_nvfp4_2term(
         float tmax = 0.0f;
         for (uint32_t b = tid; b < n_blk16; b += NT) {
             const uint4* src = reinterpret_cast<const uint4*>(x_row + (size_t)b * 16u);
-            const uint4 u0 = src[0];
-            const uint4 u1 = src[1];
+            const uint4 u0 = m5_pdl_ld_u4(src);
+            const uint4 u1 = m5_pdl_ld_u4(src + 1);
             if constexpr (WHT16) {
                 float v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15;
                 m5_pf_unpack_bf16x16_f32(u0, u1, v0, v1, v2, v3, v4, v5, v6, v7,
@@ -1868,8 +1868,8 @@ __global__ void __launch_bounds__(NT) k_m5_quant_bf16_to_nvfp4_2term(
             uint8_t sf_hi = 0u, sf_lo = 0u;
             if (active) {
                 const uint4* src = reinterpret_cast<const uint4*>(x_row + (size_t)b * 16u);
-                const uint4 u0 = src[0];
-                const uint4 u1 = src[1];
+                const uint4 u0 = m5_pdl_ld_u4(src);
+                const uint4 u1 = m5_pdl_ld_u4(src + 1);
                 float v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15;
                 m5_pf_unpack_bf16x16_f32(u0, u1, v0, v1, v2, v3, v4, v5, v6, v7,
                                          v8, v9, v10, v11, v12, v13, v14, v15);
@@ -1985,10 +1985,10 @@ __global__ void __launch_bounds__(NT, (WHT16 && NT == 96u) ? 8 : 1) k_m5_quant_b
             if (active) {
                 const uint4* src = reinterpret_cast<const uint4*>(x_row + (size_t)tid * 16u);
                 if (a32) {
-                    m5_ld_evict_first_256b(src, ef_pol, u0, u1);
+                    m5_pdl_ld_rw_ef_256b(src, ef_pol, u0, u1);
                 } else {
-                    u0 = ld_evict_first_u4(src, ef_pol);
-                    u1 = ld_evict_first_u4(src + 1, ef_pol);
+                    u0 = m5_pdl_ld_rw_ef_u4(src, ef_pol);
+                    u1 = m5_pdl_ld_rw_ef_u4(src + 1, ef_pol);
                 }
                 if constexpr (WHT16) {
                     m5_pf_unpack_bf16x16_f32(u0, u1, v0, v1, v2, v3, v4, v5, v6, v7,
@@ -2068,8 +2068,8 @@ __global__ void __launch_bounds__(NT, (WHT16 && NT == 96u) ? 8 : 1) k_m5_quant_b
         float tmax = 0.0f;
         for (uint32_t b = tid; b < n_blk16; b += NT) {
             const uint4* src = reinterpret_cast<const uint4*>(x_row + (size_t)b * 16u);
-            const uint4 u0 = src[0];
-            const uint4 u1 = src[1];
+            const uint4 u0 = m5_pdl_ld_u4(src);
+            const uint4 u1 = m5_pdl_ld_u4(src + 1);
             if constexpr (WHT16) {
                 float v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15;
                 m5_pf_unpack_bf16x16_f32(u0, u1, v0, v1, v2, v3, v4, v5, v6, v7,
@@ -2106,8 +2106,8 @@ __global__ void __launch_bounds__(NT, (WHT16 && NT == 96u) ? 8 : 1) k_m5_quant_b
             uint8_t sf_hi = 0u;
             if (active) {
                 const uint4* src = reinterpret_cast<const uint4*>(x_row + (size_t)b * 16u);
-                const uint4 u0 = src[0];
-                const uint4 u1 = src[1];
+                const uint4 u0 = m5_pdl_ld_u4(src);
+                const uint4 u1 = m5_pdl_ld_u4(src + 1);
                 float v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15;
                 m5_pf_unpack_bf16x16_f32(u0, u1, v0, v1, v2, v3, v4, v5, v6, v7,
                                          v8, v9, v10, v11, v12, v13, v14, v15);
@@ -5585,7 +5585,8 @@ __global__ void __launch_bounds__(128) k_m5_quant_x_mxfp4_2term(
     if (r < T) {
         const size_t base = (size_t)r * K + (size_t)k128 * 128u + (size_t)b4 * 32u;
         const uint4* src_u4 = reinterpret_cast<const uint4*>(src_bf16 + base);
-        const uint4 u0 = src_u4[0], u1 = src_u4[1], u2 = src_u4[2], u3 = src_u4[3];
+        const uint4 u0 = m5_pdl_ld_u4(src_u4 + 0), u1 = m5_pdl_ld_u4(src_u4 + 1),
+                    u2 = m5_pdl_ld_u4(src_u4 + 2), u3 = m5_pdl_ld_u4(src_u4 + 3);
         if (acc_scratch_zero != nullptr) {
             uint8_t* z = reinterpret_cast<uint8_t*>(acc_scratch_zero + base);
             const uint4 z0 = make_uint4(0u, 0u, 0u, 0u);
@@ -5707,7 +5708,8 @@ __global__ void __launch_bounds__(128) k_m5_quant_x_mxfp4_1term(
     if (r < T) {
         const size_t base = (size_t)r * K + (size_t)k128 * 128u + (size_t)b4 * 32u;
         const uint4* src_u4 = reinterpret_cast<const uint4*>(src_bf16 + base);
-        const uint4 u0 = src_u4[0], u1 = src_u4[1], u2 = src_u4[2], u3 = src_u4[3];
+        const uint4 u0 = m5_pdl_ld_u4(src_u4 + 0), u1 = m5_pdl_ld_u4(src_u4 + 1),
+                    u2 = m5_pdl_ld_u4(src_u4 + 2), u3 = m5_pdl_ld_u4(src_u4 + 3);
         if (acc_scratch_zero != nullptr) {
             uint8_t* z = reinterpret_cast<uint8_t*>(acc_scratch_zero + base);
             const uint4 z0 = make_uint4(0u, 0u, 0u, 0u);

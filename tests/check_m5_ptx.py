@@ -138,6 +138,16 @@ def check_pdl(directory, cuobjdump):
                          r"project_splitkILj(?:8|16)ELj[34]ELj[24]E", 6, False),
         "dflash2_conv": (directory / "models" / "m5" / "m5_dflash2.o",
                          r"conv_pre8_split4E", 1, True),
+        "sdsa_decode": (directory / "models" / "m5" / "kernels_attn.o",
+                        r"k_sdsa_score_decode_fp8_d128I", 1, False),
+        "sdsa_verify_qmma": (directory / "models" / "m5" / "kernels_attn.o",
+                             r"k_sdsa_score_verify_grouped_fp8_d128_qmma_bf16I", 1, False),
+        "moe_acc_rmsnorm": (directory / "models" / "m5" / "kernels_moe.o",
+                            r"k_m5_moe_acc_f32_to_bf16_rmsnorm_768E", 1, True),
+        "gdp_finish": (directory / "models" / "m5" / "kernels_gdp.o",
+                       r"k_gdp_finish_prefillE", 1, True),
+        "prefill_quant": (directory / "models" / "m5" / "kernels_prefill.o",
+                          r"k_m5_quant_bf16_to_mxfp8E", 1, True),
     }
     opcode = re.compile(r"\b(ACQBULK|PREEXIT|LDG\.E[.\w]*|LDGSTS[.\w]*|STG\.E[.\w]*|UTMALDG\.2D|DEPBAR\.LE)\b")
     for family, (binary, pattern, expected, exact) in families.items():
@@ -175,6 +185,12 @@ def check_pdl(directory, cuobjdump):
                         "folded conv_pre8_split4 signal did not precede output stores")
                 continue
 
+            if family == "prefill_quant":
+                require(not any(".CONSTANT" in op for op in ops),
+                        "prefill MXFP8 quantizer must not emit LDG.CONSTANT on dynamic activation X")
+                require("ACQBULK" in ops and "PREEXIT" in ops, "missing PDL wait/signal in prefill quantizer")
+                continue
+
             require("ACQBULK" in ops, "missing dependency wait")
             wait = ops.index("ACQBULK")
             before, after = ops[:wait], ops[wait + 1:]
@@ -206,6 +222,20 @@ def check_pdl(directory, cuobjdump):
                 require(not any(op.startswith("LDGSTS.") for op in before) and
                         any(op.startswith("LDGSTS.") for op in after),
                         "activation LDGSTS preceded ACQBULK or is missing")
+            elif family == "sdsa_decode":
+                require(not any(".128" in op and ".CONSTANT" in op for op in after),
+                        "SDSA decode idx_k_pool load after ACQBULK must not use LDG.E.128.CONSTANT")
+            elif family == "sdsa_verify_qmma":
+                require(not any(".256" in op and ".CONSTANT" in op for op in after),
+                        "SDSA verify idx_k_pool load after ACQBULK must not use LDG.E.256.CONSTANT")
+            elif family == "moe_acc_rmsnorm":
+                require("PREEXIT" in after, "missing PDL launch_dependents")
+                pre = after[:after.index("PREEXIT")]
+                require(not any(".CONSTANT" in op for op in pre),
+                        "MoE acc_scratch load after ACQBULK must not use LDG.CONSTANT")
+            elif family == "gdp_finish":
+                require(not any((".64" in op or ".128" in op) and ".CONSTANT" in op for op in after),
+                        "GDP finish d_ssq_last/d_Z loads after ACQBULK must not use LDG.CONSTANT")
             else:
                 require(not before and after[:2] == ["LDG.E", "LDG.E"], "unexpected router loads")
         print(f"PASS {family} instruction order in {len(found)} SM121a variants")

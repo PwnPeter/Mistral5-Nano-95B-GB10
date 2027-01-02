@@ -1456,14 +1456,14 @@ __device__ __forceinline__ void dot_expert_2rows(
             const uint4* wv0 = reinterpret_cast<const uint4*>(wp0);
             const uint4* wv1 = reinterpret_cast<const uint4*>(wp1);
             for (uint32_t vi = lane; vi < vcols; vi += 32u) {
-                const uint4 x4 = USE_SMEM ? s_x_u4[vi] : reinterpret_cast<const uint4*>(x_global)[vi];
+                const uint4 x4 = USE_SMEM ? s_x_u4[vi] : m5_pdl_ld_u4(reinterpret_cast<const uint4*>(x_global) + vi);
                 if (valid0) acc0 = m5_bf16x8_fma_f32(acc0, x4, m5_ld_evict_first_128b(wv0 + vi, l2_pol));
                 if (valid1) acc1 = m5_bf16x8_fma_f32(acc1, x4, m5_ld_evict_first_128b(wv1 + vi, l2_pol));
             }
         } else {
             const __nv_bfloat16* s_bf16 = reinterpret_cast<const __nv_bfloat16*>(s_x_u4);
             for (uint32_t c = lane; c < K; c += 32u) {
-                const float xv = __bfloat162float(USE_SMEM ? s_bf16[c] : x_global[c]);
+                const float xv = __bfloat162float(USE_SMEM ? s_bf16[c] : m5_pdl_ld_bf16(x_global + c));
                 if (valid0) acc0 = fmaf(xv, __bfloat162float(wp0[c]), acc0);
                 if (valid1) acc1 = fmaf(xv, __bfloat162float(wp1[c]), acc1);
             }
@@ -1506,16 +1506,16 @@ __device__ __forceinline__ void dot_expert_2rows(
                     if (valid1) d1 = m5_e2m1x8_bf16x8_fma(d1, w1.w, x3);
                 } else {
                     const uint4* xb = reinterpret_cast<const uint4*>(x_global) + (blk << 2);
-                    const uint4 x0 = xb[0];
+                    const uint4 x0 = m5_pdl_ld_u4(xb + 0);
                     if (valid0) d0 = m5_e2m1x8_bf16x8_fma(0.0f, w0.x, x0);
                     if (valid1) d1 = m5_e2m1x8_bf16x8_fma(0.0f, w1.x, x0);
-                    const uint4 x1 = xb[1];
+                    const uint4 x1 = m5_pdl_ld_u4(xb + 1);
                     if (valid0) d0 = m5_e2m1x8_bf16x8_fma(d0, w0.y, x1);
                     if (valid1) d1 = m5_e2m1x8_bf16x8_fma(d1, w1.y, x1);
-                    const uint4 x2 = xb[2];
+                    const uint4 x2 = m5_pdl_ld_u4(xb + 2);
                     if (valid0) d0 = m5_e2m1x8_bf16x8_fma(d0, w0.z, x2);
                     if (valid1) d1 = m5_e2m1x8_bf16x8_fma(d1, w1.z, x2);
-                    const uint4 x3 = xb[3];
+                    const uint4 x3 = m5_pdl_ld_u4(xb + 3);
                     if (valid0) d0 = m5_e2m1x8_bf16x8_fma(d0, w0.w, x3);
                     if (valid1) d1 = m5_e2m1x8_bf16x8_fma(d1, w1.w, x3);
                 }
@@ -1527,8 +1527,8 @@ __device__ __forceinline__ void dot_expert_2rows(
             for (uint32_t hi = lane; hi < half_k; hi += 32u) {
                 const uint32_t blk = hi >> 4;
                 const uint32_t c   = hi << 1;
-                const float x0 = __bfloat162float(USE_SMEM ? s_bf16[c]      : x_global[c]);
-                const float x1 = __bfloat162float(USE_SMEM ? s_bf16[c + 1u] : x_global[c + 1u]);
+                const float x0 = __bfloat162float(USE_SMEM ? s_bf16[c]      : m5_pdl_ld_bf16(x_global + c));
+                const float x1 = __bfloat162float(USE_SMEM ? s_bf16[c + 1u] : m5_pdl_ld_bf16(x_global + c + 1u));
                 if (valid0) {
                     const float sc0 = ue8m0_to_f32(sp0[blk]);
                     const float2 w2 = m5_fp4x2_to_f32x2(wp0[hi]);
@@ -1568,14 +1568,18 @@ __device__ __forceinline__ void dot_expert_2rows(
                     sc1_hi = m5_e4m3_to_f32(sp1[blk * 2u + 1u]);
                 }
                 const uint4* xb = (USE_SMEM ? s_x_u4 : reinterpret_cast<const uint4*>(x_global)) + (blk << 2);
+                auto ld_xb = [&](uint32_t idx) __attribute__((always_inline)) -> uint4 {
+                    if constexpr (USE_SMEM) return xb[idx];
+                    else                    return m5_pdl_ld_u4(xb + idx);
+                };
                 float d0_lo = 0.0f, d1_lo = 0.0f;
                 {
-                    const uint4 x0 = xb[0];
+                    const uint4 x0 = ld_xb(0u);
                     if (valid0) d0_lo = m5_e2m1x8_bf16x8_fma(0.0f, w0.x, x0);
                     if (valid1) d1_lo = m5_e2m1x8_bf16x8_fma(0.0f, w1.x, x0);
                 }
                 {
-                    const uint4 x1 = xb[1];
+                    const uint4 x1 = ld_xb(1u);
                     if (valid0) d0_lo = m5_e2m1x8_bf16x8_fma(d0_lo, w0.y, x1);
                     if (valid1) d1_lo = m5_e2m1x8_bf16x8_fma(d1_lo, w1.y, x1);
                 }
@@ -1584,12 +1588,12 @@ __device__ __forceinline__ void dot_expert_2rows(
 
                 float d0_hi = 0.0f, d1_hi = 0.0f;
                 {
-                    const uint4 x2 = xb[2];
+                    const uint4 x2 = ld_xb(2u);
                     if (valid0) d0_hi = m5_e2m1x8_bf16x8_fma(0.0f, w0.z, x2);
                     if (valid1) d1_hi = m5_e2m1x8_bf16x8_fma(0.0f, w1.z, x2);
                 }
                 {
-                    const uint4 x3 = xb[3];
+                    const uint4 x3 = ld_xb(3u);
                     if (valid0) d0_hi = m5_e2m1x8_bf16x8_fma(d0_hi, w0.w, x3);
                     if (valid1) d1_hi = m5_e2m1x8_bf16x8_fma(d1_hi, w1.w, x3);
                 }
@@ -1601,8 +1605,8 @@ __device__ __forceinline__ void dot_expert_2rows(
             for (uint32_t hi = lane; hi < half_k; hi += 32u) {
                 const uint32_t blk = hi >> 3;
                 const uint32_t c   = hi << 1;
-                const float x0 = __bfloat162float(USE_SMEM ? s_bf16[c]      : x_global[c]);
-                const float x1 = __bfloat162float(USE_SMEM ? s_bf16[c + 1u] : x_global[c + 1u]);
+                const float x0 = __bfloat162float(USE_SMEM ? s_bf16[c]      : m5_pdl_ld_bf16(x_global + c));
+                const float x1 = __bfloat162float(USE_SMEM ? s_bf16[c + 1u] : m5_pdl_ld_bf16(x_global + c + 1u));
                 if (valid0) {
                     const float sc0 = m5_e4m3_to_f32(sp0[blk]);
                     const float2 w2 = m5_fp4x2_to_f32x2(wp0[hi]);
@@ -1638,16 +1642,20 @@ __device__ __forceinline__ void dot_expert_2rows(
                     sc1 = ue8m0_to_f32(sp1[blk]);
                 }
                 const uint4* xb = (USE_SMEM ? s_x_u4 : reinterpret_cast<const uint4*>(x_global)) + (blk << 2);
+                auto ld_xb = [&](uint32_t idx) __attribute__((always_inline)) -> uint4 {
+                    if constexpr (USE_SMEM) return xb[idx];
+                    else                    return m5_pdl_ld_u4(xb + idx);
+                };
                 float d0 = 0.0f, d1 = 0.0f;
                 {
-                    const uint4 x0 = xb[0];
-                    const uint4 x1 = xb[1];
+                    const uint4 x0 = ld_xb(0u);
+                    const uint4 x1 = ld_xb(1u);
                     if (valid0) d0 = m5_e4m3x16_bf16x16_fma(0.0f, w0a, x0, x1);
                     if (valid1) d1 = m5_e4m3x16_bf16x16_fma(0.0f, w1a, x0, x1);
                 }
                 {
-                    const uint4 x2 = xb[2];
-                    const uint4 x3 = xb[3];
+                    const uint4 x2 = ld_xb(2u);
+                    const uint4 x3 = ld_xb(3u);
                     if (valid0) d0 = m5_e4m3x16_bf16x16_fma(d0, w0b, x2, x3);
                     if (valid1) d1 = m5_e4m3x16_bf16x16_fma(d1, w1b, x2, x3);
                 }
@@ -1658,7 +1666,7 @@ __device__ __forceinline__ void dot_expert_2rows(
             const __nv_bfloat16* s_bf16 = reinterpret_cast<const __nv_bfloat16*>(s_x_u4);
             for (uint32_t b = 0u; b < n_blk32; ++b) {
                 const uint32_t c = (b << 5) + lane;
-                const float xv = __bfloat162float(USE_SMEM ? s_bf16[c] : x_global[c]);
+                const float xv = __bfloat162float(USE_SMEM ? s_bf16[c] : m5_pdl_ld_bf16(x_global + c));
                 if (valid0) acc0 = fmaf(xv, m5_e4m3_to_f32(wp0[c]) * ue8m0_to_f32(sp0[b]), acc0);
                 if (valid1) acc1 = fmaf(xv, m5_e4m3_to_f32(wp1[c]) * ue8m0_to_f32(sp1[b]), acc1);
             }
@@ -1677,8 +1685,8 @@ __device__ __forceinline__ void dot_expert_2rows(
             const uint4* wv0 = reinterpret_cast<const uint4*>(wp0);
             const uint4* wv1 = reinterpret_cast<const uint4*>(wp1);
             for (uint32_t vi = lane; vi < vec16; vi += 32u) {
-                const uint4 x0 = USE_SMEM ? s_x_u4[vi * 2u]      : reinterpret_cast<const uint4*>(x_global)[vi * 2u];
-                const uint4 x1 = USE_SMEM ? s_x_u4[vi * 2u + 1u] : reinterpret_cast<const uint4*>(x_global)[vi * 2u + 1u];
+                const uint4 x0 = USE_SMEM ? s_x_u4[vi * 2u]      : m5_pdl_ld_u4(reinterpret_cast<const uint4*>(x_global) + vi * 2u);
+                const uint4 x1 = USE_SMEM ? s_x_u4[vi * 2u + 1u] : m5_pdl_ld_u4(reinterpret_cast<const uint4*>(x_global) + vi * 2u + 1u);
                 const float blk_sc = (FMT == M5_WEIGHT_FP8_BLOCK128) ? s_blk_row[vi >> 3] : 1.0f;
                 if (valid0) {
                     const uint4 w0 = m5_ld_evict_first_128b(wv0 + vi, l2_pol);
@@ -1700,7 +1708,7 @@ __device__ __forceinline__ void dot_expert_2rows(
         } else {
             const __nv_bfloat16* s_bf16 = reinterpret_cast<const __nv_bfloat16*>(s_x_u4);
             for (uint32_t c = lane; c < K; c += 32u) {
-                const float xv = __bfloat162float(USE_SMEM ? s_bf16[c] : x_global[c]);
+                const float xv = __bfloat162float(USE_SMEM ? s_bf16[c] : m5_pdl_ld_bf16(x_global + c));
                 const float blk_sc = (FMT == M5_WEIGHT_FP8_BLOCK128) ? s_blk_row[c >> 7] : 1.0f;
                 if (valid0) {
                     const float wv = m5_e4m3_to_f32(wp0[c]);
@@ -8241,7 +8249,7 @@ __global__ void k_m5_reduce_routes(__nv_bfloat16* out, const int32_t* ids, uint3
     m5_pdl_wait();
     float sum = 0.f;
     for (unsigned r = t * K; r < (t + 1u) * K; ++r)
-        if ((unsigned)ids[r] < E) sum += __bfloat162float(g_m5_route_out[r * D + d]);
+        if ((unsigned)m5_pdl_ld_i32(ids + r) < E) sum += __bfloat162float(m5_pdl_ld_bf16(g_m5_route_out + r * D + d));
     out[t * D + d] = __float2bfloat16_rn(sum);
 }
 
@@ -8266,7 +8274,7 @@ __global__ void __launch_bounds__(256) k_m5_moe_acc_f32_to_bf16_rmsnorm_768(
     float ss = 0.0f;
     #pragma unroll
     for (unsigned j = 0u; j < 3u; ++j) {
-        const float r = __bfloat162float(__float2bfloat16_rn(acc[(size_t)t * D + d + j * 256u]));
+        const float r = __bfloat162float(__float2bfloat16_rn(m5_pdl_ld_f32(&acc[(size_t)t * D + d + j * 256u])));
         v[j] = r;
         ss = fmaf(r, r, ss);
     }
@@ -8290,10 +8298,10 @@ __global__ void __launch_bounds__(256) k_m5_reduce_routes_norm(
     m5_pdl_wait();
     #pragma unroll
     for (unsigned r = t*K; r < t*K + K; ++r) {
-        if ((unsigned)ids[r] < E) {
+        if ((unsigned)m5_pdl_ld_i32(ids + r) < E) {
             #pragma unroll
             for (unsigned j = 0; j < 3; ++j)
-                sum[j] += __bfloat162float(g_m5_route_out[r*D + d + j*256u]);
+                sum[j] += __bfloat162float(m5_pdl_ld_bf16(g_m5_route_out + r*D + d + j*256u));
         }
     }
     float ss = 0.f;

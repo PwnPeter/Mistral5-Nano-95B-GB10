@@ -85,7 +85,7 @@ __device__ __forceinline__ void pdl_wait_fenced(uint32_t zero_opaque) {
 
 __device__ __forceinline__ float4 pdl_load_dep_f4(const void* ptr) {
     float4 v;
-    asm volatile("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];"
+    asm volatile("ld.global.ca.v4.f32 {%0,%1,%2,%3}, [%4];"
                  : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
                  : "l"(ptr)
                  : "memory");
@@ -94,7 +94,7 @@ __device__ __forceinline__ float4 pdl_load_dep_f4(const void* ptr) {
 
 __device__ __forceinline__ float pdl_load_dep_f32(const float* ptr) {
     float v;
-    asm volatile("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(ptr) : "memory");
+    asm volatile("ld.global.ca.f32 %0, [%1];" : "=f"(v) : "l"(ptr) : "memory");
     return v;
 }
 

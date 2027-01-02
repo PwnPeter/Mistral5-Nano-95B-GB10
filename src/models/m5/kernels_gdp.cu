@@ -687,7 +687,7 @@ static __device__ __forceinline__ void gdp_pdl_launch_dependents(uint32_t pdl_mo
 
 static __device__ __forceinline__ uint16_t gdp_ld_coh_u16(const void* ptr) {
     unsigned short raw;
-    asm volatile("ld.global.u16 %0, [%1];" : "=h"(raw) : "l"(ptr));
+    asm volatile("ld.global.ca.u16 %0, [%1];" : "=h"(raw) : "l"(ptr));
     return raw;
 }
 
@@ -700,13 +700,27 @@ static __device__ __forceinline__ __nv_bfloat16 gdp_ld_coh_bf16(const __nv_bfloa
 
 static __device__ __forceinline__ uint32_t gdp_ld_coh_u32(const void* ptr) {
     uint32_t v;
-    asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
+    asm volatile("ld.global.ca.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
     return v;
 }
 
 static __device__ __forceinline__ uint2 gdp_ld_coh_u2(const void* ptr) {
     uint2 v;
-    asm volatile("ld.global.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(ptr));
+    asm volatile("ld.global.ca.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(ptr));
+    return v;
+}
+
+static __device__ __forceinline__ float2 gdp_ld_coh_f2(const void* ptr) {
+    float2 v;
+    asm volatile("ld.global.ca.v2.f32 {%0, %1}, [%2];" : "=f"(v.x), "=f"(v.y) : "l"(ptr));
+    return v;
+}
+
+static __device__ __forceinline__ float4 gdp_ld_coh_f4(const void* ptr) {
+    float4 v;
+    asm volatile("ld.global.ca.v4.f32 {%0, %1, %2, %3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(ptr));
     return v;
 }
 
@@ -4052,9 +4066,9 @@ __global__ void __launch_bounds__(256) k_gdp_finish_prefill(
         }
         gdp_pdl_wait(pdl_mode);
         if (row_id < total) {
-            const float2 ss2  = *reinterpret_cast<const float2*>(d_ssq_last + (uint64_t)row_id * 2ull);
+            const float2 ss2  = gdp_ld_coh_f2(d_ssq_last + (uint64_t)row_id * 2ull);
             const float  inv  = rsqrtf((ss2.x + ss2.y) * (1.0f / (float)GDP_WY_DV) + norm_eps);
-            const float4 z4   = *reinterpret_cast<const float4*>(d_Z + (uint64_t)row_id * GDP_WY_DV + c4);
+            const float4 z4   = gdp_ld_coh_f4(d_Z + (uint64_t)row_id * GDP_WY_DV + c4);
             const uint2 out4  = make_uint2(
                 pack_bf16x2_rn(z4.x * inv * bf16x2_lo_f32(nw4.x), z4.y * inv * bf16x2_hi_f32(nw4.x)),
                 pack_bf16x2_rn(z4.z * inv * bf16x2_lo_f32(nw4.y), z4.w * inv * bf16x2_hi_f32(nw4.y)));

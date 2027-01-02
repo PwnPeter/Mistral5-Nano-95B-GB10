@@ -2916,7 +2916,7 @@ __global__ void __launch_bounds__(128) k_linear_bf16_tm(
             #pragma unroll
             for (int k = 0; k < T_TILE; ++k) {
                 if ((uint32_t)k < nt) {
-                    const uint4 x4 = xv_base[(uint64_t)k * vec_cols + vi];
+                    const uint4 x4 = m5_pdl_ld_u4(xv_base + (uint64_t)k * vec_cols + vi);
                     acc0[k] = m5_bf16x8_fma_f32(acc0[k], x4, w0);
                     if (valid1) acc1[k] = m5_bf16x8_fma_f32(acc1[k], x4, w1);
                 }
@@ -2932,7 +2932,7 @@ __global__ void __launch_bounds__(128) k_linear_bf16_tm(
             #pragma unroll
             for (int k = 0; k < T_TILE; ++k) {
                 if ((uint32_t)k < nt) {
-                    const float xv = __bfloat162float(x_base[(uint64_t)k * cols + c]);
+                    const float xv = __bfloat162float(m5_pdl_ld_bf16(x_base + (uint64_t)k * cols + c));
                     acc0[k] = fmaf(xv, w0v, acc0[k]);
                     if (valid1) acc1[k] = fmaf(xv, w1v, acc1[k]);
                 }

@@ -48,11 +48,11 @@ __device__ __forceinline__ void m5_pdl_wait_fenced(uint32_t zero_opaque) {
     sparkles::sm121::pdl_wait_fenced(zero_opaque);
 }
 
-/* Coherent global loads (strictly NO .nc / LDG.CONSTANT) for PDL-dependent buffers.
- * Ensures coherent L1/L2 reads and prevents compiler hoisting above m5_pdl_wait(). */
+/* Coherent global loads (explicit ld.global.ca — strictly NO .nc / LDG.CONSTANT) for PDL-dependent buffers.
+ * Ensures coherent L1/L2 reads and prevents NVCC from auto-promoting const __restrict__ activations to .nc. */
 __device__ __forceinline__ uint4 m5_pdl_ld_u4(const void* ptr) {
     uint4 v;
-    asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+    asm volatile("ld.global.ca.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(ptr));
     return v;
@@ -60,15 +60,23 @@ __device__ __forceinline__ uint4 m5_pdl_ld_u4(const void* ptr) {
 
 __device__ __forceinline__ float4 m5_pdl_ld_f4(const void* ptr) {
     float4 v;
-    asm volatile("ld.global.v4.f32 {%0, %1, %2, %3}, [%4];"
+    asm volatile("ld.global.ca.v4.f32 {%0, %1, %2, %3}, [%4];"
                  : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ float2 m5_pdl_ld_f2(const void* ptr) {
+    float2 v;
+    asm volatile("ld.global.ca.v2.f32 {%0, %1}, [%2];"
+                 : "=f"(v.x), "=f"(v.y)
                  : "l"(ptr));
     return v;
 }
 
 __device__ __forceinline__ uint2 m5_pdl_ld_u2(const void* ptr) {
     uint2 v;
-    asm volatile("ld.global.v2.u32 {%0, %1}, [%2];"
+    asm volatile("ld.global.ca.v2.u32 {%0, %1}, [%2];"
                  : "=r"(v.x), "=r"(v.y)
                  : "l"(ptr));
     return v;
@@ -76,28 +84,81 @@ __device__ __forceinline__ uint2 m5_pdl_ld_u2(const void* ptr) {
 
 __device__ __forceinline__ uint32_t m5_pdl_ld_u32(const void* ptr) {
     uint32_t v;
-    asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
+    asm volatile("ld.global.ca.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
     return v;
 }
 
 __device__ __forceinline__ int32_t m5_pdl_ld_i32(const void* ptr) {
     int32_t v;
-    asm volatile("ld.global.s32 %0, [%1];" : "=r"(v) : "l"(ptr));
+    asm volatile("ld.global.ca.s32 %0, [%1];" : "=r"(v) : "l"(ptr));
     return v;
 }
 
 __device__ __forceinline__ float m5_pdl_ld_f32(const void* ptr) {
     float v;
-    asm volatile("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(ptr));
+    asm volatile("ld.global.ca.f32 %0, [%1];" : "=f"(v) : "l"(ptr));
     return v;
 }
 
 __device__ __forceinline__ __nv_bfloat16 m5_pdl_ld_bf16(const __nv_bfloat16* ptr) {
     unsigned short v;
-    asm volatile("ld.global.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
+    asm volatile("ld.global.ca.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
     __nv_bfloat16_raw r;
     r.x = v;
     return __nv_bfloat16(r);
+}
+
+/* Coherent (strictly non-.nc) L1-bypass / L2::evict_first streaming loads for dynamic
+ * producer-written activation & KV buffers (prevents stale texture-cache reads under PDL). */
+__device__ __forceinline__ uint4 m5_pdl_ld_rw_ef_u4(const void* ptr, uint64_t l2_pol) {
+    uint4 v;
+#if SPARKLES_HAS_L2_CACHE_HINT
+    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr), "l"(l2_pol));
+#else
+#if SPARKLES_L2_SCOPED_HINT
+    if (l2_pol != 0ull) {
+        const uint32_t is_ef = (l2_pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%5") "ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], policy; }"
+                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                     : "l"(ptr), "r"(is_ef));
+        return v;
+    }
+#endif
+    (void)l2_pol;
+    asm volatile("ld.global.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+#endif
+    return v;
+}
+
+__device__ __forceinline__ void m5_pdl_ld_rw_ef_256b(
+    const void* ptr, uint64_t l2_pol, uint4& lo, uint4& hi)
+{
+#if SPARKLES_HAS_L2_CACHE_HINT
+    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8], %9;"
+                 : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
+                   "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+                 : "l"(ptr), "l"(l2_pol));
+#else
+#if SPARKLES_L2_SCOPED_HINT
+    if (l2_pol != 0ull) {
+        const uint32_t is_ef = (l2_pol == SPARKLES_L2_EVICT_FIRST) ? 1u : 0u;
+        asm volatile(SPARKLES_L2_SEL_SCOPE("%9") "ld.global.L1::no_allocate.L2::cache_hint.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8], policy; }"
+                     : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
+                       "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+                     : "l"(ptr), "r"(is_ef));
+        return;
+    }
+#endif
+    (void)l2_pol;
+    asm volatile("ld.global.L1::no_allocate.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+                 : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
+                   "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+                 : "l"(ptr));
+#endif
 }
 
 /* CUDA Graph-safe PDL kernel launcher (attaches cudaLaunchAttributeProgrammaticStreamSerialization

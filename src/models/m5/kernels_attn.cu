@@ -505,7 +505,7 @@ __device__ __forceinline__ void mqa_cp_async_wait_1() {
 
 __device__ __forceinline__ void mqa_ld_256b_ca(const void* ptr, uint4& lo, uint4& hi) {
     asm volatile(
-        "ld.global.nc.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+        "ld.global.ca.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
         : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
           "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
         : "l"(ptr));
@@ -853,7 +853,7 @@ __global__ void __launch_bounds__(256, BQ64 ? 2 : 3) k_sdsa_score_rows_fp8_d128_
             if (pp >= 0 && key_pos < max_ctx_blk) {
                 const uint64_t slot = ((uint64_t)(uint32_t)pp << 4) + (r & 15u);
                 const uint4*   src  = reinterpret_cast<const uint4*>(idx_k_pool) + slot * 8ull + (c4 << 1);
-                if (evict_k) m5_ld_evict_first_256b(src, l2_evict_first_policy(), rk0, rk1);
+                if (evict_k) m5_pdl_ld_rw_ef_256b(src, l2_evict_first_policy(), rk0, rk1);
                 else         mqa_ld_256b_ca(src, rk0, rk1);
             }
             if (tid < 64u) {
@@ -1321,7 +1321,7 @@ __global__ void __launch_bounds__(256, BQ64 ? 2 : 3) k_sdsa_score_rows_fp8_d128_
             if (pp >= 0 && key_pos < max_ctx_blk) {
                 const uint64_t slot = ((uint64_t)(uint32_t)pp << 4) + (r & 15u);
                 const uint4*   src  = reinterpret_cast<const uint4*>(idx_k_pool) + slot * 8ull + (c4 << 1);
-                if (evict_k) m5_ld_evict_first_256b(src, l2_evict_first_policy(), rk0, rk1);
+                if (evict_k) m5_pdl_ld_rw_ef_256b(src, l2_evict_first_policy(), rk0, rk1);
                 else         mqa_ld_256b_ca(src, rk0, rk1);
             }
             if (tid < 64u) {
@@ -2420,7 +2420,7 @@ __global__ void __launch_bounds__(128) k_sdsa_score_decode_fp8_d128(
         float k_sc = 0.0f;
         if (valid) {
             const uint64_t slot_idx = ((uint64_t)pp << 4) + off;
-            k16  = ld_evict_first_u4(&k_pool_u4[slot_idx * 8ull + s], l2_ev_k);
+            k16  = m5_pdl_ld_rw_ef_u4(&k_pool_u4[slot_idx * 8ull + s], l2_ev_k);
             k_sc = m5_pdl_ld_f32(&idx_k_scale_pool[slot_idx * 4ull + g32]);
         }
 
@@ -2542,11 +2542,11 @@ __global__ void __launch_bounds__(128) k_sdsa_score_decode_general(
                             const uint2* qv = reinterpret_cast<const uint2*>(q_row);
                             const uint2* kv = reinterpret_cast<const uint2*>(k_row);
                             for (uint32_t vi = lane; vi < vdim; vi += 32u) {
-                                dot = m5_bf16x4_fma_f32(dot, qv[vi], m5_pdl_ld_u2(&kv[vi]));
+                                dot = m5_bf16x4_fma_f32(dot, m5_pdl_ld_u2(&qv[vi]), m5_pdl_ld_u2(&kv[vi]));
                             }
                         } else {
                             for (uint32_t d = lane; d < index_dim; d += 32u) {
-                                dot = fmaf(__bfloat162float(q_row[d]), __bfloat162float(m5_pdl_ld_bf16(&k_row[d])), dot);
+                                dot = fmaf(__bfloat162float(m5_pdl_ld_bf16(&q_row[d])), __bfloat162float(m5_pdl_ld_bf16(&k_row[d])), dot);
                             }
                         }
                         final_sc = warp_sum(dot);
@@ -2559,10 +2559,10 @@ __global__ void __launch_bounds__(128) k_sdsa_score_decode_general(
                             const uint2  k2 = (lane < vdim) ? m5_pdl_ld_u2(&kv[lane]) : make_uint2(0u, 0u);
                             for (uint32_t h = 0u; h < index_n_heads; ++h) {
                                 const uint2* qv = reinterpret_cast<const uint2*>(q_base + (uint64_t)h * index_dim);
-                                float dot = (lane < vdim) ? m5_bf16x4_fma_f32(0.0f, qv[lane], k2) : 0.0f;
+                                float dot = (lane < vdim) ? m5_bf16x4_fma_f32(0.0f, m5_pdl_ld_u2(&qv[lane]), k2) : 0.0f;
                                 dot = warp_sum(dot);
                                 if (lane == 0u) {
-                                    const float gate = __bfloat162float(w_base[h]) * w_scale;
+                                    const float gate = __bfloat162float(m5_pdl_ld_bf16(&w_base[h])) * w_scale;
                                     total = fmaf(fmaxf(dot, 0.0f), gate, total);
                                 }
                             }
@@ -2571,11 +2571,11 @@ __global__ void __launch_bounds__(128) k_sdsa_score_decode_general(
                                 const __nv_bfloat16* q_row = q_base + (uint64_t)h * index_dim;
                                 float dot = 0.0f;
                                 for (uint32_t d = lane; d < index_dim; d += 32u) {
-                                    dot = fmaf(__bfloat162float(q_row[d]), __bfloat162float(m5_pdl_ld_bf16(&k_row[d])), dot);
+                                    dot = fmaf(__bfloat162float(m5_pdl_ld_bf16(&q_row[d])), __bfloat162float(m5_pdl_ld_bf16(&k_row[d])), dot);
                                 }
                                 dot = warp_sum(dot);
                                 if (lane == 0u) {
-                                    const float gate = __bfloat162float(w_base[h]) * w_scale;
+                                    const float gate = __bfloat162float(m5_pdl_ld_bf16(&w_base[h])) * w_scale;
                                     total = fmaf(fmaxf(dot, 0.0f), gate, total);
                                 }
                             }
@@ -2962,7 +2962,7 @@ __global__ void __launch_bounds__(256) k_sdsa_topk_emit_final(
  * m5_pdl_wait() so ptxas cannot hoist loads above wait yet CAN pipeline multiple LDG.128s in flight! */
 __device__ __forceinline__ float4 m5_pdl_ld_f4_pipe(const float4* ptr) {
     float4 v;
-    asm("ld.global.v4.f32 {%0, %1, %2, %3}, [%4];"
+    asm("ld.global.ca.v4.f32 {%0, %1, %2, %3}, [%4];"
         : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
         : "l"(ptr));
     return v;
@@ -2970,13 +2970,13 @@ __device__ __forceinline__ float4 m5_pdl_ld_f4_pipe(const float4* ptr) {
 
 __device__ __forceinline__ float m5_pdl_ld_f32_pipe(const float* ptr) {
     float v;
-    asm("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(ptr));
+    asm("ld.global.ca.f32 %0, [%1];" : "=f"(v) : "l"(ptr));
     return v;
 }
 
 __device__ __forceinline__ uint4 m5_pdl_ld_u4_pipe(const uint4* ptr) {
     uint4 v;
-    asm("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+    asm("ld.global.ca.v4.u32 {%0, %1, %2, %3}, [%4];"
         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
         : "l"(ptr));
     return v;
@@ -3008,7 +3008,7 @@ __device__ __forceinline__ uint4 m5_pdl_ld_u4_evict_pipe(const uint4* ptr, uint6
 
 __device__ __forceinline__ uint2 m5_pdl_ld_u2_pipe(const uint2* ptr) {
     uint2 v;
-    asm("ld.global.v2.u32 {%0, %1}, [%2];"
+    asm("ld.global.ca.v2.u32 {%0, %1}, [%2];"
         : "=r"(v.x), "=r"(v.y)
         : "l"(ptr));
     return v;
@@ -3016,7 +3016,7 @@ __device__ __forceinline__ uint2 m5_pdl_ld_u2_pipe(const uint2* ptr) {
 
 __device__ __forceinline__ uint16_t m5_pdl_ld_u16_pipe(const uint16_t* ptr) {
     unsigned short v;
-    asm("ld.global.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
+    asm("ld.global.ca.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
     return (uint16_t)v;
 }
 
@@ -3742,7 +3742,7 @@ __global__ void __launch_bounds__(128, (M_TILES == 1u ? 4 : 3)) k_sdsa_score_ver
         const int32_t  pp0    = (kp0 < max_active_seq) ? __ldg(&pt[(tile_idx << 2) + (k_r0 >> 4)]) : -1;
         if (pp0 >= 0 && kp0 < max_active_seq) {
             const uint64_t sl0 = ((uint64_t)(uint32_t)pp0 << 4) + (k_r0 & 15u);
-            m5_ld_evict_first_256b(&k_pool_u4[sl0 * 8ull + (k_c4 << 1)], l2_ev_k, rka0, rka1);
+            m5_pdl_ld_rw_ef_256b(&k_pool_u4[sl0 * 8ull + (k_c4 << 1)], l2_ev_k, rka0, rka1);
         } else {
             rka0 = make_uint4(0u, 0u, 0u, 0u);
             rka1 = make_uint4(0u, 0u, 0u, 0u);
@@ -3751,7 +3751,7 @@ __global__ void __launch_bounds__(128, (M_TILES == 1u ? 4 : 3)) k_sdsa_score_ver
         const int32_t  pp1 = (kp1 < max_active_seq) ? __ldg(&pt[(tile_idx << 2) + (k_r1 >> 4)]) : -1;
         if (pp1 >= 0 && kp1 < max_active_seq) {
             const uint64_t sl1 = ((uint64_t)(uint32_t)pp1 << 4) + (k_r1 & 15u);
-            m5_ld_evict_first_256b(&k_pool_u4[sl1 * 8ull + (k_c4 << 1)], l2_ev_k, rkb0, rkb1);
+            m5_pdl_ld_rw_ef_256b(&k_pool_u4[sl1 * 8ull + (k_c4 << 1)], l2_ev_k, rkb0, rkb1);
         } else {
             rkb0 = make_uint4(0u, 0u, 0u, 0u);
             rkb1 = make_uint4(0u, 0u, 0u, 0u);
@@ -8422,8 +8422,8 @@ __global__ void __launch_bounds__(256, 2) k_nope_mqa_prefill_hmma_sparse_d256(
             uint4 k1 = make_uint4(0u, 0u, 0u, 0u);
             if (slot >= 0ll) {
                 const uint64_t us = (uint64_t)slot;
-                k0 = __ldg(&k_pool_u4[us * 32ull + (load_c << 1) + 0u]);
-                k1 = __ldg(&k_pool_u4[us * 32ull + (load_c << 1) + 1u]);
+                k0 = m5_pdl_ld_u4(&k_pool_u4[us * 32ull + (load_c << 1) + 0u]);
+                k1 = m5_pdl_ld_u4(&k_pool_u4[us * 32ull + (load_c << 1) + 1u]);
             }
             s_kv[r][((load_c << 1) + 0u) ^ (r & 7u)] = k0;
             s_kv[r][((load_c << 1) + 1u) ^ (r & 7u)] = k1;
@@ -8525,8 +8525,8 @@ __global__ void __launch_bounds__(256, 2) k_nope_mqa_prefill_hmma_sparse_d256(
             uint4 v1_u = make_uint4(0u, 0u, 0u, 0u);
             if (slot >= 0ll) {
                 const uint64_t us = (uint64_t)slot;
-                v0_u = __ldg(&v_pool_u4[us * 32ull + (load_c << 1) + 0u]);
-                v1_u = __ldg(&v_pool_u4[us * 32ull + (load_c << 1) + 1u]);
+                v0_u = m5_pdl_ld_u4(&v_pool_u4[us * 32ull + (load_c << 1) + 0u]);
+                v1_u = m5_pdl_ld_u4(&v_pool_u4[us * 32ull + (load_c << 1) + 1u]);
             }
             s_kv[r][((load_c << 1) + 0u) ^ (r & 7u)] = v0_u;
             s_kv[r][((load_c << 1) + 1u) ^ (r & 7u)] = v1_u;
@@ -8704,7 +8704,7 @@ __global__ void __launch_bounds__(256, 3) k_nope_mqa_prefill_hmma_sparse_d256_3c
         if (sl1 >= 0) mqa_ld_256b_ca(&k_pool_u4[(uint64_t)(uint32_t)sl1 * 16ull + (c8 << 1)], r1_lo, r1_hi);
         if (tid < 128u) {
             const int32_t sl = s_slot[0][sc_r];
-            if (sl >= 0) sc_reg = __ldg(reinterpret_cast<const float4*>(&k_scale_pool[(uint64_t)(uint32_t)sl * 8ull + sc_c]));
+            if (sl >= 0) sc_reg = m5_pdl_ld_f4(&k_scale_pool[(uint64_t)(uint32_t)sl * 8ull + sc_c]);
         }
         if (n_keys > BN) fill_slots(1u, BN);
     }
@@ -8742,7 +8742,7 @@ __global__ void __launch_bounds__(256, 3) k_nope_mqa_prefill_hmma_sparse_d256_3c
             if (sl1 >= 0) mqa_ld_256b_ca(&v_pool_u4[(uint64_t)(uint32_t)sl1 * 16ull + (c8 << 1)], r1_lo, r1_hi);
             if (tid < 128u) {
                 const int32_t sl = s_slot[sb][sc_r];
-                sc_reg = (sl >= 0) ? __ldg(reinterpret_cast<const float4*>(&v_scale_pool[(uint64_t)(uint32_t)sl * 8ull + sc_c]))
+                sc_reg = (sl >= 0) ? m5_pdl_ld_f4(&v_scale_pool[(uint64_t)(uint32_t)sl * 8ull + sc_c])
                                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
         }
@@ -8850,7 +8850,7 @@ __global__ void __launch_bounds__(256, 3) k_nope_mqa_prefill_hmma_sparse_d256_3c
             if (sl1 >= 0) mqa_ld_256b_ca(&k_pool_u4[(uint64_t)(uint32_t)sl1 * 16ull + (c8 << 1)], r1_lo, r1_hi);
             if (tid < 128u) {
                 const int32_t sl = s_slot[next_sb][sc_r];
-                sc_reg = (sl >= 0) ? __ldg(reinterpret_cast<const float4*>(&k_scale_pool[(uint64_t)(uint32_t)sl * 8ull + sc_c]))
+                sc_reg = (sl >= 0) ? m5_pdl_ld_f4(&k_scale_pool[(uint64_t)(uint32_t)sl * 8ull + sc_c])
                                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
         }
@@ -8964,7 +8964,7 @@ __global__ void __launch_bounds__(256, 3) k_nope_mqa_prefill_hmma_sparse_d256_3c
 
 __device__ __forceinline__ int32_t m5_pdl_ld_i32_pipe(const int32_t* ptr) {
     int32_t v;
-    asm("ld.global.s32 %0, [%1];" : "=r"(v) : "l"(ptr));
+    asm("ld.global.ca.s32 %0, [%1];" : "=r"(v) : "l"(ptr));
     return v;
 }
 
@@ -9187,7 +9187,7 @@ __global__ void __launch_bounds__(256, 2) k_nope_mqa_prefill_hmma_sparse_union_g
         if (sl1 >= 0) mqa_ld_256b_ca(&k_pool_u4[(uint64_t)(uint32_t)sl1 * 16ull + (c8 << 1)], r1_lo, r1_hi);
         if (tid < 128u) {
             const int32_t sl = s_slot[0][sc_r];
-            if (sl >= 0) sc_reg = __ldg(reinterpret_cast<const float4*>(&k_scale_pool[(uint64_t)(uint32_t)sl * 8ull + sc_c]));
+            if (sl >= 0) sc_reg = m5_pdl_ld_f4(&k_scale_pool[(uint64_t)(uint32_t)sl * 8ull + sc_c]);
         }
         emit_next_tile(1u);
     }
@@ -9229,7 +9229,7 @@ __global__ void __launch_bounds__(256, 2) k_nope_mqa_prefill_hmma_sparse_union_g
             if (sl1 >= 0) mqa_ld_256b_ca(&v_pool_u4[(uint64_t)(uint32_t)sl1 * 16ull + (c8 << 1)], r1_lo, r1_hi);
             if (tid < 128u) {
                 const int32_t sl = s_slot[sb][sc_r];
-                sc_reg = (sl >= 0) ? __ldg(reinterpret_cast<const float4*>(&v_scale_pool[(uint64_t)(uint32_t)sl * 8ull + sc_c]))
+                sc_reg = (sl >= 0) ? m5_pdl_ld_f4(&v_scale_pool[(uint64_t)(uint32_t)sl * 8ull + sc_c])
                                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
         }
@@ -9493,7 +9493,7 @@ __global__ void __launch_bounds__(256, 2) k_nope_mqa_prefill_hmma_sparse_union_g
             if (sl1 >= 0) mqa_ld_256b_ca(&k_pool_u4[(uint64_t)(uint32_t)sl1 * 16ull + (c8 << 1)], r1_lo, r1_hi);
             if (tid < 128u) {
                 const int32_t sl = s_slot[next_sb][sc_r];
-                sc_reg = (sl >= 0) ? __ldg(reinterpret_cast<const float4*>(&k_scale_pool[(uint64_t)(uint32_t)sl * 8ull + sc_c]))
+                sc_reg = (sl >= 0) ? m5_pdl_ld_f4(&k_scale_pool[(uint64_t)(uint32_t)sl * 8ull + sc_c])
                                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
         }
@@ -9798,7 +9798,7 @@ __global__ void __launch_bounds__(256, 3) k_nope_mqa_prefill_mq2_p2t_v2_fp8_d256
             const uint32_t sc_r = tid >> 1;
             const uint32_t sc_c = (tid & 1u) << 2;
             const int32_t sl = s_slot[0][sc_r];
-            if (sl >= 0) sc_reg = __ldg(reinterpret_cast<const float4*>(&k_scale_pool[(uint64_t)(uint32_t)sl * 8ull + sc_c]));
+            if (sl >= 0) sc_reg = m5_pdl_ld_f4(&k_scale_pool[(uint64_t)(uint32_t)sl * 8ull + sc_c]);
         }
         if (n_keys > BN) fill_slots(1u, BN);
     }
@@ -9841,7 +9841,7 @@ __global__ void __launch_bounds__(256, 3) k_nope_mqa_prefill_mq2_p2t_v2_fp8_d256
                 const uint32_t sc_r = tid >> 1;
                 const uint32_t sc_c = (tid & 1u) << 2;
                 const int32_t sl = s_slot[sb][sc_r];
-                sc_reg = (sl >= 0) ? __ldg(reinterpret_cast<const float4*>(&v_scale_pool[(uint64_t)(uint32_t)sl * 8ull + sc_c]))
+                sc_reg = (sl >= 0) ? m5_pdl_ld_f4(&v_scale_pool[(uint64_t)(uint32_t)sl * 8ull + sc_c])
                                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
         }
@@ -9965,7 +9965,7 @@ __global__ void __launch_bounds__(256, 3) k_nope_mqa_prefill_mq2_p2t_v2_fp8_d256
                 const uint32_t sc_r = tid >> 1;
                 const uint32_t sc_c = (tid & 1u) << 2;
                 const int32_t sl = s_slot[next_sb][sc_r];
-                sc_reg = (sl >= 0) ? __ldg(reinterpret_cast<const float4*>(&k_scale_pool[(uint64_t)(uint32_t)sl * 8ull + sc_c]))
+                sc_reg = (sl >= 0) ? m5_pdl_ld_f4(&k_scale_pool[(uint64_t)(uint32_t)sl * 8ull + sc_c])
                                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
         }
@@ -10992,10 +10992,10 @@ __global__ void __launch_bounds__(128, 3) k_nope_mqa_verify_v2_ldm_d256(
             const int32_t  pp  = __ldg(&pt[lp]);
             if (pp < 0) continue;
             const uint64_t us  = (uint64_t)(uint32_t)pp * page_tokens + off;
-            const uint2 kq2 = __ldg(&k_pool_u2[us * 32ull + lane]);
-            const uint2 vq2 = __ldg(&v_pool_u2[us * 32ull + lane]);
-            const float ksc = __ldg(&k_sc_f[us * 8ull + g32]);
-            const float vsc = __ldg(&v_sc_f[us * 8ull + g32]);
+            const uint2 kq2 = m5_pdl_ld_u2_pipe(&k_pool_u2[us * 32ull + lane]);
+            const uint2 vq2 = m5_pdl_ld_u2_pipe(&v_pool_u2[us * 32ull + lane]);
+            const float ksc = m5_pdl_ld_f32_pipe(&k_sc_f[us * 8ull + g32]);
+            const float vsc = m5_pdl_ld_f32_pipe(&v_sc_f[us * 8ull + g32]);
             float k01_flo, k01_fhi, k23_flo, k23_fhi, k45_flo, k45_fhi, k67_flo, k67_fhi;
             e4m3x4_to_f32x4_sm121(kq2.x, k01_flo, k01_fhi, k23_flo, k23_fhi);
             e4m3x4_to_f32x4_sm121(kq2.y, k45_flo, k45_fhi, k67_flo, k67_fhi);
@@ -11016,7 +11016,7 @@ __global__ void __launch_bounds__(128, 3) k_nope_mqa_verify_v2_ldm_d256(
             for (uint32_t i = 0u; i < 8u; ++i) {
                 const uint32_t h_g = h_base + i;
                 if (h_g >= n_heads) continue;
-                const uint4 q4 = __ldg(reinterpret_cast<const uint4*>(
+                const uint4 q4 = m5_pdl_ld_u4(reinterpret_cast<const uint4*>(
                     q_in + ((uint64_t)row_me * n_heads + h_g) * 256ull) + lane);
                 float d8 = bf16x2_lo_f32(q4.x) * kf0;
                 d8 = fmaf(bf16x2_hi_f32(q4.x), kf1, d8);
@@ -11510,7 +11510,7 @@ __global__ void __launch_bounds__(64, 4) k_nope_mqa_decode_merge_split_u4_d256(
     if (tid < 32u) {
         float my_m = -3e38f, my_l = 0.0f;
         if (tid < num_splits) {
-            const float2 ml = g_mqa_v2_ml[(row * 32u + h) * 32u + tid];
+            const float2 ml = m5_pdl_ld_f2(&g_mqa_v2_ml[(row * 32u + h) * 32u + tid]);
             my_m = ml.x; my_l = ml.y;
         }
         const float mv    = (tid < num_splits && my_l > 0.0f) ? my_m : -3e38f;

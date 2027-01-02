@@ -2974,11 +2974,11 @@ static __global__ void __launch_bounds__(256) mtp_q2_topk_rescore_split_kernel(
 
     const __nv_bfloat16* x_row = X + (uint64_t)b * H;
     if constexpr (USE_SMEM_X) {
-        /* Pre-ACQBULK load of X[b] (already produced before Q2 argmax, overlaps topk_select!). */
+        /* Pre-ACQBULK coherent load of X[b] (already produced before Q2 argmax, overlaps topk_select!). */
         const uint32_t n_u4 = H >> 3;
         const uint4*   xv   = reinterpret_cast<const uint4*>(x_row);
         for (uint32_t i = tid; i < n_u4; i += 256u) {
-            s_x[i] = mtp_ld_nc_128b(xv + i);
+            s_x[i] = m5_pdl_ld_u4(xv + i);
         }
     }
 
@@ -3012,10 +3012,10 @@ static __global__ void __launch_bounds__(256) mtp_q2_topk_rescore_split_kernel(
                     x2 = s_x[xbase + 2u];
                     x3 = s_x[xbase + 3u];
                 } else {
-                    x0 = mtp_ld_nc_128b(xp + xbase + 0u);
-                    x1 = mtp_ld_nc_128b(xp + xbase + 1u);
-                    x2 = mtp_ld_nc_128b(xp + xbase + 2u);
-                    x3 = mtp_ld_nc_128b(xp + xbase + 3u);
+                    x0 = m5_pdl_ld_u4(xp + xbase + 0u);
+                    x1 = m5_pdl_ld_u4(xp + xbase + 1u);
+                    x2 = m5_pdl_ld_u4(xp + xbase + 2u);
+                    x3 = m5_pdl_ld_u4(xp + xbase + 3u);
                 }
                 float d = 0.0f;
                 d = m5_e4m3x16_bf16x16_fma(d, wa, x0, x1);
@@ -3029,7 +3029,7 @@ static __global__ void __launch_bounds__(256) mtp_q2_topk_rescore_split_kernel(
             const uint32_t n_u4 = H >> 3;
             for (uint32_t i = lane; i < n_u4; i += 32u) {
                 const uint4 wv = ld_evict_first_u4(wp + i, l2_pol);
-                const uint4 xv = USE_SMEM_X ? s_x[i] : mtp_ld_nc_128b(xp + i);
+                const uint4 xv = USE_SMEM_X ? s_x[i] : m5_pdl_ld_u4(xp + i);
                 acc = fmaf(bf16x2_lo_f32(wv.x), bf16x2_lo_f32(xv.x), acc);
                 acc = fmaf(bf16x2_hi_f32(wv.x), bf16x2_hi_f32(xv.x), acc);
                 acc = fmaf(bf16x2_lo_f32(wv.y), bf16x2_lo_f32(xv.y), acc);
