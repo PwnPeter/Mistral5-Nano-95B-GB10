@@ -174,6 +174,7 @@ public:
     bool init(int device, cudaStream_t stream);
     bool alloc_sorted(size_t bytes, void*& out_ptr);
     bool release_ptr(void* ptr);
+    void release_unused_pool();
     void flush_pool();
     void release_all();
 
@@ -181,6 +182,8 @@ public:
     const VmmPageSortStats& stats() const noexcept     { return stats_; }
 
 private:
+    static constexpr uint32_t kProbeBlocks = 48u;
+
     struct MappedSlab {
         CUdeviceptr                               va           = 0;
         size_t                                    mapped_bytes = 0u;
@@ -188,8 +191,8 @@ private:
     };
 
     bool probe_batch(size_t n_pages, bool initial_gate);
-    void release_mapped_slab(MappedSlab& s);
-    void destroy_probe_resources();
+    bool release_mapped_slab(MappedSlab& s);
+    bool destroy_probe_resources();
 
     int                          device_        = 0;
     cudaStream_t                 stream_        = nullptr;
@@ -210,14 +213,27 @@ private:
 
     std::vector<CUmemGenericAllocationHandle> pool_[2];
     std::unordered_map<void*, MappedSlab>     live_slabs_;
+    /* P0-08: Retain ownership of any VA/handles whose unmap/free/release failed so they
+     * are never recycled into pool_ or silently dropped while GPU access could be live. */
+    std::vector<MappedSlab>                   quarantined_slabs_;
 };
 
 #ifdef SPARKLES_VMM_PAGE_SORT_IMPL
 
 namespace detail {
 
-/* Streaming dual-page micro-probe: 48 CTAs x 256 threads, 2 passes over two 2 MiB pages
- * using 128-bit read-only loads into a 32-bit XOR sink (0 spills, 0 PTX 9.1). */
+static __device__ __forceinline__ uint4 vmm_ld_cs_u4(const uint4* ptr) {
+    uint4 out;
+    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+                 : "l"(ptr));
+    return out;
+}
+
+/* Streaming dual-page micro-probe: 48 CTAs x 256 threads, 4 streaming (ld.global.cs) passes
+ * over two 2 MiB pages with non-cancelling FNV-style mix and full per-CTA observable reduction
+ * into sink[blockIdx.x] so compiler DCE cannot elide loads and L2 residency does not mask
+ * physical LPDDR5X page-kind bandwidth. Resource/spill verification via check_m5_ptx.py. */
 static __global__ void __launch_bounds__(256) k_vmm_dual_page_probe(
     const uint4* __restrict__ page_a,
     const uint4* __restrict__ page_b,
@@ -226,81 +242,154 @@ static __global__ void __launch_bounds__(256) k_vmm_dual_page_probe(
 {
     const uint32_t tid    = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t stride = gridDim.x * blockDim.x;
-    uint32_t acc = 0u;
+    uint32_t acc = 2166136261u ^ tid;
     #pragma unroll 1
-    for (int pass = 0; pass < 2; ++pass) {
+    for (uint32_t pass = 0u; pass < 4u; ++pass) {
         for (uint32_t i = tid; i < n_u4; i += stride) {
-            const uint4 va = __ldg(page_a + i);
-            const uint4 vb = __ldg(page_b + i);
-            acc ^= (va.x ^ vb.x) ^ (va.y ^ vb.y) ^ (va.z ^ vb.z) ^ (va.w ^ vb.w);
+            const uint4 va = vmm_ld_cs_u4(page_a + i);
+            const uint4 vb = vmm_ld_cs_u4(page_b + i);
+            acc = (acc * 16777619u) ^ (va.x + vb.x + pass);
+            acc = (acc * 16777619u) ^ (va.y + vb.y + (pass << 8));
+            acc = (acc * 16777619u) ^ (va.z + vb.z + (pass << 16));
+            acc = (acc * 16777619u) ^ (va.w + vb.w + (pass << 24));
         }
     }
-    if (tid == 0u) *sink = acc;
+    /* Full warp + CTA reduction so every thread contributes observably to sink[blockIdx.x]. */
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_xor_sync(0xffffffffu, acc, off);
+    }
+    __shared__ uint32_t s_warp[8];
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    if (lane == 0u) s_warp[warp] = acc;
+    __syncthreads();
+    if (warp == 0u) {
+        uint32_t v = (lane < 8u) ? s_warp[lane] : 0u;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            v += __shfl_xor_sync(0xffffffffu, v, off);
+        }
+        if (lane == 0u) sink[blockIdx.x] = v;
+    }
 }
 
 } /* namespace detail */
 
-inline void VmmPageKindAllocator::release_mapped_slab(MappedSlab& s) {
+inline bool VmmPageKindAllocator::release_mapped_slab(MappedSlab& s) {
     const detail::VmmDriverApi& api = detail::VmmDriverApi::instance();
-    if (api.loaded) {
-        if (s.va != 0 && s.mapped_bytes > 0u) {
-            (void)api.cuMemUnmap(s.va, s.mapped_bytes);
-            (void)api.cuMemAddressFree(s.va, s.mapped_bytes);
-        }
-        for (CUmemGenericAllocationHandle h : s.handles) {
-            if (h != 0) (void)api.cuMemRelease(h);
+    if (!api.loaded) return false;
+    bool all_ok = true;
+    if (s.va != 0 && s.mapped_bytes > 0u) {
+        if (api.cuMemUnmap(s.va, s.mapped_bytes) == CUDA_SUCCESS) {
+            if (api.cuMemAddressFree(s.va, s.mapped_bytes) == CUDA_SUCCESS) {
+                s.va           = 0;
+                s.mapped_bytes = 0u;
+            } else {
+                all_ok = false;
+            }
+        } else {
+            /* Do NOT free VA or release handles while mapping could still be live. */
+            return false;
         }
     }
-    s.va = 0;
-    s.mapped_bytes = 0u;
-    s.handles.clear();
+    std::vector<CUmemGenericAllocationHandle> remaining;
+    for (CUmemGenericAllocationHandle h : s.handles) {
+        if (h == 0) continue;
+        if (api.cuMemRelease(h) != CUDA_SUCCESS) {
+            remaining.push_back(h);
+            all_ok = false;
+        }
+    }
+    s.handles.swap(remaining);
+    return all_ok;
 }
 
-inline void VmmPageKindAllocator::destroy_probe_resources() {
+inline void VmmPageKindAllocator::release_unused_pool() {
     const detail::VmmDriverApi& api = detail::VmmDriverApi::instance();
+    if (!api.loaded) return;
+    for (int b = 0; b < 2; ++b) {
+        std::vector<CUmemGenericAllocationHandle> keep;
+        for (CUmemGenericAllocationHandle h : pool_[b]) {
+            if (h == 0) continue;
+            if (api.cuMemRelease(h) != CUDA_SUCCESS) {
+                keep.push_back(h);
+            }
+        }
+        pool_[b].swap(keep);
+    }
+}
+
+inline bool VmmPageKindAllocator::destroy_probe_resources() {
+    const detail::VmmDriverApi& api = detail::VmmDriverApi::instance();
+    bool all_ok = true;
+    /* P0-08: Always drain stream_ before tearing down probe VA or anchor mapping. */
+    const bool stream_ok = (cudaStreamSynchronize(stream_) == cudaSuccess);
+    if (!stream_ok) all_ok = false;
+
     if (api.loaded) {
-        for (int b = 0; b < 2; ++b) {
-            for (CUmemGenericAllocationHandle h : pool_[b]) {
-                if (h != 0) (void)api.cuMemRelease(h);
-            }
-            pool_[b].clear();
-        }
+        release_unused_pool();
+        if (!pool_[0].empty() || !pool_[1].empty()) all_ok = false;
+
         if (probe_va_ != 0 && probe_va_size_ > 0u) {
+            bool unmap_ok = true;
             if (anchor_mapped_) {
-                (void)api.cuMemUnmap(probe_va_, page_bytes_);
-                anchor_mapped_ = false;
+                if (stream_ok && api.cuMemUnmap(probe_va_, page_bytes_) == CUDA_SUCCESS) {
+                    anchor_mapped_ = false;
+                } else {
+                    unmap_ok = false;
+                    all_ok   = false;
+                }
             }
-            (void)api.cuMemAddressFree(probe_va_, probe_va_size_);
-            probe_va_      = 0;
-            probe_va_size_ = 0u;
+            if (unmap_ok && stream_ok) {
+                if (api.cuMemAddressFree(probe_va_, probe_va_size_) == CUDA_SUCCESS) {
+                    probe_va_      = 0;
+                    probe_va_size_ = 0u;
+                } else {
+                    all_ok = false;
+                }
+            }
         }
-        if (anchor_handle_ != 0) {
-            (void)api.cuMemRelease(anchor_handle_);
-            anchor_handle_ = 0;
+        if (anchor_handle_ != 0 && !anchor_mapped_ && stream_ok) {
+            if (api.cuMemRelease(anchor_handle_) == CUDA_SUCCESS) {
+                anchor_handle_ = 0;
+            } else {
+                all_ok = false;
+            }
         }
     }
-    if (d_probe_sink_) {
-        (void)cudaFree(d_probe_sink_);
-        d_probe_sink_ = nullptr;
+    if (d_probe_sink_ && stream_ok) {
+        if (cudaFree(d_probe_sink_) == cudaSuccess) {
+            d_probe_sink_ = nullptr;
+        } else {
+            all_ok = false;
+        }
     }
-    for (cudaEvent_t ev : probe_events_) {
-        if (ev) (void)cudaEventDestroy(ev);
+    if (stream_ok) {
+        for (cudaEvent_t ev : probe_events_) {
+            if (ev && cudaEventDestroy(ev) != cudaSuccess) all_ok = false;
+        }
+        probe_events_.clear();
     }
-    probe_events_.clear();
+    return all_ok;
 }
 
 inline void VmmPageKindAllocator::flush_pool() {
     flushed_ = true;
     active_  = false;
-    destroy_probe_resources();
+    (void)destroy_probe_resources();
 }
 
 inline void VmmPageKindAllocator::release_all() {
-    destroy_probe_resources();
-    for (auto& kv : live_slabs_) {
-        release_mapped_slab(kv.second);
+    (void)destroy_probe_resources();
+    for (auto it = live_slabs_.begin(); it != live_slabs_.end(); ) {
+        if (release_mapped_slab(it->second)) {
+            it = live_slabs_.erase(it);
+        } else {
+            quarantined_slabs_.push_back(std::move(it->second));
+            it = live_slabs_.erase(it);
+        }
     }
-    live_slabs_.clear();
     active_  = false;
     flushed_ = true;
 }
@@ -346,6 +435,7 @@ inline bool VmmPageKindAllocator::probe_batch(size_t n_pages, bool initial_gate)
     const CUdeviceptr cand_base = probe_va_ + page_bytes_;
     size_t mapped_cnt = 0u;
     bool ok = true;
+    bool work_submitted = false;
     for (size_t i = 0u; i < n_pages; ++i) {
         if (api.cuMemMap(cand_base + i * page_bytes_, page_bytes_, 0, cands[i], 0) != CUDA_SUCCESS) {
             ok = false;
@@ -356,29 +446,48 @@ inline bool VmmPageKindAllocator::probe_batch(size_t n_pages, bool initial_gate)
     if (ok && api.cuMemSetAccess(cand_base, n_pages * page_bytes_, &access, 1u) != CUDA_SUCCESS) {
         ok = false;
     }
-    if (ok && cudaMemsetAsync(reinterpret_cast<void*>(cand_base), 0, n_pages * page_bytes_, stream_) != cudaSuccess) {
-        ok = false;
+    if (ok) {
+        if (cudaMemsetAsync(reinterpret_cast<void*>(cand_base), 0, n_pages * page_bytes_, stream_) != cudaSuccess) {
+            ok = false;
+        } else {
+            work_submitted = true;
+        }
     }
 
     const uint32_t n_u4 = (uint32_t)(page_bytes_ / sizeof(uint4));
     if (ok) {
-        /* Warmup pass on initial batch to stabilize clocks before timed measurements. */
         if (initial_gate) {
-            detail::k_vmm_dual_page_probe<<<48u, 256u, 0, stream_>>>(
+            detail::k_vmm_dual_page_probe<<<kProbeBlocks, 256u, 0, stream_>>>(
                 reinterpret_cast<const uint4*>(probe_va_),
                 reinterpret_cast<const uint4*>(cand_base),
                 n_u4, d_probe_sink_);
+            work_submitted = true;
+            if (cudaPeekAtLastError() != cudaSuccess) ok = false;
         }
-        if (cudaEventRecord(probe_events_[0], stream_) != cudaSuccess) ok = false;
+        if (ok && cudaEventRecord(probe_events_[0], stream_) != cudaSuccess) ok = false;
         for (size_t i = 0u; ok && i < n_pages; ++i) {
             const CUdeviceptr cva = cand_base + i * page_bytes_;
-            detail::k_vmm_dual_page_probe<<<48u, 256u, 0, stream_>>>(
+            detail::k_vmm_dual_page_probe<<<kProbeBlocks, 256u, 0, stream_>>>(
                 reinterpret_cast<const uint4*>(probe_va_),
                 reinterpret_cast<const uint4*>(cva),
                 n_u4, d_probe_sink_);
-            if (cudaEventRecord(probe_events_[i + 1u], stream_) != cudaSuccess) ok = false;
+            work_submitted = true;
+            if (cudaPeekAtLastError() != cudaSuccess ||
+                cudaEventRecord(probe_events_[i + 1u], stream_) != cudaSuccess) {
+                ok = false;
+                break;
+            }
         }
-        if (ok && cudaStreamSynchronize(stream_) != cudaSuccess) ok = false;
+    }
+
+    /* P0-08: Unconditionally drain stream_ whenever GPU work was submitted, even if ok == false,
+     * BEFORE unmapping candidate pages! If sync fails, quarantine handles & abort allocator. */
+    bool sync_ok = true;
+    if (work_submitted) {
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+            sync_ok = false;
+            ok      = false;
+        }
     }
 
     std::vector<float> timings(n_pages, 0.0f);
@@ -392,12 +501,33 @@ inline bool VmmPageKindAllocator::probe_batch(size_t n_pages, bool initial_gate)
         timings[i] = ms;
     }
 
+    bool unmap_ok = true;
     if (mapped_cnt > 0u) {
-        (void)api.cuMemUnmap(cand_base, mapped_cnt * page_bytes_);
+        if (!sync_ok || api.cuMemUnmap(cand_base, mapped_cnt * page_bytes_) != CUDA_SUCCESS) {
+            unmap_ok = false;
+            ok       = false;
+        }
+    }
+
+    if (!unmap_ok) {
+        /* Unsafe to recycle or release handles whose unmapping failed: quarantine & disable. */
+        MappedSlab q{};
+        q.va           = cand_base;
+        q.mapped_bytes = mapped_cnt * page_bytes_;
+        q.handles      = std::move(cands);
+        quarantined_slabs_.push_back(std::move(q));
+        active_ = false;
+        return false;
     }
 
     if (!ok) {
-        for (CUmemGenericAllocationHandle h : cands) (void)api.cuMemRelease(h);
+        for (CUmemGenericAllocationHandle h : cands) {
+            if (api.cuMemRelease(h) != CUDA_SUCCESS) {
+                MappedSlab q{};
+                q.handles.push_back(h);
+                quarantined_slabs_.push_back(std::move(q));
+            }
+        }
         return false;
     }
 
@@ -479,36 +609,37 @@ inline bool VmmPageKindAllocator::init(int device, cudaStream_t stream) {
 
     const size_t va_bytes = (1u + kMaxBatchPages) * page_bytes_;
     if (api.cuMemAddressReserve(&probe_va_, va_bytes, page_bytes_, 0, 0) != CUDA_SUCCESS || probe_va_ == 0) {
-        destroy_probe_resources();
+        (void)destroy_probe_resources();
         return false;
     }
     probe_va_size_ = va_bytes;
 
     if (api.cuMemCreate(&anchor_handle_, page_bytes_, &prop, 0) != CUDA_SUCCESS || anchor_handle_ == 0 ||
         api.cuMemMap(probe_va_, page_bytes_, 0, anchor_handle_, 0) != CUDA_SUCCESS) {
-        destroy_probe_resources();
+        (void)destroy_probe_resources();
         return false;
     }
     anchor_mapped_ = true;
 
     if (api.cuMemSetAccess(probe_va_, page_bytes_, &access, 1u) != CUDA_SUCCESS ||
-        cudaMalloc(&d_probe_sink_, sizeof(uint32_t)) != cudaSuccess ||
-        cudaMemsetAsync(reinterpret_cast<void*>(probe_va_), 0, page_bytes_, stream_) != cudaSuccess) {
-        destroy_probe_resources();
+        cudaMalloc(&d_probe_sink_, (size_t)kProbeBlocks * sizeof(uint32_t)) != cudaSuccess ||
+        cudaMemsetAsync(reinterpret_cast<void*>(probe_va_), 0, page_bytes_, stream_) != cudaSuccess ||
+        cudaStreamSynchronize(stream_) != cudaSuccess) {
+        (void)destroy_probe_resources();
         return false;
     }
 
     probe_events_.resize(kMaxBatchPages + 1u, nullptr);
     for (size_t i = 0u; i < probe_events_.size(); ++i) {
         if (cudaEventCreate(&probe_events_[i]) != cudaSuccess) {
-            destroy_probe_resources();
+            (void)destroy_probe_resources();
             return false;
         }
     }
 
     stats_.probed = true;
     if (!probe_batch(kInitProbePages, /*initial_gate=*/true)) {
-        destroy_probe_resources();
+        (void)destroy_probe_resources();
         active_ = false;
         return false;
     }
@@ -527,7 +658,9 @@ inline bool VmmPageKindAllocator::alloc_sorted(size_t bytes, void*& out_ptr) {
 
     const size_t aligned = detail::vmm_align_up(bytes, page_bytes_);
     const size_t n_pages = aligned / page_bytes_;
-    if (n_pages > kMaxPoolPages) {
+    /* P1-02: A single homogeneous bucket can hold at most ~kMaxPoolPages/2 pages when both
+     * kinds occur with equal frequency; avoid overfilling the transient pool before fallback. */
+    if (n_pages > kMaxPoolPages / 2u) {
         ++stats_.fallback_slabs;
         return false;
     }
@@ -582,9 +715,24 @@ inline bool VmmPageKindAllocator::alloc_sorted(size_t bytes, void*& out_ptr) {
     }
 
     if (!ok) {
-        if (mapped_cnt > 0u) (void)api.cuMemUnmap(va, mapped_cnt * page_bytes_);
-        (void)api.cuMemAddressFree(va, aligned);
-        for (CUmemGenericAllocationHandle h : slab.handles) src_pool.push_back(h);
+        /* P0-08: Never recycle handles into src_pool unless unmap strictly succeeded. */
+        bool unmap_ok = true;
+        if (mapped_cnt > 0u) {
+            unmap_ok = (api.cuMemUnmap(va, mapped_cnt * page_bytes_) == CUDA_SUCCESS);
+        }
+        if (unmap_ok) {
+            if (api.cuMemAddressFree(va, aligned) == CUDA_SUCCESS) {
+                for (CUmemGenericAllocationHandle h : slab.handles) src_pool.push_back(h);
+            } else {
+                slab.mapped_bytes = 0u;
+                quarantined_slabs_.push_back(std::move(slab));
+                active_ = false;
+            }
+        } else {
+            slab.mapped_bytes = mapped_cnt * page_bytes_;
+            quarantined_slabs_.push_back(std::move(slab));
+            active_ = false;
+        }
         ++stats_.fallback_slabs;
         return false;
     }
@@ -601,7 +749,10 @@ inline bool VmmPageKindAllocator::release_ptr(void* ptr) {
     if (!ptr) return false;
     auto it = live_slabs_.find(ptr);
     if (it == live_slabs_.end()) return false;
-    release_mapped_slab(it->second);
+    if (!release_mapped_slab(it->second)) {
+        /* P0-08: Retain ownership in live_slabs_ if teardown failed. */
+        return false;
+    }
     live_slabs_.erase(it);
     return true;
 }

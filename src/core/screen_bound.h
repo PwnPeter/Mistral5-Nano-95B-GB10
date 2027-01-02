@@ -410,16 +410,37 @@ struct AffQ4Block64Fit {
     float   min_q       = 0.0f;
     float   err2        = 0.0f;
     float   wq2         = 0.0f;
+    float   sq2         = 0.0f; /* un-cancelled ||s*q||_2^2 for Higham FP16 FMA error bound */
+    float   m2          = 0.0f; /* un-cancelled ||m||_2^2 for FP32 cancellation bound */
     float   minmax_err2 = 0.0f;
+    bool    nonfinite   = false;
     uint8_t q[64]{};
 };
 
-/* Host mirror of lm_head_pca32.cuh::quant_block64_inline (9-clip-ratio + 1-step OLS + FP16 snap). */
+/* Sound per-row screening radius matching lm_head_pca32.cuh::k_build_q4_b64_table (P0-01 + P0-02). */
+inline float affq4_row_err_bound_host(float row_err2, float row_sq2, float row_m2,
+                                      bool row_nonfinite) noexcept {
+    if (row_nonfinite || !sb_isfinite(row_err2) || !sb_isfinite(row_sq2) || !sb_isfinite(row_m2)) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    const float quant_l2 = std::sqrt((row_err2 > 0.0f) ? row_err2 : 0.0f) * 1.001f;
+    const float sq_l2    = std::sqrt((row_sq2  > 0.0f) ? row_sq2  : 0.0f);
+    const float m_l2     = std::sqrt((row_m2   > 0.0f) ? row_m2   : 0.0f);
+    return quant_l2 + 0.0022f * sq_l2 + 0.0002f * m_l2 + 1e-5f;
+}
+
+/* Host mirror of lm_head_pca32.cuh::quant_block64_inline (9-clip-ratio + 1-step OLS + FP16 snap,
+ * evaluating residuals strictly against unclipped raw weights and covering FP16 TC reconstruction). */
 inline AffQ4Block64Fit affq4_fit_block64_mse_host(const float w_in[64]) noexcept {
     AffQ4Block64Fit res{};
     float v[64];
     float w_min = 65000.0f, w_max = -65000.0f, sum_v = 0.0f;
     for (int i = 0; i < 64; ++i) {
+        if (!sb_isfinite(w_in[i])) {
+            res.nonfinite = true;
+            res.err2      = std::numeric_limits<float>::quiet_NaN();
+            return res;
+        }
         const float cl = (w_in[i] < -65000.0f) ? -65000.0f : ((w_in[i] > 65000.0f) ? 65000.0f : w_in[i]);
         v[i] = cl;
         if (cl < w_min) w_min = cl;
@@ -445,8 +466,12 @@ inline AffQ4Block64Fit affq4_fit_block64_mse_host(const float w_in[64]) noexcept
         out_mq = affq4_round_f16_host(m_cl);
         float e2 = 0.0f;
         for (int i = 0; i < 64; ++i) {
-            const uint8_t qi = quant4(v[i], out_mq, out_sq);
-            const float e = v[i] - (out_mq + (float)qi * out_sq);
+            const uint8_t qi   = quant4(w_in[i], out_mq, out_sq);
+            const float wq_f32 = std::fma((float)qi, out_sq, out_mq);
+            const float wq_tc  = affq4_round_f16_host(wq_f32);
+            const float e_f32  = std::fabs(w_in[i] - wq_f32);
+            const float e_tc   = std::fabs(w_in[i] - wq_tc);
+            const float e      = (e_f32 > e_tc) ? e_f32 : e_tc;
             e2 += e * e;
         }
         return e2;
@@ -503,16 +528,24 @@ inline AffQ4Block64Fit affq4_fit_block64_mse_host(const float w_in[64]) noexcept
 
     res.scale_q = best_sq;
     res.min_q   = best_mq;
-    float e2 = 0.0f, wq2 = 0.0f;
+    float e2 = 0.0f, wq2 = 0.0f, sq2_acc = 0.0f;
     for (int i = 0; i < 64; ++i) {
-        res.q[i] = quant4(v[i], best_mq, best_sq);
-        const float wq = best_mq + (float)res.q[i] * best_sq;
-        const float e  = v[i] - wq;
-        e2  += e * e;
-        wq2 += wq * wq;
+        res.q[i] = quant4(w_in[i], best_mq, best_sq);
+        const float wq_f32 = std::fma((float)res.q[i], best_sq, best_mq);
+        const float wq_tc  = affq4_round_f16_host(std::fma((float)res.q[i], best_sq, best_mq));
+        const float e_f32  = std::fabs(w_in[i] - wq_f32);
+        const float e_tc   = std::fabs(w_in[i] - wq_tc);
+        const float e      = (e_f32 > e_tc) ? e_f32 : e_tc;
+        const float wq_max = (std::fabs(wq_f32) > std::fabs(wq_tc)) ? std::fabs(wq_f32) : std::fabs(wq_tc);
+        const float sqi    = (float)res.q[i] * best_sq;
+        e2      += e * e;
+        wq2     += wq_max * wq_max;
+        sq2_acc += sqi * sqi;
     }
     res.err2 = e2;
     res.wq2  = wq2;
+    res.sq2  = sq2_acc;
+    res.m2   = 64.0f * (best_mq * best_mq);
     return res;
 }
 

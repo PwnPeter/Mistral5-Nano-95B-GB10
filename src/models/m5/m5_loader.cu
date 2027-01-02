@@ -2552,6 +2552,9 @@ M5Engine* m5_engine_create(const char* model_dir,
             eng->vmm_weight_free_fn = [](void* ctx, void* ptr) {
                 (void)static_cast<sparkles::VmmPageKindAllocator*>(ctx)->release_ptr(ptr);
             };
+            eng->vmm_weight_release_unused_fn = [](void* ctx) {
+                static_cast<sparkles::VmmPageKindAllocator*>(ctx)->release_unused_pool();
+            };
         } else {
             delete page_sort;
         }
@@ -3330,23 +3333,33 @@ M5Engine* m5_engine_create(const char* model_dir,
     }
 
     /* Wave 18: Overlap dev-0 MXFP4 MoE FC2 (down_data/down_scale) in-place transpose with
-     * BulkCopyQueue NVMe I/O using ONE rotating transient single-layer buffer (0 B permanent VRAM!). */
-    auto find_alloc_dev = [&](const void* ptr) -> int {
+     * BulkCopyQueue NVMe I/O using ONE rotating transient single-layer buffer (0 B permanent VRAM!).
+     * P1-03: Explicitly verify allocation record existence and mutate (w, s) pairs transactionally. */
+    auto find_alloc_dev = [&](const void* ptr, int& out_dev) -> bool {
         for (const M5Engine::GpuAlloc& a : eng->gpu_allocs) {
-            if (a.ptr == ptr) return a.dev;
-        }
-        return 0;
-    };
-    auto replace_alloc_ptr = [&](const void* old_ptr, void* new_ptr, bool new_is_vmm) -> bool {
-        for (M5Engine::GpuAlloc& a : eng->gpu_allocs) {
-            if (a.ptr == old_ptr) {
-                const bool old_vmm = a.is_vmm;
-                a.ptr    = new_ptr;
-                a.is_vmm = new_is_vmm;
-                return old_vmm;
+            if (a.ptr == ptr) {
+                out_dev = a.dev;
+                return true;
             }
         }
         return false;
+    };
+    auto swap_alloc_pair = [&](const void* old_w, void* new_w, bool new_w_vmm, bool& out_old_w_vmm,
+                               const void* old_s, void* new_s, bool new_s_vmm, bool& out_old_s_vmm) -> bool {
+        M5Engine::GpuAlloc* aw = nullptr;
+        M5Engine::GpuAlloc* as = nullptr;
+        for (M5Engine::GpuAlloc& a : eng->gpu_allocs) {
+            if (a.ptr == old_w)      aw = &a;
+            else if (a.ptr == old_s) as = &a;
+        }
+        if (!aw || !as) return false;
+        out_old_w_vmm = aw->is_vmm;
+        out_old_s_vmm = as->is_vmm;
+        aw->ptr       = new_w;
+        aw->is_vmm    = new_w_vmm;
+        as->ptr       = new_s;
+        as->is_vmm    = new_s_vmm;
+        return true;
     };
 
     struct PendingOverlapColTr {
@@ -3374,7 +3387,9 @@ M5Engine* m5_engine_create(const char* model_dir,
                 ex.latent_dim == 0u || ex.inter_dim == 0u) {
                 continue;
             }
-            if (find_alloc_dev(ex.down_data) != 0 || find_alloc_dev(ex.down_scale) != 0) continue;
+            int dev_w = -1, dev_s = -1;
+            if (!find_alloc_dev(ex.down_data, dev_w) || !find_alloc_dev(ex.down_scale, dev_s) ||
+                dev_w != 0 || dev_s != 0) continue;
             if (ov_n_exp == 0u) {
                 ov_n_exp = ex.n_experts;
                 ov_d_lat = ex.latent_dim;
@@ -3428,19 +3443,21 @@ M5Engine* m5_engine_create(const char* model_dir,
                 auto& ex = eng->layers[p.layer_idx].experts;
                 uint8_t* src_w = const_cast<uint8_t*>(static_cast<const uint8_t*>(ex.down_data));
                 uint8_t* src_s = const_cast<uint8_t*>(ex.down_scale);
-                sparkles::m5::launch_m5_transpose_mxfp4_down_to_col(
-                    src_w, src_s, ov_cur_dst_w, ov_cur_dst_s,
-                    ov_n_exp, ov_d_lat, ov_h_exp, eng->stream);
-                const bool old_w_vmm = replace_alloc_ptr(src_w, ov_cur_dst_w, ov_cur_dst_w_vmm);
-                const bool old_s_vmm = replace_alloc_ptr(src_s, ov_cur_dst_s, ov_cur_dst_s_vmm);
-                ex.down_data      = ov_cur_dst_w;
-                ex.down_scale     = ov_cur_dst_s;
-                ex.down_col_major = true;
-                ov_cur_dst_w      = src_w;
-                ov_cur_dst_s      = src_s;
-                ov_cur_dst_w_vmm  = old_w_vmm;
-                ov_cur_dst_s_vmm  = old_s_vmm;
-                p.done            = true;
+                bool old_w_vmm = false, old_s_vmm = false;
+                if (swap_alloc_pair(src_w, ov_cur_dst_w, ov_cur_dst_w_vmm, old_w_vmm,
+                                    src_s, ov_cur_dst_s, ov_cur_dst_s_vmm, old_s_vmm)) {
+                    sparkles::m5::launch_m5_transpose_mxfp4_down_to_col(
+                        src_w, src_s, ov_cur_dst_w, ov_cur_dst_s,
+                        ov_n_exp, ov_d_lat, ov_h_exp, eng->stream);
+                    ex.down_data      = ov_cur_dst_w;
+                    ex.down_scale     = ov_cur_dst_s;
+                    ex.down_col_major = true;
+                    ov_cur_dst_w      = src_w;
+                    ov_cur_dst_s      = src_s;
+                    ov_cur_dst_w_vmm  = old_w_vmm;
+                    ov_cur_dst_s_vmm  = old_s_vmm;
+                    p.done            = true;
+                }
             }
             break;
         }
@@ -3498,8 +3515,9 @@ M5Engine* m5_engine_create(const char* model_dir,
                 ex.latent_dim == 0u || ex.inter_dim == 0u) {
                 continue;
             }
-            const int dev = find_alloc_dev(ex.down_data);
-            if (find_alloc_dev(ex.down_scale) != dev) continue;
+            int dev = -1, dev_s = -1;
+            if (!find_alloc_dev(ex.down_data, dev) || !find_alloc_dev(ex.down_scale, dev_s) ||
+                dev != dev_s) continue;
             size_t gi = grp_keys.size();
             for (size_t i = 0u; i < grp_keys.size(); ++i) {
                 if (grp_keys[i].dev == dev && grp_keys[i].n_exp == ex.n_experts &&
@@ -3560,11 +3578,18 @@ M5Engine* m5_engine_create(const char* model_dir,
                     cur_dst_s         = src_s;
                 }
                 cudaStreamSynchronize(tr_stream);
-                /* Replace the last layer's original (now unused) pointer in gpu_allocs with tmp_*_orig, then free it. */
-                const bool old_w_vmm = replace_alloc_ptr(cur_dst_w, tmp_w_orig, tmp_w_vmm);
-                const bool old_s_vmm = replace_alloc_ptr(cur_dst_s, tmp_s_orig, tmp_s_vmm);
-                eng->free_raw_gpu_on_device(k.dev, cur_dst_w, old_w_vmm);
-                eng->free_raw_gpu_on_device(k.dev, cur_dst_s, old_s_vmm);
+                /* Replace the last layer's original (now unused) pointer pair in gpu_allocs transactionally. */
+                bool old_w_vmm = false, old_s_vmm = false;
+                if (swap_alloc_pair(cur_dst_w, tmp_w_orig, tmp_w_vmm, old_w_vmm,
+                                    cur_dst_s, tmp_s_orig, tmp_s_vmm, old_s_vmm)) {
+                    eng->free_raw_gpu_on_device(k.dev, cur_dst_w, old_w_vmm);
+                    eng->free_raw_gpu_on_device(k.dev, cur_dst_s, old_s_vmm);
+                } else {
+                    std::fprintf(stderr, "[m5_engine] FC2 allocation record mismatch during transpose\n");
+                    if (k.dev != 0) cudaSetDevice(0);
+                    m5_engine_free(eng);
+                    return nullptr;
+                }
             } else {
                 if (tmp_w_orig) eng->free_raw_gpu_on_device(k.dev, tmp_w_orig, tmp_w_vmm);
                 if (tmp_s_orig) eng->free_raw_gpu_on_device(k.dev, tmp_s_orig, tmp_s_vmm);
@@ -3609,7 +3634,8 @@ M5Engine* m5_engine_create(const char* model_dir,
         auto* ps = static_cast<sparkles::VmmPageKindAllocator*>(eng->vmm_weight_ctx);
         const sparkles::VmmPageSortStats st_ps = ps->stats();
         ps->flush_pool();
-        eng->vmm_weight_alloc_fn = nullptr; /* Keep vmm_weight_free_fn live for teardown */
+        eng->vmm_weight_alloc_fn          = nullptr; /* Keep vmm_weight_free_fn live for teardown */
+        eng->vmm_weight_release_unused_fn = nullptr;
         std::fprintf(stderr,
                      "[m5_vmm_sort] spread=%.1f%% probed=%zu (fast=%zu slow=%zu) mapped=%zu slabs (%.1f MiB) fallback=%zu\n",
                      st_ps.spread_pct, st_ps.pages_probed, st_ps.pages_fast, st_ps.pages_slow,
@@ -4171,9 +4197,10 @@ void m5_engine_free(M5Engine* eng) {
     eng->gpu_allocs.clear();
     if (eng->vmm_weight_ctx) {
         delete static_cast<sparkles::VmmPageKindAllocator*>(eng->vmm_weight_ctx);
-        eng->vmm_weight_ctx      = nullptr;
-        eng->vmm_weight_alloc_fn = nullptr;
-        eng->vmm_weight_free_fn  = nullptr;
+        eng->vmm_weight_ctx               = nullptr;
+        eng->vmm_weight_alloc_fn          = nullptr;
+        eng->vmm_weight_free_fn           = nullptr;
+        eng->vmm_weight_release_unused_fn = nullptr;
     }
     if (eng->stream) { cudaStreamDestroy(eng->stream); eng->stream = nullptr; }
     delete eng;
@@ -4394,9 +4421,16 @@ bool m5_engine_save_snapshot(M5Engine* eng, uint32_t sess, M5StateSnapshot* snap
                                       eng->stream);
     }
     if (snap->has_mtp && eng->mtp && m5_mtp_is_ready(eng->mtp)) {
-        m5_mtp_save_slot_state(eng->mtp, sess, snap->mtp_bytes.data());
-        m5_mtp_save_slot_kv_history(eng->mtp, sess,
-                                    snap->mtp_kv_start, snap->mtp_kv_end, snap->mtp_kv_bytes);
+        const bool st_ok = m5_mtp_save_slot_state(eng->mtp, sess, snap->mtp_bytes.data());
+        const bool kv_ok = st_ok && m5_mtp_save_slot_kv_history(
+            eng->mtp, sess, snap->mtp_kv_start, snap->mtp_kv_end, snap->mtp_kv_bytes);
+        const bool gpu_ok = (cudaStreamSynchronize(eng->stream) == cudaSuccess);
+        if (!st_ok || !kv_ok || !gpu_ok) {
+            snap->mtp_kv_start = UINT32_MAX;
+            snap->mtp_kv_end   = 0u;
+            snap->mtp_kv_bytes.clear();
+            return false;
+        }
     } else {
         snap->mtp_kv_start = UINT32_MAX;
         snap->mtp_kv_end   = 0u;
@@ -4424,15 +4458,22 @@ bool m5_engine_restore_snapshot(M5Engine* eng, uint32_t sess,
                                        eng->stream);
     }
     m5_df_reset(eng, sess);
-    eng->sess_pos[sess] = restored_pos;
     if (snap->has_mtp && eng->mtp && m5_mtp_is_ready(eng->mtp)) {
-        m5_mtp_restore_slot_state(eng->mtp, sess, snap->mtp_bytes.data(), restored_pos);
-        m5_mtp_restore_slot_kv_history(eng->mtp, sess,
-                                       snap->mtp_kv_start, snap->mtp_kv_end,
-                                       snap->mtp_kv_bytes.data(), snap->mtp_kv_bytes.size(),
-                                       restored_pos);
+        if (!m5_mtp_restore_slot_state(eng->mtp, sess, snap->mtp_bytes.data(), restored_pos) ||
+            !m5_mtp_restore_slot_kv_history(eng->mtp, sess,
+                                            snap->mtp_kv_start, snap->mtp_kv_end,
+                                            snap->mtp_kv_bytes.data(), snap->mtp_kv_bytes.size(),
+                                            restored_pos)) {
+            m5_mtp_reset_slot(eng->mtp, sess);
+            (void)cudaStreamSynchronize(eng->stream);
+            return false;
+        }
     }
-    if (cudaStreamSynchronize(eng->stream) != cudaSuccess) return false;
+    if (cudaStreamSynchronize(eng->stream) != cudaSuccess) {
+        if (eng->mtp && m5_mtp_is_ready(eng->mtp)) m5_mtp_reset_slot(eng->mtp, sess);
+        return false;
+    }
+    eng->sess_pos[sess] = restored_pos;
 
     if (m5_exact_replay_enabled() && !eng->is_slot_steered(sess, /*for_prefill=*/true)) {
         eng->sess_restored_snap[sess] = M5Engine::M5SlotSnapLink{

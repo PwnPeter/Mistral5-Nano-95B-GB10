@@ -1797,7 +1797,8 @@ static void test_w18_a1_json_spec_parity() {
         REQUIRE(mock_sp.decode_batch_calls == 0u);
     }
 
-    /* 2. B=4 Mixed Wave (2x Greedy JSON-Schema + 2x Unconstrained Chat) -> ZERO batch splits + 0-ULP parity! */
+    /* 2. B=4 True Mixed-Temperature Wave (2x Greedy JSON-Schema T=0 + 2x Stochastic Chat T=0.7) ->
+     *    ZERO batch splits + 0-ULP parity on BOTH JSON and stochastic slots! */
     {
         const std::vector<std::vector<int32_t>> prompts = {
             make_prompt(710u, 32u),
@@ -1822,12 +1823,14 @@ static void test_w18_a1_json_spec_parity() {
             r.max_tokens                 = 24u;
             r.ignore_eos                 = !is_json[i];
             r.allow_think_before_grammar = false;
+            r.sampling.temperature       = is_json[i] ? 0.0f : 0.7f;
+            r.sampling.top_k             = is_json[i] ? 0u : 40u;
             if (is_json[i]) { r.grammar = grammar; r.vocab_trie = vt; }
             witnesses[i] = run_single_req(s_ref, std::move(r));
             REQUIRE(!witnesses[i].empty());
         }
 
-        /* Now run ALL 4 concurrently in ONE A1 batched speculative scheduler! */
+        /* Now run ALL 4 concurrently in ONE A1 mixed-temperature batched speculative scheduler! */
         MockGangBackend m_mix(4096u, 2048u, 512u, /*any_slot_spec=*/true);
         m_mix.mutable_caps().has_vocab_mask        = true;
         m_mix.mutable_caps().has_speculation       = true;
@@ -1845,6 +1848,8 @@ static void test_w18_a1_json_spec_parity() {
             r.max_tokens                 = 24u;
             r.ignore_eos                 = !is_json[i];
             r.allow_think_before_grammar = false;
+            r.sampling.temperature       = is_json[i] ? 0.0f : 0.7f;
+            r.sampling.top_k             = is_json[i] ? 0u : 40u;
             if (is_json[i]) { r.grammar = grammar; r.vocab_trie = vt; }
             tr[i].h = s_mix.submit(std::move(r));
         }
@@ -1855,7 +1860,7 @@ static void test_w18_a1_json_spec_parity() {
             REQUIRE(step < 10000u);
         }
         for (int i = 0; i < 4; ++i) {
-            REQUIRE(tr[i].got == witnesses[i]); /* 0-ULP bit-exact on BOTH JSON AND chat slots! */
+            REQUIRE(tr[i].got == witnesses[i]); /* 0-ULP bit-exact on BOTH JSON AND stochastic chat slots! */
         }
         REQUIRE(m_mix.spec_batch_calls >= 1u);
         REQUIRE(m_mix.decode_batch_calls == 0u); /* ZERO batch splits! */
@@ -1920,6 +1925,48 @@ static void test_w18_a1_json_spec_parity() {
         REQUIRE(m_off.spec_slot0_calls == 0u);
         REQUIRE(m_off.decode_batch_calls >= 3u);
         jspec_env.unset();
+    }
+
+    /* 5. P0-03 Positive-temperature top_k=1 greedy JSON-schema request (temperature=0.7, top_k=1):
+     *    Must match always-masked AR witness 0-ULP when unmasked prediction violates grammar! */
+    {
+        const auto prompt = make_prompt(722u, 32u);
+        MockGangBackend m_ref(4096u, 512u, 512u);
+        m_ref.mutable_caps().has_vocab_mask  = true;
+        m_ref.mutable_caps().has_speculation = false;
+        SchedulerConfig scfg{};
+        scfg.think_open_id  = 34;
+        scfg.think_close_id = 35;
+        SparklesScheduler s_ref(&m_ref, scfg);
+        RequestSpec r_ref{};
+        r_ref.prompt_tokens              = prompt;
+        r_ref.max_tokens                 = 16u;
+        r_ref.allow_think_before_grammar = false;
+        r_ref.sampling.temperature       = 0.7f;
+        r_ref.sampling.top_k             = 1u;
+        r_ref.grammar                    = grammar;
+        r_ref.vocab_trie                 = vt;
+        const auto ref_toks = run_single_req(s_ref, std::move(r_ref));
+        REQUIRE(!ref_toks.empty());
+
+        MockGangBackend m_sp(4096u, 512u, 512u);
+        m_sp.mutable_caps().has_vocab_mask        = true;
+        m_sp.mutable_caps().has_speculation       = true;
+        m_sp.disable_rewind                       = true;
+        m_sp.enable_in_step_grammar_verify        = true;
+        SparklesScheduler s_sp(&m_sp, scfg);
+        RequestSpec r_sp{};
+        r_sp.prompt_tokens              = prompt;
+        r_sp.max_tokens                 = 16u;
+        r_sp.allow_think_before_grammar = false;
+        r_sp.sampling.temperature       = 0.7f;
+        r_sp.sampling.top_k             = 1u;
+        r_sp.grammar                    = grammar;
+        r_sp.vocab_trie                 = vt;
+        const auto sp_toks = run_single_req(s_sp, std::move(r_sp));
+        REQUIRE(sp_toks == ref_toks);
+        REQUIRE(m_sp.spec_slot0_calls >= 1u);
+        REQUIRE(m_sp.grammar_spec_overrides >= 1u);
     }
 }
 

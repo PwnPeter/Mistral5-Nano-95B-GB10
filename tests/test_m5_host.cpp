@@ -6028,7 +6028,31 @@ int test_m5_w18_b3_mtp_deferred_prime() {
     st.on_invalidate(0u);
     CHECK(st.count == 0u && st.slot == UINT32_MAX, "invalidate slot 0 clears state");
 
-    std::puts("[PASS] W18 Part B B3 deferred batched MTP KV priming state machine (64-row staging, cross-slot flush, rewind, invalidate)");
+    /* Queue-size boundary coverage across {1, 4, 5, 8, 21, 22, 63, 64} (P1-04) */
+    const uint32_t boundaries[] = {1u, 4u, 5u, 8u, 21u, 22u, 63u, 64u};
+    for (uint32_t sz : boundaries) {
+        M5MtpPrimeState sb{};
+        uint32_t cur = 0u;
+        uint32_t pos = 500u;
+        while (cur < sz) {
+            const uint32_t step = std::min(4u, sz - cur);
+            CHECK(sb.plan_append(0u, 1u, pos, step) == MtpPrimeAction::APPEND, "boundary append fits");
+            CHECK(sb.prepare_append_offset(0u, 1u, pos) == cur, "boundary offset exact");
+            sb.commit_append(step);
+            cur += step;
+            pos += step;
+        }
+        CHECK(sb.count == sz && sb.base_rel == 500u, "exact boundary staged count");
+        if (sz == 64u) {
+            CHECK(sb.plan_append(0u, 1u, pos, 1u) == MtpPrimeAction::FLUSH_THEN_APPEND,
+                  "cap 64 triggers flush on +1");
+        } else {
+            CHECK(sb.plan_append(0u, 1u, pos, 1u) == MtpPrimeAction::APPEND,
+                  "sub-cap boundary accepts +1");
+        }
+    }
+
+    std::puts("[PASS] W18 Part B B3 deferred batched MTP KV priming state machine (64-row staging, boundaries {1,4,5,8,21,22,63,64}, cross-slot flush, rewind, invalidate)");
     return 0;
 }
 
@@ -6036,6 +6060,24 @@ int test_m5_w18_b1_affq4_mse_block64() {
     using namespace sparkles::screen_bound;
     std::mt19937 rng(20270102u);
     std::normal_distribution<float> norm(0.0f, 0.04f);
+
+    /* Helper: exact IEEE-754 FP16 4-term depth-4 FMA chain simulator matching k_q4_screen_gemv_t1 */
+    auto sim_fp16_block64_dot = [](const AffQ4Block64Fit& fit, const float x[64]) -> float {
+        float acc_q = 0.0f;
+        float sum_x = 0.0f;
+        for (int chain = 0; chain < 16; ++chain) {
+            float c = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                const int idx = chain * 4 + k;
+                const float qf = affq4_round_f16_host((float)fit.q[idx]);
+                const float xf = affq4_round_f16_host(x[idx]);
+                c = affq4_round_f16_host(std::fma(qf, xf, c));
+                sum_x += xf;
+            }
+            acc_q += c;
+        }
+        return fit.scale_q * acc_q + fit.min_q * sum_x;
+    };
 
     /* 1. Monotonicity & Cauchy-Schwarz exactness across 500 random blocks (Gaussian + outlier-spiked) */
     double tot_mm_e2 = 0.0, tot_mse_e2 = 0.0;
@@ -6051,32 +6093,32 @@ int test_m5_w18_b1_affq4_mse_block64() {
             w[b & 63] = ((b & 1) ? 1.0f : -1.0f) * (0.25f + 0.05f * (float)(b % 5));
         }
         const AffQ4Block64Fit fit = affq4_fit_block64_mse_host(w);
+        CHECK(!fit.nonfinite, "finite random block must not set nonfinite");
         CHECK(fit.err2 <= fit.minmax_err2 + 1e-12f,
               "Stage-1 MSE block-64 fit must never exceed naive min-max squared error");
-        const float r_l2 = std::sqrt(fit.err2);
+        const float r_l2 = affq4_row_err_bound_host(fit.err2, fit.sq2, fit.m2, fit.nonfinite);
         tot_mm_e2  += fit.minmax_err2;
         tot_mse_e2 += fit.err2;
         tot_mm_l2  += std::sqrt(fit.minmax_err2);
-        tot_mse_l2 += r_l2;
+        tot_mse_l2 += std::sqrt(fit.err2);
         if (has_outlier) {
             outlier_mm_e2  += fit.minmax_err2;
             outlier_mse_e2 += fit.err2;
             outlier_mm_l2  += std::sqrt(fit.minmax_err2);
-            outlier_mse_l2 += r_l2;
+            outlier_mse_l2 += std::sqrt(fit.err2);
         }
-        /* Verify exact Cauchy-Schwarz residual bound against random activation probes */
+        /* Verify sound Higham + Cauchy-Schwarz bound against ACTUAL FP16 FMA simulation */
         float x[64];
-        double x_norm2 = 0.0, exact_dot = 0.0, q4_dot = 0.0;
+        double x_norm2 = 0.0, exact_dot = 0.0;
         for (int i = 0; i < 64; ++i) {
-            x[i] = norm(rng) * 10.0f;
+            x[i] = affq4_round_f16_host(norm(rng) * 10.0f);
             x_norm2   += (double)x[i] * (double)x[i];
             exact_dot += (double)w[i] * (double)x[i];
-            const float wq = fit.min_q + (float)fit.q[i] * fit.scale_q;
-            q4_dot    += (double)wq * (double)x[i];
         }
-        const double diff = std::fabs(exact_dot - q4_dot);
-        const double ub   = (double)r_l2 * std::sqrt(x_norm2) + 1e-5;
-        CHECK(diff <= ub, "Cauchy-Schwarz bound |w.x - w_q4.x| <= r_l2 * ||x||_2 must hold 100%");
+        const double q4_dot = (double)sim_fp16_block64_dot(fit, x);
+        const double diff   = std::fabs(exact_dot - q4_dot);
+        const double ub     = (double)r_l2 * std::sqrt(x_norm2);
+        CHECK(diff <= ub, "Sound FP16-FMA + Cauchy-Schwarz bound |w.x - z_hat| <= r_l2 * ||x||_2 must hold 100%");
     }
     const double overall_mse_drop = 100.0 * (1.0 - tot_mse_e2 / tot_mm_e2);
     const double overall_l2_drop  = 100.0 * (1.0 - tot_mse_l2 / tot_mm_l2);
@@ -6087,18 +6129,68 @@ int test_m5_w18_b1_affq4_mse_block64() {
     CHECK(outlier_mse_drop >= 10.0 && outlier_l2_drop >= 5.0,
           "Stage-1 MSE fit must cut outlier-block MSE >= 10% and L2 >= 5%");
 
-    /* 2. Constant & zero blocks (no NaN/Inf/div-by-zero) */
+    /* 2. P0-01 Adversarial Catastrophic Affine Cancellation Counterexample (H=3072, 48 blocks of 64):
+     *    w[0] = -15/128, w[1..63] = 0; x[0..3] = 0; x[4k..4k+3] = (4, 2.09375, 2.09375, 2.09375).
+     *    Exact dot = 0, exact weight residual = 0, yet FP16 depth-4 FMA loses -0.52734375!
+     *    Sound Higham bound MUST guarantee z_hat + err_l2 * ||x||_2 >= z_exact = 0. */
+    {
+        float w_blk[64]{};
+        w_blk[0] = -15.0f / 128.0f;
+        float x_blk[64]{};
+        for (int ch = 1; ch < 16; ++ch) {
+            x_blk[ch * 4 + 0] = 4.0f;
+            x_blk[ch * 4 + 1] = 2.09375f;
+            x_blk[ch * 4 + 2] = 2.09375f;
+            x_blk[ch * 4 + 3] = 2.09375f;
+        }
+        const AffQ4Block64Fit fit = affq4_fit_block64_mse_host(w_blk);
+        CHECK(!fit.nonfinite && fit.err2 == 0.0f, "adversarial block has zero quantization residual");
+        double z_hat_row = 0.0, x_norm2_row = 0.0;
+        for (int blk = 0; blk < 48; ++blk) {
+            z_hat_row += (double)sim_fp16_block64_dot(fit, x_blk);
+            for (int i = 0; i < 64; ++i) x_norm2_row += (double)x_blk[i] * (double)x_blk[i];
+        }
+        const float err_l2_row = affq4_row_err_bound_host(
+            48.0f * fit.err2, 48.0f * fit.sq2, 48.0f * fit.m2, fit.nonfinite);
+        const double ub_row = z_hat_row + (double)err_l2_row * std::sqrt(x_norm2_row);
+        CHECK(z_hat_row < -0.50, "reproduced exact FP16 FMA cancellation error (~ -0.52734375)");
+        CHECK(ub_row >= 0.0, "P0-01 sound bound MUST dominate z_exact=0 on catastrophic affine cancellation!");
+    }
+
+    /* 3. P0-02 Unclipped source weight (> 65000) & non-finite fallback */
+    {
+        float w_big[64]{};
+        w_big[0] = 65536.0f; /* finite BF16 > 65000 */
+        const AffQ4Block64Fit fb = affq4_fit_block64_mse_host(w_big);
+        CHECK(!fb.nonfinite, "finite 65536 weight stays finite");
+        CHECK(std::sqrt(fb.err2) >= 543.5f, "P0-02 residual must be computed vs unclipped 65536 (>= 544), not 65000 (8)!");
+
+        float w_nan[64]{};
+        w_nan[7] = std::numeric_limits<float>::quiet_NaN();
+        const AffQ4Block64Fit fn = affq4_fit_block64_mse_host(w_nan);
+        CHECK(fn.nonfinite, "NaN source weight must set nonfinite=true");
+        CHECK(std::isnan(affq4_row_err_bound_host(fn.err2, fn.sq2, fn.m2, fn.nonfinite)),
+              "nonfinite row must emit NaN error bound to force exact fallback");
+
+        float w_inf[64]{};
+        w_inf[3] = std::numeric_limits<float>::infinity();
+        const AffQ4Block64Fit fi = affq4_fit_block64_mse_host(w_inf);
+        CHECK(fi.nonfinite && std::isnan(affq4_row_err_bound_host(fi.err2, fi.sq2, fi.m2, fi.nonfinite)),
+              "Inf source weight must emit NaN error bound to force exact fallback");
+    }
+
+    /* 4. Constant & zero blocks (no NaN/Inf/div-by-zero) */
     {
         float zeros[64]{};
         const AffQ4Block64Fit fz = affq4_fit_block64_mse_host(zeros);
-        CHECK(fz.scale_q == 0.0f && fz.min_q == 0.0f && fz.err2 == 0.0f, "zero block exact");
+        CHECK(!fz.nonfinite && fz.scale_q == 0.0f && fz.min_q == 0.0f && fz.err2 == 0.0f, "zero block exact");
         float cst[64];
         std::fill_n(cst, 64, 0.125f);
         const AffQ4Block64Fit fc = affq4_fit_block64_mse_host(cst);
-        CHECK(fc.scale_q == 0.0f && fc.min_q == 0.125f && fc.err2 == 0.0f, "constant block exact");
+        CHECK(!fc.nonfinite && fc.scale_q == 0.0f && fc.min_q == 0.125f && fc.err2 == 0.0f, "constant block exact");
     }
 
-    std::printf("[PASS] W18 Part B B1 Stage-1 MSE block-64 AffQ4 fit (overall MSE -%.1f%% / L2 -%.1f%%, outlier MSE -%.1f%% / L2 -%.1f%%, 500/500 exact)\n",
+    std::printf("[PASS] W18 Part B B1 Stage-1 MSE block-64 AffQ4 fit (overall MSE -%.1f%% / L2 -%.1f%%, outlier MSE -%.1f%% / L2 -%.1f%%, P0-01 FP16-FMA adversarial + P0-02 unclipped/NaN exact)\n",
                 overall_mse_drop, overall_l2_drop, outlier_mse_drop, outlier_l2_drop);
     return 0;
 }

@@ -161,23 +161,23 @@ inline uint32_t split_prefill_gang_budget(size_t K, const uint32_t* rem, const u
     return (uint32_t)((uint64_t)budget - leftover);
 }
 
-/* Completion-aligned packed prefill wave yield (W18 B2):
+/* Completion-aligned packed prefill wave yield (W18 B2 / P1-08):
  * Once at least one non-gang prompt in the wave has completed its full remaining prefill
- * (`finished_any == true`) AND the wave has already accumulated meaningful Tensor-Core work
- * (`wave_tokens >= min(budget / 2, 1024)`), stop packing partial slices of longer prompts
- * (`next_rem > rem_budget`) so the completing prompt flushes its first token immediately
- * without extra TTFT latency or launching a tiny <= 512-token cliff wave. */
+ * (`finished_non_gang == true`) AND `budget >= 1024` AND the wave has already accumulated
+ * meaningful Tensor-Core work (`wave_tokens >= min(budget / 2, 1024)`, strictly >= 512),
+ * stop packing partial slices of longer prompts (`next_rem > rem_budget`) so the completing
+ * prompt flushes its first token immediately without extra TTFT latency or <=512 cliff waves. */
 inline bool completion_aligned_prefill_from_env() {
     return prefill_gang_parse_env_u32("SPARKLES_COMPLETION_ALIGNED_PREFILL", 1u, 0u, 1u) != 0u;
 }
 
 inline bool should_yield_completion_aligned_wave(bool enabled,
-                                                 bool finished_any,
+                                                 bool finished_non_gang,
                                                  uint32_t next_rem,
                                                  uint32_t rem_budget,
                                                  uint32_t wave_tokens,
                                                  uint32_t budget) {
-    if (!enabled || !finished_any || next_rem <= rem_budget) return false;
+    if (!enabled || !finished_non_gang || next_rem <= rem_budget || budget < 1024u) return false;
     const uint32_t half_b = budget / 2u;
     const uint32_t min_tc_work = (half_b < 1024u) ? half_b : 1024u;
     return wave_tokens >= min_tc_work;

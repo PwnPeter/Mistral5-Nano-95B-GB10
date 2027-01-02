@@ -5602,13 +5602,14 @@ bool m5_engine_set_slot_vocab_mask(M5Engine* eng, uint32_t sess, const uint32_t*
     }
     if (!mask_words || num_words == 0u) {
         if (eng->h_vocab_mask_active[sess]) {
+            const uint8_t zero = 0u;
+            if (eng->d_vocab_mask_active &&
+                cudaMemcpyAsync(eng->d_vocab_mask_active + sess, &zero, sizeof(uint8_t),
+                                cudaMemcpyHostToDevice, eng->stream) != cudaSuccess) {
+                return false;
+            }
             eng->h_vocab_mask_active[sess] = 0u;
             if (eng->active_vocab_mask_cnt > 0u) eng->active_vocab_mask_cnt -= 1u;
-            if (eng->d_vocab_mask_active) {
-                cudaMemcpyAsync(eng->d_vocab_mask_active + sess,
-                                eng->h_vocab_mask_active.data() + sess, sizeof(uint8_t),
-                                cudaMemcpyHostToDevice, eng->stream);
-            }
         }
         return true;
     }
@@ -5627,8 +5628,14 @@ bool m5_engine_set_slot_vocab_mask(M5Engine* eng, uint32_t sess, const uint32_t*
             eng->d_vocab_mask_active = nullptr;
             return false;
         }
-        cudaMemsetAsync(eng->d_vocab_mask_active, 0,
-                        (size_t)eng->opts.max_batch * sizeof(uint8_t), eng->stream);
+        if (cudaMemsetAsync(eng->d_vocab_mask_active, 0,
+                            (size_t)eng->opts.max_batch * sizeof(uint8_t), eng->stream) != cudaSuccess) {
+            cudaFree(eng->d_vocab_masks);
+            cudaFree(eng->d_vocab_mask_active);
+            eng->d_vocab_masks = nullptr;
+            eng->d_vocab_mask_active = nullptr;
+            return false;
+        }
         eng->vocab_mask_words = expected_words;
     }
 
@@ -5638,13 +5645,14 @@ bool m5_engine_set_slot_vocab_mask(M5Engine* eng, uint32_t sess, const uint32_t*
         return false;
     }
     if (!eng->h_vocab_mask_active[sess]) {
-        eng->h_vocab_mask_active[sess] = 1u;
-        eng->active_vocab_mask_cnt += 1u;
-        if (cudaMemcpyAsync(eng->d_vocab_mask_active + sess,
-                            eng->h_vocab_mask_active.data() + sess, sizeof(uint8_t),
+        /* P1-06: Publish host bookkeeping ONLY after device activation copy succeeds. */
+        const uint8_t one = 1u;
+        if (cudaMemcpyAsync(eng->d_vocab_mask_active + sess, &one, sizeof(uint8_t),
                             cudaMemcpyHostToDevice, eng->stream) != cudaSuccess) {
             return false;
         }
+        eng->h_vocab_mask_active[sess] = 1u;
+        eng->active_vocab_mask_cnt += 1u;
     }
     return true;
 }
@@ -6046,10 +6054,13 @@ void record_exact_replay_step1(M5Engine* eng,
                     (size_t)c.hidden_size * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, st);
     if (cudaStreamSynchronize(st) != cudaSuccess) return;
 
+    /* P0-04: Never cache a vocab-masked (constrained) token as an unconstrained greedy replay! */
+    const bool sess_masked = (sess < eng->h_vocab_mask_active.size() &&
+                              eng->h_vocab_mask_active[sess] != 0u);
     s1.token        = tok_last;
     s1.pos          = start_pos;
-    s1.has_greedy   = has_greedy;
-    s1.greedy_token = greedy_token;
+    s1.has_greedy   = has_greedy && !sess_masked;
+    s1.greedy_token = s1.has_greedy ? greedy_token : 0;
     s1.valid        = true;
     eng->exact_replay_captures.fetch_add(1ull, std::memory_order_relaxed);
 }
@@ -6198,10 +6209,18 @@ bool m5_engine_prefill_chunk_multimodal(M5Engine* eng,
                                     compute_next_token, sampling, next_token_out);
     }
 
+    /* P0-06: Flush any pending deferred MTP priming BEFORE trunk prefill writes d_streams. */
+    if (eng->mtp && m5_mtp_is_ready(eng->mtp)) {
+        if (!m5_mtp_flush_pending_prime(eng, eng->mtp, sess)) return false;
+    }
+
     const M5ModelConfig& c = eng->cfg;
     cudaStream_t st = eng->stream;
     if (!m5_kv_ensure_session_mapped(eng, sess, start_pos + T, st)) return false;
     if (!m5_gdp_ensure_slot_mapped(eng, sess, st)) return false;
+    if (eng->mtp && m5_mtp_is_ready(eng->mtp)) {
+        if (!m5_mtp_flush_pending_prime(eng, eng->mtp, sess)) return false;
+    }
 
     const bool dbg_layers = g_m5_debug_layers.load(std::memory_order_relaxed) && compute_next_token;
     const bool steer_prefill = eng->sync_slot_steering_async(1u, &sess, /*for_prefill=*/true);
@@ -6499,6 +6518,9 @@ bool m5_engine_prefill_chunk_logprobs(M5Engine* eng,
     cudaStream_t st = eng->stream;
     if (!m5_kv_ensure_session_mapped(eng, sess, start_pos + T, st)) return false;
     if (!m5_gdp_ensure_slot_mapped(eng, sess, st)) return false;
+    if (eng->mtp && m5_mtp_is_ready(eng->mtp)) {
+        if (!m5_mtp_flush_pending_prime(eng, eng->mtp, sess)) return false;
+    }
 
     const bool dbg_layers = g_m5_debug_layers.load(std::memory_order_relaxed) && compute_next_token;
     const bool steer_prefill = eng->sync_slot_steering_async(1u, &sess, /*for_prefill=*/true);
@@ -6647,6 +6669,10 @@ bool run_ragged_prefill_superbatch(M5Engine* eng,
         if (s >= eng->opts.max_batch || !items[i].tokens || L == 0u) return false;
         const uint32_t sp = eng->sess_pos[s];
         if (sp + L > eng->opts.max_ctx) return false;
+        /* P0-06: Flush any deferred MTP priming BEFORE ragged prefill writes d_streams. */
+        if (eng->mtp && m5_mtp_is_ready(eng->mtp)) {
+            if (!m5_mtp_flush_pending_prime(eng, eng->mtp, s)) return false;
+        }
         if (!m5_kv_ensure_session_mapped(eng, s, sp + L, st)) return false;
         if (!m5_gdp_ensure_slot_mapped(eng, s, st)) return false;
         offsets[i]   = T_total;
@@ -7251,7 +7277,10 @@ bool m5_engine_prefill_ragged(M5Engine* eng, uint32_t n_items, const M5RaggedChu
 
                 for (const PendingRec& pr : pending_recs) {
                     const M5RaggedChunkItem& it = items[i + pr.rel_idx];
-                    const bool is_greedy = it.compute_next_token &&
+                    const bool sess_masked = (pr.sess < eng->h_vocab_mask_active.size() &&
+                                              eng->h_vocab_mask_active[pr.sess] != 0u);
+                    const bool is_greedy = !sess_masked &&
+                                           it.compute_next_token &&
                                            (it.sampling.temperature <= 0.0f || it.sampling.top_k == 1u) &&
                                            (it.sampling.presence_penalty == 0.0f);
                     const int32_t gtok = (is_greedy && run_out) ? run_out[pr.rel_idx] : 0;
@@ -7432,6 +7461,7 @@ bool m5_engine_forward_verify_batch(M5Engine* eng, uint32_t B, const uint32_t* s
                         (size_t)T * c.vocab_size * sizeof(float),
                         cudaMemcpyDeviceToDevice, st);
     }
+    eng->last_verify_logits_screened = use_stoch_verify;
     return true;
 }
 

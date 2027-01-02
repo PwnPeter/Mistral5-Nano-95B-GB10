@@ -281,7 +281,7 @@ test-inkling2: $(SERVER) $(BUILD_DIR)/test_dspark_parity
 	$(PYTHON) tests/test_inkling2_vision_e2e.py --server-bin $(SERVER) --model $(INKLING2_MODEL)
 
 test-m5: $(BUILD_DIR)/test_m5_host $(BUILD_DIR)/test_m5_df_q2 $(BUILD_DIR)/test_m5_tree_gdp $(BUILD_DIR)/test_m5_dflash2_attn $(BUILD_DIR)/test_m5_parity $(M5_ENGINE) $(SERVER)
-	$(PYTHON) tests/check_m5_ptx.py
+	$(PYTHON) tests/check_m5_ptx.py --arch sm_$(CUDA_ARCH) --build-dir $(BUILD_DIR) --check-pdl
 	$(PYTHON) tests/test_m5_pdl_audit_host.py
 	./$(BUILD_DIR)/test_m5_host
 	./$(BUILD_DIR)/test_m5_dflash2_attn

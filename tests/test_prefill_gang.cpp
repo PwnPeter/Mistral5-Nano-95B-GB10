@@ -256,7 +256,11 @@ static void test_w18_b2_completion_aligned_helpers() {
     CHECK(!should_yield_completion_aligned_wave(true, true, 16000u, 3073u, 1023u, 4096u));
     CHECK(should_yield_completion_aligned_wave(true, true, 16000u, 3072u, 1024u, 4096u));
     CHECK(should_yield_completion_aligned_wave(true, true, 16000u, 5692u, 2500u, 8192u));
-    CHECK(should_yield_completion_aligned_wave(true, true, 16000u, 128u, 128u, 256u));
+    /* P1-08: small budgets (< 1024) never yield below the 512-token TC floor; budget=1024 yields at >= 512. */
+    CHECK(!should_yield_completion_aligned_wave(true, true, 16000u, 128u, 128u, 256u));
+    CHECK(!should_yield_completion_aligned_wave(true, true, 16000u, 256u, 256u, 512u));
+    CHECK(!should_yield_completion_aligned_wave(true, true, 16000u, 513u, 511u, 1024u));
+    CHECK(should_yield_completion_aligned_wave(true, true, 16000u, 512u, 512u, 1024u));
 
     CHECK(should_flush_post_snapshot_tail(true, 0u, 3u, 1u));
     CHECK(should_flush_post_snapshot_tail(true, 0u, 3u, 2u));

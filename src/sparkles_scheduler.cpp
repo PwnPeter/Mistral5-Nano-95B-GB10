@@ -3756,8 +3756,9 @@ struct SparklesScheduler::Impl {
             gang_n = select_prefill_gang(prefill_gang, K, rem.data(), tot.data(), stv.data(),
                                          sticky.data(), in_gang.data());
         }
-        bool gang_pending = (gang_n >= 2u);
-        bool finished_any = false;
+        bool gang_pending         = (gang_n >= 2u);
+        bool finished_non_gang    = false;
+        bool did_completion_yield = false;
 
         for (size_t i = 0u; i < K && rem_budget > 0u && active_in_wave < max_wave_seqs; ++i) {
             if (in_gang[i]) {
@@ -3775,7 +3776,6 @@ struct SparklesScheduler::Impl {
                         if (planned > 0u) {
                             alloc[j]    = planned;
                             hit_ckpt[j] = (ckpt_t != 0u);
-                            if (ckpt_t == 0u && planned >= rem[j]) finished_any = true;
                             rem_budget -= planned;
                             ++active_in_wave;
                             ++served;
@@ -3790,7 +3790,8 @@ struct SparklesScheduler::Impl {
             }
             const uint32_t wave_tokens = budget - rem_budget;
             if (should_yield_completion_aligned_wave(
-                    completion_aligned_prefill, finished_any, rem[i], rem_budget, wave_tokens, budget)) {
+                    completion_aligned_prefill, finished_non_gang, rem[i], rem_budget, wave_tokens, budget)) {
+                did_completion_yield = true;
                 break;
             }
             const uint32_t cap_i = is_starved[i] ? std::min(rem[i], starve_cap) : rem[i];
@@ -3804,14 +3805,14 @@ struct SparklesScheduler::Impl {
                 if (planned > 0u) {
                     alloc[i]    = planned;
                     hit_ckpt[i] = (ckpt_t != 0u);
-                    if (ckpt_t == 0u && planned >= rem[i]) finished_any = true;
+                    if (ckpt_t == 0u && planned >= rem[i]) finished_non_gang = true;
                     const uint32_t charge = (ckpt_t != 0u && planned >= (budget >> 1)) ? take : planned;
                     rem_budget -= charge;
                     ++active_in_wave;
                 }
             }
         }
-        if (rem_budget > 0u && !(completion_aligned_prefill && finished_any)) {
+        if (rem_budget > 0u && !did_completion_yield) {
             for (size_t i = 0u; i < K && rem_budget > 0u; ++i) {
                 if (alloc[i] == 0u || hit_ckpt[i]) continue;
                 const uint32_t avail = rem[i] - alloc[i];
@@ -4091,32 +4092,38 @@ struct SparklesScheduler::Impl {
 
         const double now = mono_sec();
         std::vector<uint32_t> tail_flush_slots;
-        bool any_gang_member_still_long = false;
         for (uint32_t i = 0u; i < W; ++i) {
             const WaveEntry& we = wave[i];
             Slot& sl = slots[we.slot_idx];
             complete_slot_prefill_chunk(sl, we.chunk, we.ckpt_type, we.ckpt_idx,
                                         we.is_last, first_toks[i], now);
         }
+        /* P1-07: Re-evaluate decoding activity AFTER completing the wave, and require
+         * collective eligibility across ALL surviving sticky gang members before tail-flushing
+         * any gang member (so no gang sibling can ever finish ahead of another). */
+        uint32_t decoding_now = active_decodes;
+        uint32_t live_gang_prefilling = 0u;
         for (uint32_t s = 0u; s < max_batch; ++s) {
+            if (slots[s].state == SlotState::DECODING) ++decoding_now;
             if (slots[s].state == SlotState::PREFILLING && slots[s].req &&
                 slots[s].req->prefill_gang_member) {
-                const uint32_t r = (uint32_t)slots[s].req->effective_tokens.size() - slots[s].req->prefill_offset;
-                if (r > kPostSnapshotTailFlushMaxTokens) {
-                    any_gang_member_still_long = true;
-                    break;
-                }
+                ++live_gang_prefilling;
             }
         }
-        for (uint32_t i = 0u; i < W; ++i) {
-            const WaveEntry& we = wave[i];
-            Slot& sl = slots[we.slot_idx];
-            if (sl.state == SlotState::PREFILLING && sl.req) {
-                if (sl.req->prefill_gang_member && any_gang_member_still_long) continue;
+        if (completion_aligned_prefill && decoding_now == 0u) {
+            std::vector<uint32_t> gang_tail_slots;
+            for (uint32_t i = 0u; i < W; ++i) {
+                const WaveEntry& we = wave[i];
+                Slot& sl = slots[we.slot_idx];
+                if (sl.state != SlotState::PREFILLING || !sl.req) continue;
                 const uint32_t rem_tail = (uint32_t)sl.req->effective_tokens.size() - sl.req->prefill_offset;
-                if (should_flush_post_snapshot_tail(completion_aligned_prefill, active_decodes, we.ckpt_type, rem_tail)) {
-                    tail_flush_slots.push_back(we.slot_idx);
-                }
+                if (!should_flush_post_snapshot_tail(true, 0u, we.ckpt_type, rem_tail)) continue;
+                if (sl.req->prefill_gang_member) gang_tail_slots.push_back(we.slot_idx);
+                else                             tail_flush_slots.push_back(we.slot_idx);
+            }
+            if (live_gang_prefilling > 0u && gang_tail_slots.size() == live_gang_prefilling) {
+                tail_flush_slots.insert(tail_flush_slots.end(),
+                                        gang_tail_slots.begin(), gang_tail_slots.end());
             }
         }
         /* W18 B2: Same-tick post-snapshot tiny-tail flush when active_decodes == 0.

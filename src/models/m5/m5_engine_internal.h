@@ -1588,12 +1588,14 @@ struct M5Engine {
         void* ptr    = nullptr;
         bool  is_vmm = false;
     };
-    using VmmWeightAllocFn = bool (*)(void* ctx, size_t bytes, void*& out_ptr);
-    using VmmWeightFreeFn  = void (*)(void* ctx, void* ptr);
+    using VmmWeightAllocFn         = bool (*)(void* ctx, size_t bytes, void*& out_ptr);
+    using VmmWeightFreeFn          = void (*)(void* ctx, void* ptr);
+    using VmmWeightReleaseUnusedFn = void (*)(void* ctx);
 
-    void*                 vmm_weight_ctx      = nullptr;
-    VmmWeightAllocFn      vmm_weight_alloc_fn = nullptr;
-    VmmWeightFreeFn       vmm_weight_free_fn  = nullptr;
+    void*                    vmm_weight_ctx                = nullptr;
+    VmmWeightAllocFn         vmm_weight_alloc_fn           = nullptr;
+    VmmWeightFreeFn          vmm_weight_free_fn            = nullptr;
+    VmmWeightReleaseUnusedFn vmm_weight_release_unused_fn  = nullptr;
     std::vector<int>      peer_gpus;
     std::vector<GpuAlloc> gpu_allocs;
     size_t                gpu_bytes = 0u;
@@ -1917,6 +1919,7 @@ struct M5Engine {
     /* Wave 16C: Shared Exact 2-Stage Q2 Greedy Target lm_head (owned by m5_engine.cu) */
     M5LmHeadQ2State*      q2_lm_head = nullptr;
     std::vector<uint8_t>  slot_last_logits_stale; /* 1 => refresh d_last_logits from d_slot_hidden on demand */
+    bool                  last_verify_logits_screened = false; /* true => d_logits came from kExactStoch screening */
     std::atomic<uint64_t> q2_calls{0ull};
     std::atomic<uint64_t> q2_fallbacks{0ull};
 
@@ -2093,7 +2096,13 @@ struct M5Engine {
             return true;
         }
         if (dev != 0) cudaSetDevice(dev);
-        const cudaError_t err = cudaMalloc(&out_ptr, bytes);
+        cudaError_t err = cudaMalloc(&out_ptr, bytes);
+        if (err != cudaSuccess && dev == 0 && vmm_weight_ctx && vmm_weight_release_unused_fn) {
+            /* P1-02: Release idle cached VMM probe pages before retrying fallback cudaMalloc. */
+            cudaGetLastError();
+            vmm_weight_release_unused_fn(vmm_weight_ctx);
+            err = cudaMalloc(&out_ptr, bytes);
+        }
         if (dev != 0) cudaSetDevice(0);
         return err == cudaSuccess && out_ptr != nullptr;
     }

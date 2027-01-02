@@ -406,17 +406,33 @@ __device__ __forceinline__ void quant_block64_inline(
     uint32_t row, uint32_t blk64, uint32_t V, uint32_t H, uint32_t n_blk32,
     uint32_t lane, float rsc,
     uint32_t& out_word_a, uint32_t& out_word_b,
-    __half2& out_meta, float& out_blk_e2, float& out_blk_wq2)
+    __half2& out_meta, float& out_blk_e2, float& out_blk_wq2,
+    float& out_blk_sq2, float& out_blk_m2, uint32_t& out_nonfinite)
 {
     if (row >= V) {
         out_word_a = 0u; out_word_b = 0u;
         out_meta = __halves2half2(__float2half_rn(0.0f), __float2half_rn(0.0f));
         out_blk_e2 = 0.0f; out_blk_wq2 = 0.0f;
+        out_blk_sq2 = 0.0f; out_blk_m2 = 0.0f;
+        out_nonfinite = 0u;
         return;
     }
     const uint32_t c_base = blk64 << 6;
-    const float v0 = fminf(fmaxf(load_q4_src_w<KIND>(w_data, w_scales, row, c_base + lane, H, n_blk32, rsc),       -65000.0f), 65000.0f);
-    const float v1 = fminf(fmaxf(load_q4_src_w<KIND>(w_data, w_scales, row, c_base + 32u + lane, H, n_blk32, rsc), -65000.0f), 65000.0f);
+    /* P0-02: Preserve original unclipped source weights (raw0, raw1) for all residual
+     * and error-bound evaluations; clamp (v0, v1) ONLY to seed finite FP16 candidate intervals. */
+    const float raw0 = load_q4_src_w<KIND>(w_data, w_scales, row, c_base + lane, H, n_blk32, rsc);
+    const float raw1 = load_q4_src_w<KIND>(w_data, w_scales, row, c_base + 32u + lane, H, n_blk32, rsc);
+    const bool  nf   = !isfinite(raw0) || !isfinite(raw1);
+    out_nonfinite    = (__ballot_sync(0xffffffffu, nf) != 0u) ? 1u : 0u;
+    if (out_nonfinite) {
+        out_word_a = 0u; out_word_b = 0u;
+        out_meta = __halves2half2(__float2half_rn(0.0f), __float2half_rn(0.0f));
+        out_blk_e2 = nanf(""); out_blk_wq2 = 0.0f;
+        out_blk_sq2 = 0.0f; out_blk_m2 = 0.0f;
+        return;
+    }
+    const float v0 = fminf(fmaxf(raw0, -65000.0f), 65000.0f);
+    const float v1 = fminf(fmaxf(raw1, -65000.0f), 65000.0f);
 
     const float w_min     = warp_min(fminf(v0, v1));
     const float w_max     = warp_max(fmaxf(v0, v1));
@@ -424,7 +440,8 @@ __device__ __forceinline__ void quant_block64_inline(
     const float mean      = sum_v * (1.0f / 64.0f);
     const float max_dev   = fmaxf(w_max - mean, mean - w_min);
 
-    /* Helper: evaluate exact stored-FP16 (scale_h, min_h) candidate MSE across the 64-elem block. */
+    /* Helper: evaluate exact stored-FP16 (scale_h, min_h) candidate MSE against ORIGINAL
+     * unclipped source weights (raw0, raw1) across the 64-element block. */
     auto eval_fp16_cand = [&](float s_in, float m_in, __half& out_sh, __half& out_mh) -> float {
         const float s_cl = fminf(fmaxf(s_in, 0.0f), 65000.0f);
         const float m_cl = fminf(fmaxf(m_in, -65000.0f), 65000.0f);
@@ -435,11 +452,15 @@ __device__ __forceinline__ void quant_block64_inline(
         uint32_t q0 = 0u, q1 = 0u;
         if (sq > 0.0f) {
             const float inv_s = fast_rcp_f32(sq);
-            q0 = (uint32_t)__float2int_rn(fminf(fmaxf((v0 - mq) * inv_s, 0.0f), 15.0f));
-            q1 = (uint32_t)__float2int_rn(fminf(fmaxf((v1 - mq) * inv_s, 0.0f), 15.0f));
+            q0 = (uint32_t)__float2int_rn(fminf(fmaxf((raw0 - mq) * inv_s, 0.0f), 15.0f));
+            q1 = (uint32_t)__float2int_rn(fminf(fmaxf((raw1 - mq) * inv_s, 0.0f), 15.0f));
         }
-        const float e0 = v0 - fmaf((float)q0, sq, mq);
-        const float e1 = v1 - fmaf((float)q1, sq, mq);
+        const float wq_f32_0 = fmaf((float)q0, sq, mq);
+        const float wq_f32_1 = fmaf((float)q1, sq, mq);
+        const float wq_tc_0  = __half2float(__hfma(__float2half_rn((float)q0), out_sh, out_mh));
+        const float wq_tc_1  = __half2float(__hfma(__float2half_rn((float)q1), out_sh, out_mh));
+        const float e0       = fmaxf(fabsf(raw0 - wq_f32_0), fabsf(raw0 - wq_tc_0));
+        const float e1       = fmaxf(fabsf(raw1 - wq_f32_1), fabsf(raw1 - wq_tc_1));
         return warp_sum(fmaf(e0, e0, e1 * e1));
     };
 
@@ -506,16 +527,28 @@ __device__ __forceinline__ void quant_block64_inline(
     uint32_t q0 = 0u, q1 = 0u;
     if (scale_q > 0.0f) {
         const float inv_s = fast_rcp_f32(scale_q);
-        q0 = (uint32_t)__float2int_rn(fminf(fmaxf((v0 - min_q) * inv_s, 0.0f), 15.0f));
-        q1 = (uint32_t)__float2int_rn(fminf(fmaxf((v1 - min_q) * inv_s, 0.0f), 15.0f));
+        q0 = (uint32_t)__float2int_rn(fminf(fmaxf((raw0 - min_q) * inv_s, 0.0f), 15.0f));
+        q1 = (uint32_t)__float2int_rn(fminf(fmaxf((raw1 - min_q) * inv_s, 0.0f), 15.0f));
     }
 
-    const float wq0 = fmaf((float)q0, scale_q, min_q);
-    const float wq1 = fmaf((float)q1, scale_q, min_q);
-    const float e0  = v0 - wq0;
-    const float e1  = v1 - wq1;
-    out_blk_e2  = warp_sum(e0 * e0 + e1 * e1);
-    out_blk_wq2 = warp_sum(wq0 * wq0 + wq1 * wq1);
+    /* P0-01 + P0-02: Compute residual against ORIGINAL unclipped weights covering BOTH
+     * T=1 FP32 affine reconstruction AND T>=2 FP16 Tensor-Core weight reconstruction, and
+     * record un-cancelled unsigned-code norm ||s*q||_2^2 and offset norm ||m||_2^2 so
+     * k_build_q4_b64_table bounds depth-4 FP16 FMA + affine cancellation rigorously! */
+    const float wq_f32_0 = fmaf((float)q0, scale_q, min_q);
+    const float wq_f32_1 = fmaf((float)q1, scale_q, min_q);
+    const float wq_tc_0  = __half2float(__hfma(__float2half_rn((float)q0), scale_h, min_h));
+    const float wq_tc_1  = __half2float(__hfma(__float2half_rn((float)q1), scale_h, min_h));
+    const float e0       = fmaxf(fabsf(raw0 - wq_f32_0), fabsf(raw0 - wq_tc_0));
+    const float e1       = fmaxf(fabsf(raw1 - wq_f32_1), fabsf(raw1 - wq_tc_1));
+    const float sq0      = (float)q0 * scale_q;
+    const float sq1      = (float)q1 * scale_q;
+    const float wq_max0  = fmaxf(fabsf(wq_f32_0), fabsf(wq_tc_0));
+    const float wq_max1  = fmaxf(fabsf(wq_f32_1), fabsf(wq_tc_1));
+    out_blk_e2  = warp_sum(fmaf(e0, e0, e1 * e1));
+    out_blk_wq2 = warp_sum(fmaf(wq_max0, wq_max0, wq_max1 * wq_max1));
+    out_blk_sq2 = warp_sum(fmaf(sq0, sq0, sq1 * sq1));
+    out_blk_m2  = 64.0f * (min_q * min_q);
 
     const uint32_t jj    = lane & 7u;
     const uint32_t shift = ((jj & 1u) << 4) | ((jj >> 1) << 2);
@@ -555,6 +588,9 @@ __global__ void __launch_bounds__(256, 2) k_build_q4_b64_table(
     __shared__ float    s_rsc[16];
     __shared__ float    s_err2[16];
     __shared__ float    s_wq2[16];
+    __shared__ float    s_sq2[16];
+    __shared__ float    s_m2[16];
+    __shared__ uint32_t s_nf[16];
 
     float local_max_wl2 = 0.0f;
 
@@ -566,6 +602,9 @@ __global__ void __launch_bounds__(256, 2) k_build_q4_b64_table(
         if (tid < 16u) {
             s_err2[tid] = 0.0f;
             s_wq2[tid]  = 0.0f;
+            s_sq2[tid]  = 0.0f;
+            s_m2[tid]   = 0.0f;
+            s_nf[tid]   = 0u;
             if constexpr (KIND == WeightSourceKind::kFp8Row) {
                 const uint32_t r = r_base + tid;
                 const float* rp = reinterpret_cast<const float*>(w_scales);
@@ -586,11 +625,11 @@ __global__ void __launch_bounds__(256, 2) k_build_q4_b64_table(
                 const uint32_t row   = r_base + r_loc;
                 const float rsc = (KIND == WeightSourceKind::kFp8Row) ? s_rsc[r_loc] : global_scale;
 
-                uint32_t wa = 0u, wb = 0u;
+                uint32_t wa = 0u, wb = 0u, bnf = 0u;
                 __half2 mh2{};
-                float be2 = 0.0f, bw2 = 0.0f;
+                float be2 = 0.0f, bw2 = 0.0f, bsq2 = 0.0f, bm2 = 0.0f;
                 quant_block64_inline<KIND>(w_data, w_scales, row, b_base + t_dst, V, H, n_blk32, lane, rsc,
-                                           wa, wb, mh2, be2, bw2);
+                                           wa, wb, mh2, be2, bw2, bsq2, bm2, bnf);
 
                 const uint32_t lane_dst = (g_dst << 2) | t_dst;
                 const uint32_t c_base   = (lane_dst << 3) + (r_half << 2);
@@ -601,8 +640,11 @@ __global__ void __launch_bounds__(256, 2) k_build_q4_b64_table(
                 }
                 if (lane == 0u) {
                     s_meta[(lane_dst << 1) + r_half] = mh2;
+                    if (bnf) atomicOr(&s_nf[r_loc], 1u);
                     atomicAdd(&s_err2[r_loc], be2);
                     atomicAdd(&s_wq2[r_loc],  bw2);
+                    atomicAdd(&s_sq2[r_loc],  bsq2);
+                    atomicAdd(&s_m2[r_loc],   bm2);
                 }
             }
             __syncthreads();
@@ -628,11 +670,11 @@ __global__ void __launch_bounds__(256, 2) k_build_q4_b64_table(
                 const uint32_t r_half = r_loc >> 3;
                 const float rsc = (KIND == WeightSourceKind::kFp8Row) ? s_rsc[r_loc] : global_scale;
 
-                uint32_t wa = 0u, wb = 0u;
+                uint32_t wa = 0u, wb = 0u, bnf = 0u;
                 __half2 mh2{};
-                float be2 = 0.0f, bw2 = 0.0f;
+                float be2 = 0.0f, bw2 = 0.0f, bsq2 = 0.0f, bm2 = 0.0f;
                 quant_block64_inline<KIND>(w_data, w_scales, row, b_base + blk_i, V, H, n_blk32, lane, rsc,
-                                           wa, wb, mh2, be2, bw2);
+                                           wa, wb, mh2, be2, bw2, bsq2, bm2, bnf);
 
                 /* Tail layout: lane = (g << 2) | t; t=0..1 -> block 0 (a,b), t=2..3 -> block 1 (a,b) */
                 const uint32_t lane_a = (g_dst << 2) | (blk_i << 1);
@@ -645,8 +687,11 @@ __global__ void __launch_bounds__(256, 2) k_build_q4_b64_table(
                 if (lane == 0u) {
                     const uint32_t m_idx = (g_dst << 1) | blk_i; /* 0..15 -> 32 __half2 total */
                     s_meta[(m_idx << 1) + r_half] = mh2;
+                    if (bnf) atomicOr(&s_nf[r_loc], 1u);
                     atomicAdd(&s_err2[r_loc], be2);
                     atomicAdd(&s_wq2[r_loc],  bw2);
+                    atomicAdd(&s_sq2[r_loc],  bsq2);
+                    atomicAdd(&s_m2[r_loc],   bm2);
                 }
             }
             __syncthreads();
@@ -661,11 +706,24 @@ __global__ void __launch_bounds__(256, 2) k_build_q4_b64_table(
         if (tid < 16u) {
             const uint32_t row = r_base + tid;
             if (row < V) {
-                /* Conservative 0.1% multiplier + 1e-5 floor guarantees stored r_v >= exact ||w_v - w_v^{q4}||_2 */
-                const float err_l2 = fast_sqrt_f32(fmaxf(0.0f, s_err2[tid])) * 1.001f + 1e-5f;
-                const float wq_l2  = fast_sqrt_f32(fmaxf(0.0f, s_wq2[tid]));
-                dst_row_err_l2[row] = err_l2;
-                local_max_wl2 = fmaxf(local_max_wl2, wq_l2);
+                if (s_nf[tid] != 0u || !isfinite(s_err2[tid]) || !isfinite(s_sq2[tid]) || !isfinite(s_m2[tid])) {
+                    /* Force exact BF16/MXFP8 fallback for rows with non-finite weights via saw_nan. */
+                    dst_row_err_l2[row] = nanf("");
+                } else {
+                    /* Sound Higham error bound (P0-01 + P0-02):
+                     *   - quant_l2: exact L2 residual vs unclipped source weights covering both
+                     *     FP32 affine (T=1) and FP16 TC (T>=2) reconstructions
+                     *   - 0.0022 * ||s*q||_2: bounds depth-4 FP16 FMA chains (gamma_4 = 0.001957)
+                     *     even under catastrophic affine cancellation (s*q + m == 0)
+                     *   - 0.0002 * ||m||_2: bounds FP32 block-sum & affine cancellation rounding */
+                    const float quant_l2 = fast_sqrt_f32(fmaxf(0.0f, s_err2[tid])) * 1.001f;
+                    const float sq_l2    = fast_sqrt_f32(fmaxf(0.0f, s_sq2[tid]));
+                    const float m_l2     = fast_sqrt_f32(fmaxf(0.0f, s_m2[tid]));
+                    const float err_l2   = quant_l2 + 0.0022f * sq_l2 + 0.0002f * m_l2 + 1e-5f;
+                    const float wq_l2    = fast_sqrt_f32(fmaxf(0.0f, s_wq2[tid]));
+                    dst_row_err_l2[row]  = err_l2;
+                    local_max_wl2        = fmaxf(local_max_wl2, wq_l2);
+                }
             } else {
                 dst_row_err_l2[row] = 0.0f;
             }

@@ -1189,8 +1189,11 @@ inline bool validate_weights(const sparkles::m5::M5SafetensorsReader& r, std::st
  * Buffers accepted (token, prev_hidden) pairs emitted by verify_df2 into a 64-row (384 KiB)
  * GPU staging buffer instead of streaming 21-41 MB of MTP eh_proj + kv_proj weights on every
  * consecutive DFlash-2 cycle. Flushes in a single batched Tensor Core GEMM right before any
- * MTP/DMTP/C>=2-batch draft or KV snapshot, keeping mtp_slot_pos 100% synchronized across
- * C=1 DF2 <-> MTP and C=1 DF2 -> C>=2 batched MTP transitions with 0-ULP bit-exact KV parity. */
+ * MTP/DMTP/C>=2-batch draft or KV snapshot, keeping mtp_slot_pos and contiguous (token, hidden)
+ * pairing 100% synchronized across C=1 DF2 <-> MTP and C=1 DF2 -> C>=2 transitions.
+ * Target output remains strictly 0-ULP bit-exact vs AR (MTP KV is draft-only, verified
+ * losslessly by the target trunk); batched flushing intentionally uses higher-T GEMM tiles
+ * just like prefill vs AR MTP ingestion, and is bypassed under strict m5_causal_decode mode. */
 enum class MtpPrimeAction : uint8_t {
     NOOP = 0,
     APPEND,

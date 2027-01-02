@@ -77,6 +77,7 @@ void         m5_mtp_update_slot_hidden(M5MtpModule* mtp, uint32_t sess,
 /* Track 7A: Batched projection-only MTP KV + DSA indexer history ingestion during prefill.
  * Handles cross-chunk boundary pairing with carried slot_hidden[sess] seamlessly, then
  * updates slot_hidden[sess] = d_final_hidden[T-1] and slot_pos[sess] = start_pos + T. */
+bool         m5_mtp_flush_pending_prime(M5Engine* eng, M5MtpModule* mtp, uint32_t sess);
 bool         m5_mtp_ingest_prefill_chunk(M5Engine* eng, M5MtpModule* mtp, uint32_t sess,
                                          uint32_t start_pos, const int32_t* d_tokens,
                                          const __nv_bfloat16* d_final_hidden, uint32_t T,

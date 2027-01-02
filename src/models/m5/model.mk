@@ -97,10 +97,10 @@ $(M5_BUILD)/kernels_%.o: $(M5_DIR)/kernels_%.cu $(M5_KERNEL_HEADERS) Makefile $(
 $(M5_BUILD)/m5_config.o: $(M5_DIR)/m5_config.cpp $(M5_DIR)/m5_config.h src/sparkles_json.h Makefile $(M5_MK) | $(M5_BUILD)
 	$(CXX) $(CXXFLAGS) $(M5_INC) -c $< -o $@
 
-$(M5_BUILD)/m5_loader.o: $(M5_DIR)/m5_loader.cu $(M5_HOST_HEADERS) Makefile $(M5_MK) | $(M5_BUILD)
+$(M5_BUILD)/m5_loader.o: $(M5_DIR)/m5_loader.cu $(M5_HOST_HEADERS) src/core/vmm_page_sort.h Makefile $(M5_MK) | $(M5_BUILD)
 	$(NVCC) $(NVCCFLAGS) $(M5_INC) -c $< -o $@
 
-$(M5_BUILD)/m5_engine.o: $(M5_DIR)/m5_engine.cu $(M5_HOST_HEADERS) $(M5_DIR)/m5_df_q2.cuh src/core/lm_head_q2.cuh src/core/sm121_primitives.cuh Makefile $(M5_MK) | $(M5_BUILD)
+$(M5_BUILD)/m5_engine.o: $(M5_DIR)/m5_engine.cu $(M5_HOST_HEADERS) $(M5_DIR)/m5_df_q2.cuh src/core/lm_head_q2.cuh src/core/lm_head_pca32.cuh src/core/screen_bound.h src/core/sm121_primitives.cuh Makefile $(M5_MK) | $(M5_BUILD)
 	$(NVCC) $(NVCCFLAGS) $(M5_INC) -c $< -o $@
 
 $(M5_BUILD)/m5_dflash2.o: $(M5_DIR)/m5_dflash2.cu $(M5_DF_HEADERS) $(M5_KERNEL_HEADERS) $(M5_HOST_HEADERS) Makefile $(M5_MK) | $(M5_BUILD)
