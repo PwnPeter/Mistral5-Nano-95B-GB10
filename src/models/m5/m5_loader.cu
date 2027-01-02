@@ -3428,7 +3428,7 @@ M5Engine* m5_engine_create(const char* model_dir,
     /* Execute all queued offset-sorted multi-threaded bulk transfers and GPU quantization jobs */
     const auto t_copy = std::chrono::steady_clock::now();
     if (c.variant == M5_VARIANT_NANO) reader.prepare_bulk_reads();
-    const bool copy_ok = copy_q.flush(reader, eng->stream, [&](const void* alloc_base, size_t nbytes) {
+    bool copy_ok = copy_q.flush(reader, eng->stream, [&](const void* alloc_base, size_t nbytes) {
         if (!ov_cur_dst_w || !ov_cur_dst_s) return;
         for (PendingOverlapColTr& p : overlap_tr) {
             if (p.done) continue;
