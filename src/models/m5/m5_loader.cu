@@ -3476,7 +3476,18 @@ M5Engine* m5_engine_create(const char* model_dir,
             }
         } else {
             /* P0-08: Never free/unmap buffers after failed stream synchronization;
-             * abort load so teardown drains safely. */
+             * transfer non-VMM temporary ownership to eng->gpu_allocs (VMM slabs are already
+             * owned by vmm_weight_ctx) and abort load so synchronized teardown reclaims safely. */
+            if (ov_cur_dst_w && !ov_cur_dst_w_vmm) {
+                eng->gpu_allocs.push_back(M5Engine::GpuAlloc{0, ov_cur_dst_w, false});
+            }
+            if (ov_cur_dst_s && !ov_cur_dst_s_vmm) {
+                eng->gpu_allocs.push_back(M5Engine::GpuAlloc{0, ov_cur_dst_s, false});
+            }
+            ov_cur_dst_w = nullptr;
+            ov_cur_dst_s = nullptr;
+            ov_cur_dst_w_vmm = false;
+            ov_cur_dst_s_vmm = false;
             copy_ok = false;
         }
     }
@@ -3585,6 +3596,9 @@ M5Engine* m5_engine_create(const char* model_dir,
                 if (cudaStreamSynchronize(tr_stream) != cudaSuccess) {
                     std::fprintf(stderr, "[m5_engine] FC2 transpose sync failed (cuda=%s)\n",
                                  cudaGetErrorString(cudaGetLastError()));
+                    if (tmp_w_orig && !tmp_w_vmm) eng->gpu_allocs.push_back(M5Engine::GpuAlloc{k.dev, tmp_w_orig, false});
+                    if (tmp_s_orig && !tmp_s_vmm) eng->gpu_allocs.push_back(M5Engine::GpuAlloc{k.dev, tmp_s_orig, false});
+                    if (peer_stream) (void)cudaStreamDestroy(peer_stream);
                     if (k.dev != 0) cudaSetDevice(0);
                     m5_engine_free(eng);
                     return nullptr;
@@ -3597,6 +3611,9 @@ M5Engine* m5_engine_create(const char* model_dir,
                     eng->free_raw_gpu_on_device(k.dev, cur_dst_s, old_s_vmm);
                 } else {
                     std::fprintf(stderr, "[m5_engine] FC2 allocation record mismatch during transpose\n");
+                    if (tmp_w_orig && !tmp_w_vmm) eng->gpu_allocs.push_back(M5Engine::GpuAlloc{k.dev, tmp_w_orig, false});
+                    if (tmp_s_orig && !tmp_s_vmm) eng->gpu_allocs.push_back(M5Engine::GpuAlloc{k.dev, tmp_s_orig, false});
+                    if (peer_stream) (void)cudaStreamDestroy(peer_stream);
                     if (k.dev != 0) cudaSetDevice(0);
                     m5_engine_free(eng);
                     return nullptr;
@@ -3638,6 +3655,9 @@ M5Engine* m5_engine_create(const char* model_dir,
                 } else {
                     std::fprintf(stderr, "[m5_engine] FC2 chunked transpose sync failed (cuda=%s)\n",
                                  cudaGetErrorString(cudaGetLastError()));
+                    if (cw) eng->gpu_allocs.push_back(M5Engine::GpuAlloc{k.dev, cw, false});
+                    if (cs) eng->gpu_allocs.push_back(M5Engine::GpuAlloc{k.dev, cs, false});
+                    if (peer_stream) (void)cudaStreamDestroy(peer_stream);
                     if (k.dev != 0) cudaSetDevice(0);
                     m5_engine_free(eng);
                     return nullptr;
@@ -4209,11 +4229,26 @@ void m5_engine_free(M5Engine* eng) {
             }
         }
     }
+    /* P0-08: Leave all tracked VMM slabs to vmm_weight_ctx's guarded release_all()
+     * (which checks cudaDeviceSynchronize() before unmapping). For raw cudaMalloc buffers,
+     * verify per-device synchronization before calling cudaFree. */
+    std::unordered_map<int, bool> dev_sync_ok;
     for (const M5Engine::GpuAlloc& a : eng->gpu_allocs) {
-        if (!a.ptr) continue;
-        eng->free_raw_gpu_on_device(a.dev, a.ptr, a.is_vmm);
+        if (!a.ptr || a.is_vmm) continue;
+        auto it = dev_sync_ok.find(a.dev);
+        bool ok = false;
+        if (it != dev_sync_ok.end()) {
+            ok = it->second;
+        } else {
+            ok = (cudaSetDevice(a.dev) == cudaSuccess) && (cudaDeviceSynchronize() == cudaSuccess);
+            dev_sync_ok.emplace(a.dev, ok);
+        }
+        if (ok) {
+            (void)cudaSetDevice(a.dev);
+            (void)cudaFree(a.ptr);
+        }
     }
-    cudaSetDevice(0);
+    (void)cudaSetDevice(0);
     eng->gpu_allocs.clear();
     if (eng->vmm_weight_ctx) {
         delete static_cast<sparkles::VmmPageKindAllocator*>(eng->vmm_weight_ctx);

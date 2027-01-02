@@ -437,9 +437,10 @@ inline void VmmPageKindAllocator::release_all() {
                 }
             }
             quarantined_slabs_.swap(still_quarantined);
-            if (probe_va_ != 0) {
-                (void)destroy_probe_resources();
-            }
+        }
+        if (probe_va_ != 0 || anchor_handle_ != 0 || d_probe_sink_ != nullptr ||
+            !probe_events_.empty() || !pool_[0].empty() || !pool_[1].empty()) {
+            (void)destroy_probe_resources();
         }
     }
     if (switched) (void)cudaSetDevice(prev_dev);
