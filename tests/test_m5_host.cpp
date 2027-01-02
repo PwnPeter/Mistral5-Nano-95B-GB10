@@ -6059,7 +6059,12 @@ int test_m5_w18_b3_mtp_deferred_prime() {
 int test_m5_w18_b1_affq4_mse_block64() {
     using namespace sparkles::screen_bound;
     std::mt19937 rng(20270102u);
-    std::normal_distribution<float> norm(0.0f, 0.04f);
+    /* Portable deterministic Box-Muller Gaussian (identical across libstdc++ and libc++). */
+    auto norm = [](std::mt19937& g) -> float {
+        const double u1 = ((double)(g() - g.min()) + 0.5) / ((double)(g.max() - g.min()) + 1.0);
+        const double u2 = ((double)(g() - g.min()) + 0.5) / ((double)(g.max() - g.min()) + 1.0);
+        return (float)(0.04 * std::sqrt(-2.0 * std::log(u1)) * std::cos(6.28318530717958647692 * u2));
+    };
 
     /* Helper: exact IEEE-754 FP16 4-term depth-4 FMA chain simulator matching k_q4_screen_gemv_t1's
      * EXACT stride-4 dot_q4_u32_pair lane layout (4 groups of 16, each with 4 stride-4 HFMA2 lanes!). */

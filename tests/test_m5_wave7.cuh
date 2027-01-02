@@ -673,7 +673,7 @@ static int check_wave8_dense_linear8_mqa(bool bench) {
     uint64_t seed = 0x517cc1b727220a95ULL;
     std::vector<uint16_t> h_q(B * H * D);
     std::vector<uint8_t> h_kv(NP * PT * D);
-    std::vector<float> h_sc(NP * PT);
+    std::vector<float> h_sc(NP * PT * (D / 32u));
     for (auto& v : h_q) v = w7_f2bf(w7_randf(seed, 0.8f));
     for (auto& v : h_kv) v = static_cast<uint8_t>((w7_rng(seed) & 0x3Fu) | ((w7_rng(seed) & 1u) << 7));
     for (auto& v : h_sc) v = 0.05f + 0.01f * float(w7_rng(seed) & 7u);

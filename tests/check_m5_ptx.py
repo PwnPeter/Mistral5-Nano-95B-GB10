@@ -150,7 +150,8 @@ def validate_pdl_ops(family, binary, name, ops):
     after_last = ops[last_wait + 1:]
     if family == "core":
         require(sum(".256" in op for op in before) == 2, "expected two early weight loads before ACQBULK")
-        require(not any(".128" in op for op in before) and after[:1] == ["LDG.E.128"],
+        require(not any(".128" in op for op in before) and bool(after)
+                and after[0].startswith("LDG.E") and ".128" in after[0] and ".CONSTANT" not in after[0],
                 "activation vector is missing or precedes the wait")
         require(not any(".128" in op and ".CONSTANT" in op for op in after),
                 "core activation loads after ACQBULK must not use LDG.E.128.CONSTANT")
@@ -183,12 +184,14 @@ def validate_pdl_ops(family, binary, name, ops):
                 any(op.startswith("LDGSTS.") for op in after),
                 "activation LDGSTS preceded ACQBULK or is missing")
     elif family == "sdsa_decode":
-        require(not any(".128" in op and ".CONSTANT" in op for op in ops),
-                "SDSA decode idx_k_pool load must not use LDG.E.128.CONSTANT")
-        require(not any(op.startswith("LDG.E") and ".128" in op for op in ops[:last_wait]),
-                "SDSA decode dynamic 128-bit activation load must not precede ACQBULK")
+        # Independent idx_q prologue may load before last_wait (overlapped with KV write).
+        # Producer-written idx_k_pool and idx_k_scale_pool must load coherently strictly after last_wait.
+        require(not any(".128" in op and ".CONSTANT" in op for op in after_last),
+                "SDSA decode idx_k_pool load after ACQBULK must not use LDG.E.128.CONSTANT")
         require(any(op.startswith("LDG.E") and ".128" in op and ".CONSTANT" not in op for op in after_last),
                 "SDSA decode missing coherent LDG.E.128 load of idx_k_pool after ACQBULK")
+        require(any(op in ("LDG.E", "LDG.E.STRONG.SM") for op in after_last),
+                "SDSA decode missing coherent LDG.E load of idx_k_scale_pool after ACQBULK")
     elif family == "sdsa_verify_qmma":
         require(not any(".256" in op and ".CONSTANT" in op for op in ops),
                 "SDSA verify idx_k_pool load must not use LDG.E.256.CONSTANT")
@@ -213,7 +216,8 @@ def validate_pdl_ops(family, binary, name, ops):
         require(any(op.startswith("LDG.E") and ".128" in op and ".CONSTANT" not in op for op in after_last),
                 "GDP finish missing coherent LDG.E.128 load of d_Z after ACQBULK")
     else:
-        require(not before and after[:2] == ["LDG.E", "LDG.E"], "unexpected router loads")
+        require(not before and len(after) >= 2 and all(op in ("LDG.E", "LDG.E.STRONG.SM") for op in after[:2]),
+                "unexpected router loads")
 
 
 def check_pdl_rules_self_test():
@@ -225,18 +229,22 @@ def check_pdl_rules_self_test():
         raise SystemExit(f"FAIL check_pdl self-test accepted invalid {family} ops: {ops}")
 
     # Positive cases
-    validate_pdl_ops("core_r1", "s.o", "f", ["LDG.E.256", "ACQBULK", "LDG.E.128", "PREEXIT"])
-    validate_pdl_ops("sdsa_decode", "s.o", "f", ["ACQBULK", "LDG.E.128", "PREEXIT"])
+    validate_pdl_ops("core", "s.o", "f", ["LDG.E.256", "LDG.E.256", "ACQBULK", "LDG.E.128.STRONG.SM", "PREEXIT"])
+    validate_pdl_ops("core_r1", "s.o", "f", ["LDG.E.256", "ACQBULK", "LDG.E.128.STRONG.SM", "PREEXIT"])
+    validate_pdl_ops("moe", "s.o", "f", ["ACQBULK", "LDG.E.STRONG.SM", "LDG.E.STRONG.SM", "PREEXIT"])
+    validate_pdl_ops("sdsa_decode", "s.o", "f", ["LDG.E.128.CONSTANT", "ACQBULK", "LDG.E.NA.128", "LDG.E.STRONG.SM", "PREEXIT"])
     validate_pdl_ops("sdsa_verify_qmma", "s.o", "f", ["ACQBULK", "LDG.E.256", "PREEXIT"])
-    validate_pdl_ops("moe_acc_rmsnorm", "s.o", "f", ["ACQBULK", "LDG.E", "PREEXIT", "LDG.E.CONSTANT", "STG.E"])
+    validate_pdl_ops("moe_acc_rmsnorm", "s.o", "f", ["ACQBULK", "LDG.E.STRONG.SM", "PREEXIT", "LDG.E.CONSTANT", "STG.E"])
     validate_pdl_ops("gdp_finish", "s.o", "f", ["LDG.E.64.CONSTANT", "ACQBULK", "LDG.E.64", "LDG.E.128", "PREEXIT"])
     validate_pdl_ops("prefill_quant", "s.o", "f", ["LDG.E.256", "STG.E.128", "ACQBULK", "PREEXIT"])
 
     # Negative counterexamples (hoisted .CONSTANT, pre-wait dynamic loads, missing d_ssq_last, reversed barriers)
+    expect_reject("core", ["LDG.E.256", "LDG.E.256", "ACQBULK", "LDG.E.128.CONSTANT", "PREEXIT"])
     expect_reject("core_r1", ["LDG.E.256", "ACQBULK", "LDG.E.128.CONSTANT", "PREEXIT"])
+    expect_reject("moe", ["ACQBULK", "LDG.E.CONSTANT", "LDG.E.STRONG.SM", "PREEXIT"])
     expect_reject("sdsa_decode", ["LDG.E.128.CONSTANT", "ACQBULK"])
-    expect_reject("sdsa_decode", ["ACQBULK", "LDG.E.128.CONSTANT"])
-    expect_reject("sdsa_decode", ["LDG.E.128", "ACQBULK", "LDG.E.128"])
+    expect_reject("sdsa_decode", ["ACQBULK", "LDG.E.128.CONSTANT", "LDG.E.STRONG.SM"])
+    expect_reject("sdsa_decode", ["ACQBULK", "LDG.E.NA.128"])
     expect_reject("sdsa_verify_qmma", ["LDG.E.256.CONSTANT", "ACQBULK"])
     expect_reject("sdsa_verify_qmma", ["ACQBULK", "LDG.E.256.CONSTANT"])
     expect_reject("sdsa_verify_qmma", ["LDG.E.256", "ACQBULK", "LDG.E.256"])
@@ -247,7 +255,7 @@ def check_pdl_rules_self_test():
     expect_reject("gdp_finish", ["ACQBULK", "LDG.E.128"])
     expect_reject("prefill_quant", ["LDG.E.256", "PREEXIT", "ACQBULK"])
     expect_reject("prefill_quant", ["LDG.E.256.CONSTANT", "ACQBULK", "PREEXIT"])
-    print("PASS PDL SASS validator self-tests (6 positive + 14 negative cases)")
+    print("PASS PDL SASS validator self-tests (8 positive + 16 negative cases)")
 
 
 def check_pdl(directory, cuobjdump):
