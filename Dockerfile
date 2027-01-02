@@ -25,6 +25,7 @@ ARG BUILD_JOBS=8
 ARG STRICT_SPILL_GATE=1
 RUN make -j"${BUILD_JOBS}" CUDA_HOME="${CUDA_HOME}" \
         ENABLE_QWEN4=0 ENABLE_INKLING2=0 ENABLE_GLIMMER=0 ENABLE_M5=1 \
+        LDFLAGS="-L${CUDA_HOME}/lib64 -Xlinker -rpath,${CUDA_HOME}/lib64 -lcublasLt -lcublas -lpthread" \
         build/sparkles_server build/m5_engine build/sparkles && \
     python3 tests/check_m5_ptx.py && \
     if [ "${STRICT_SPILL_GATE}" = "1" ]; then \
@@ -39,7 +40,7 @@ FROM ${RUNTIME_IMAGE} AS runtime
 
 ENV NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility \
-    LD_LIBRARY_PATH=/usr/local/cuda/compat:/usr/local/cuda/lib64 \
+    LD_LIBRARY_PATH=/usr/local/cuda/lib64 \
     XDG_RUNTIME_DIR=/tmp \
     TMPDIR=/tmp
 

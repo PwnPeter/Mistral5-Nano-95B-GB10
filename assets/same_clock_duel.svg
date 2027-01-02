@@ -26,16 +26,16 @@
       <text x="166" y="242" fill="#8b949e">SmallTide v0.4.4 BF16</text>
     </g>
 
-    <!-- 6811/7000*154=149.8, 3171/7000*154=69.8, 5508/7000*154=121.2, 2848/7000*154=62.7 -->
-    <rect x="176" y="124" width="149.8" height="20" rx="4" fill="#3fb950"/>
+    <!-- 6788/7000*154=149.3, 3171/7000*154=69.8, 5449/7000*154=119.9, 2848/7000*154=62.7 -->
+    <rect x="176" y="124" width="149.3" height="20" rx="4" fill="#3fb950"/>
     <rect x="176" y="154" width="69.8" height="20" rx="4" fill="#6e7681"/>
-    <rect x="176" y="198" width="121.2" height="20" rx="4" fill="#58a6ff"/>
+    <rect x="176" y="198" width="119.9" height="20" rx="4" fill="#58a6ff"/>
     <rect x="176" y="228" width="62.7" height="20" rx="4" fill="#6e7681"/>
 
     <g font-size="12" font-weight="500">
-      <text x="334" y="138" fill="#f0f6fc"><tspan font-weight="700">6,811</tspan><tspan dx="6" fill="#3fb950">2.15&#215;</tspan></text>
+      <text x="333.3" y="138" fill="#f0f6fc"><tspan font-weight="700">6,788</tspan><tspan dx="6" fill="#3fb950">2.14&#215;</tspan></text>
       <text x="254" y="168" fill="#8b949e">3,171</text>
-      <text x="305" y="212" fill="#f0f6fc"><tspan font-weight="700">5,508</tspan><tspan dx="6" fill="#58a6ff">1.93&#215;</tspan></text>
+      <text x="303.9" y="212" fill="#f0f6fc"><tspan font-weight="700">5,449</tspan><tspan dx="6" fill="#58a6ff">1.91&#215;</tspan></text>
       <text x="247" y="242" fill="#8b949e">2,848</text>
     </g>
 
@@ -57,16 +57,16 @@
       <text x="594" y="242" fill="#8b949e">SmallTide v0.4.4 BF16</text>
     </g>
 
-    <!-- 254.2/280*154=139.8, 213.1/280*154=117.2, 216.4/280*154=119.0, 180.2/280*154=99.1 -->
-    <rect x="604" y="124" width="139.8" height="20" rx="4" fill="#3fb950"/>
+    <!-- 251.4/280*154=138.3, 213.1/280*154=117.2, 217.4/280*154=119.6, 180.2/280*154=99.1 -->
+    <rect x="604" y="124" width="138.3" height="20" rx="4" fill="#3fb950"/>
     <rect x="604" y="154" width="117.2" height="20" rx="4" fill="#6e7681"/>
-    <rect x="604" y="198" width="119.0" height="20" rx="4" fill="#58a6ff"/>
+    <rect x="604" y="198" width="119.6" height="20" rx="4" fill="#58a6ff"/>
     <rect x="604" y="228" width="99.1" height="20" rx="4" fill="#6e7681"/>
 
     <g font-size="12" font-weight="500">
-      <text x="752" y="138" fill="#f0f6fc"><tspan font-weight="700">254.2</tspan><tspan dx="6" fill="#3fb950">+19.3%</tspan></text>
+      <text x="750.3" y="138" fill="#f0f6fc"><tspan font-weight="700">251.4</tspan><tspan dx="6" fill="#3fb950">+18.0%</tspan></text>
       <text x="729" y="168" fill="#8b949e">213.1</text>
-      <text x="731" y="212" fill="#f0f6fc"><tspan font-weight="700">216.4</tspan><tspan dx="6" fill="#58a6ff">+20.1%</tspan></text>
+      <text x="731.6" y="212" fill="#f0f6fc"><tspan font-weight="700">217.4</tspan><tspan dx="6" fill="#58a6ff">+20.6%</tspan></text>
       <text x="711" y="242" fill="#8b949e">180.2</text>
     </g>
 
@@ -76,6 +76,6 @@
       <text x="758" y="276">280</text>
     </g>
 
-    <text x="28" y="300" font-size="11" fill="#6e7681">Pixtral Vision: 0.56 s vs 1.27 s (FP8, 2.27&#215;) &#183; 0.57 s vs 1.36 s (BF16, 2.39&#215;) &#183; Hybrid MTP &#8596; DFlash-2 / Rename-Aware CopySuffix</text>
+    <text x="28" y="300" font-size="11" fill="#6e7681">Pixtral Vision: 0.56 s vs 1.27 s (FP8, 2.28&#215;) &#183; 0.57 s vs 1.36 s (BF16, 2.37&#215;) &#183; Hybrid MTP &#8596; DFlash-2 / 0-ULP JSON Spec</text>
   </g>
 </svg>

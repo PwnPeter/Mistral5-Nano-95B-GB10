@@ -1,24 +1,32 @@
 Mistral 5 Nano 95B on NVIDIA DGX Spark GB10 (SM 12.1a) — 100% Native Weights
-Copyright (c) 2026 PwnPeter
+Copyright (c) 2026-2027 PwnPeter
 Copyright (c) 2026 Sparkles Contributors
 
 All custom SM 12.1a CUDA kernel optimizations for Mistral 5 Nano 95B —
-including branchless CUDA 13.0 scoped L2::evict_first / L2::evict_normal
+including coherent ld.global.ca Programmatic Dependent Launch (PDL) consumer
+hardening across 12 SM 12.1a kernel families with live SASS validation,
+2 MiB LPDDR5X physical page-kind sorted CUDA VMM weight allocation (0 MiB
+steady-state overhead), zero-stall deferred batched MTP KV priming inside
+DFlash-2 and CopySuffix verification, Stage-1 MSE block-64 AffQ4 Cauchy-Schwarz
+screening with sound Higham FP16-FMA bounds, multi-slot 0-ULP JSON/grammar
+speculative decoding (solo and concurrent B=2..8), completion-aligned prefill
+scheduling with 18,432-token prefill quantum, whole-float tool-replay JSON
+canonicalization, branchless CUDA 13.0 scoped L2::evict_first / L2::evict_normal
 cache hints across dense, MoE, GDP, attention, prefill, and MTP kernels,
 single-pass BF16 TMA/HMMA eager dispatch, lossless 12-bit pico12 v2
-multi-threshold Lloyd 2-palette packing and early ld_hi hoisting,
-zero-redundant-quant prepacked TMA MXFP8 prefill with NO_TAPS graphed
-variants and inline tap readout, guarded early 256-bit MXFP8 verification
-tiles with batched HMMA latent projections and grouped QKV launches,
-CUB-ordered MXFP4 expert routes, sparse page lookahead and shared-buffer
-8-row sparse attention with Q/KV L2 pinning, unified joint DMTP head with
-live counterfactual ms-cost gating and full-262K Tekken v15 DFlash-2
+multi-threshold Lloyd 2-palette packing (restored NR=4 up to T<=32) and early
+ld_hi hoisting, zero-redundant-quant prepacked TMA MXFP8 prefill with NO_TAPS
+graphed variants and inline tap readout, guarded early 256-bit MXFP8
+verification tiles with batched HMMA latent projections and grouped QKV
+launches, CUB-ordered MXFP4 expert routes, sparse page lookahead and
+shared-buffer 8-row sparse attention with Q/KV L2 pinning, unified joint DMTP
+head with live counterfactual ms-cost gating and full-262K Tekken v15 DFlash-2
 striped split-K projections, zero-latency hybrid MTP <-> DFlash-2 arbiter
 with 64-row deferred KV staging, partial-prefix per-slot copy_shared with
 single packed H2D DMA and BatchYield adaptive batch depth, cached Pixtral
 cuBLASLt plans with startup warmup, Docker/Podman container packaging,
 direct-I/O parallel safetensors staging, benchmarks, visual assets, and
-documentation in this repository — are Copyright (c) 2026 PwnPeter.
+documentation in this repository — are Copyright (c) 2026-2027 PwnPeter.
 
 Any redistribution, fork, or derivative work MUST preserve the MIT LICENSE
 and this NOTICE file crediting both PwnPeter and the upstream Sparkles
