@@ -1192,8 +1192,9 @@ inline bool validate_weights(const sparkles::m5::M5SafetensorsReader& r, std::st
  * MTP/DMTP/C>=2-batch draft or KV snapshot, keeping mtp_slot_pos and contiguous (token, hidden)
  * pairing 100% synchronized across C=1 DF2 <-> MTP and C=1 DF2 -> C>=2 transitions.
  * Target output remains strictly 0-ULP bit-exact vs AR (MTP KV is draft-only, verified
- * losslessly by the target trunk); batched flushing intentionally uses higher-T GEMM tiles
- * just like prefill vs AR MTP ingestion, and is bypassed under strict m5_causal_decode mode. */
+ * losslessly by the target trunk under M5CausalScope); like prefill (T=512+) vs AR (T=1)
+ * MTP ingestion, batched flushing (M<=64) intentionally uses higher-T GEMM tiles for DRAM
+ * efficiency. Set SPARKLES_M5_MTP_DEFER_PRIME=0 to force per-cycle eager priming. */
 enum class MtpPrimeAction : uint8_t {
     NOOP = 0,
     APPEND,

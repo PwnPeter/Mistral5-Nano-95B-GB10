@@ -9566,14 +9566,14 @@ bool mtp_flush_pending_prime(M5Engine* eng, M5MtpModule* mtp, cudaStream_t st,
 }
 
 /* Stage accepted verify_df2 rows into the 64-row deferred prime buffer when enabled,
- * falling back transparently to eager mtp_project_and_write_kv_batch otherwise (or under
- * strict m5_causal_decode mode to preserve exact per-step draft projection tiling). */
+ * falling back transparently to eager mtp_project_and_write_kv_batch when disabled via
+ * SPARKLES_M5_MTP_DEFER_PRIME=0 (MTP KV is draft-only; target trunk remains 0-ULP vs AR). */
 bool mtp_defer_or_project_kv(M5Engine* eng, M5MtpModule* mtp,
                              uint32_t sess, uint32_t lane, uint32_t rel0, uint32_t m_cnt,
                              const int32_t* d_toks, const __nv_bfloat16* d_prev_h,
                              const __nv_bfloat16* d_h_src, cudaStream_t st) {
     if (m_cnt == 0u) return true;
-    if (!m5_df::mtp_defer_prime_enabled() || m5_causal_decode || !mtp->d_prime_toks || !mtp->d_prime_h) {
+    if (!m5_df::mtp_defer_prime_enabled() || !mtp->d_prime_toks || !mtp->d_prime_h) {
         if (!mtp_flush_pending_prime(eng, mtp, st, sess)) return false;
         mtp_project_and_write_kv_batch(
             eng, mtp, m_cnt, d_toks, 0u, d_prev_h, d_h_src, nullptr,
@@ -15768,6 +15768,12 @@ bool m5_mtp_restore_slot_state(M5MtpModule* mtp, uint32_t sess,
     mtp->batch_c3_den[sess]     = 2.0f;
     mtp_release_slot_lane(mtp, sess);
     return true;
+}
+
+void m5_mtp_release_kv_history_manifest(const M5MtpModule* mtp,
+                                        const void* kv_bytes, size_t kv_nbytes) {
+    if (!mtp || !kv_bytes || kv_nbytes == 0u) return;
+    mtp_cow_release_manifest_if_owned(mtp, kv_bytes, kv_nbytes);
 }
 
 bool m5_mtp_save_slot_kv_history(const M5MtpModule* mtp, uint32_t sess,

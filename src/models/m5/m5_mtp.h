@@ -64,6 +64,8 @@ bool         m5_mtp_restore_slot_state(M5MtpModule* mtp, uint32_t sess,
 bool         m5_mtp_save_slot_kv_history(const M5MtpModule* mtp, uint32_t sess,
                                          uint32_t& out_kv_start, uint32_t& out_kv_end,
                                          std::vector<uint8_t>& out_kv_bytes);
+void         m5_mtp_release_kv_history_manifest(const M5MtpModule* mtp,
+                                                const void* kv_bytes, size_t kv_nbytes);
 bool         m5_mtp_restore_slot_kv_history(M5MtpModule* mtp, uint32_t sess,
                                             uint32_t kv_start, uint32_t kv_end,
                                             const void* kv_bytes, size_t kv_nbytes,

@@ -3463,16 +3463,21 @@ M5Engine* m5_engine_create(const char* model_dir,
         }
     });
     if (ov_cur_dst_w || ov_cur_dst_s) {
-        cudaStreamSynchronize(eng->stream);
-        if (ov_cur_dst_w) {
-            eng->free_raw_gpu_on_device(0, ov_cur_dst_w, ov_cur_dst_w_vmm);
-            ov_cur_dst_w = nullptr;
-            ov_cur_dst_w_vmm = false;
-        }
-        if (ov_cur_dst_s) {
-            eng->free_raw_gpu_on_device(0, ov_cur_dst_s, ov_cur_dst_s_vmm);
-            ov_cur_dst_s = nullptr;
-            ov_cur_dst_s_vmm = false;
+        if (cudaStreamSynchronize(eng->stream) == cudaSuccess) {
+            if (ov_cur_dst_w) {
+                eng->free_raw_gpu_on_device(0, ov_cur_dst_w, ov_cur_dst_w_vmm);
+                ov_cur_dst_w = nullptr;
+                ov_cur_dst_w_vmm = false;
+            }
+            if (ov_cur_dst_s) {
+                eng->free_raw_gpu_on_device(0, ov_cur_dst_s, ov_cur_dst_s_vmm);
+                ov_cur_dst_s = nullptr;
+                ov_cur_dst_s_vmm = false;
+            }
+        } else {
+            /* P0-08: Never free/unmap buffers after failed stream synchronization;
+             * abort load so teardown drains safely. */
+            copy_ok = false;
         }
     }
     if (!copy_ok) {
@@ -3577,7 +3582,13 @@ M5Engine* m5_engine_create(const char* model_dir,
                     cur_dst_w         = src_w;
                     cur_dst_s         = src_s;
                 }
-                cudaStreamSynchronize(tr_stream);
+                if (cudaStreamSynchronize(tr_stream) != cudaSuccess) {
+                    std::fprintf(stderr, "[m5_engine] FC2 transpose sync failed (cuda=%s)\n",
+                                 cudaGetErrorString(cudaGetLastError()));
+                    if (k.dev != 0) cudaSetDevice(0);
+                    m5_engine_free(eng);
+                    return nullptr;
+                }
                 /* Replace the last layer's original (now unused) pointer pair in gpu_allocs transactionally. */
                 bool old_w_vmm = false, old_s_vmm = false;
                 if (swap_alloc_pair(cur_dst_w, tmp_w_orig, tmp_w_vmm, old_w_vmm,
@@ -3600,6 +3611,7 @@ M5Engine* m5_engine_create(const char* model_dir,
                 const size_t cs_bytes = (size_t)chunk_e * (size_t)k.d_lat * (size_t)(k.h_exp >> 5);
                 uint8_t* cw = nullptr;
                 uint8_t* cs = nullptr;
+                bool chunk_sync_ok = true;
                 if (cudaMalloc(&cw, cw_bytes) == cudaSuccess && cudaMalloc(&cs, cs_bytes) == cudaSuccess) {
                     const size_t exp_w_b = (size_t)k.d_lat * (size_t)(k.h_exp >> 1);
                     const size_t exp_s_b = (size_t)k.d_lat * (size_t)(k.h_exp >> 5);
@@ -3618,10 +3630,18 @@ M5Engine* m5_engine_create(const char* model_dir,
                         }
                         ex.down_col_major = true;
                     }
-                    cudaStreamSynchronize(tr_stream);
+                    chunk_sync_ok = (cudaStreamSynchronize(tr_stream) == cudaSuccess);
                 }
-                if (cw) cudaFree(cw);
-                if (cs) cudaFree(cs);
+                if (chunk_sync_ok) {
+                    if (cw) cudaFree(cw);
+                    if (cs) cudaFree(cs);
+                } else {
+                    std::fprintf(stderr, "[m5_engine] FC2 chunked transpose sync failed (cuda=%s)\n",
+                                 cudaGetErrorString(cudaGetLastError()));
+                    if (k.dev != 0) cudaSetDevice(0);
+                    m5_engine_free(eng);
+                    return nullptr;
+                }
             }
 
             if (peer_stream) cudaStreamDestroy(peer_stream);
@@ -4388,11 +4408,15 @@ void m5_engine_free_snapshot(M5StateSnapshot* snap) {
     if (!snap) return;
     M5Engine* eng = snap->owner_eng;
     if (eng) {
+        if (eng->mtp && !snap->mtp_kv_bytes.empty()) {
+            m5_mtp_release_kv_history_manifest(eng->mtp, snap->mtp_kv_bytes.data(), snap->mtp_kv_bytes.size());
+        }
         eng->clear_snap_links_for(snap);
         auto it = std::find(eng->live_snapshots.begin(), eng->live_snapshots.end(), snap);
         if (it != eng->live_snapshots.end()) eng->live_snapshots.erase(it);
         snap->owner_eng = nullptr;
     }
+    snap->mtp_kv_bytes.clear();
     free_step1_replay_buffers(eng, snap->step1);
     if (snap->d_gdp_bytes) {
         if (eng) eng->prefix_pool_free(snap->d_gdp_bytes, snap->from_mem_pool);
@@ -4426,12 +4450,16 @@ bool m5_engine_save_snapshot(M5Engine* eng, uint32_t sess, M5StateSnapshot* snap
             eng->mtp, sess, snap->mtp_kv_start, snap->mtp_kv_end, snap->mtp_kv_bytes);
         const bool gpu_ok = (cudaStreamSynchronize(eng->stream) == cudaSuccess);
         if (!st_ok || !kv_ok || !gpu_ok) {
+            m5_mtp_release_kv_history_manifest(eng->mtp, snap->mtp_kv_bytes.data(), snap->mtp_kv_bytes.size());
             snap->mtp_kv_start = UINT32_MAX;
             snap->mtp_kv_end   = 0u;
             snap->mtp_kv_bytes.clear();
             return false;
         }
     } else {
+        if (eng->mtp && !snap->mtp_kv_bytes.empty()) {
+            m5_mtp_release_kv_history_manifest(eng->mtp, snap->mtp_kv_bytes.data(), snap->mtp_kv_bytes.size());
+        }
         snap->mtp_kv_start = UINT32_MAX;
         snap->mtp_kv_end   = 0u;
         snap->mtp_kv_bytes.clear();

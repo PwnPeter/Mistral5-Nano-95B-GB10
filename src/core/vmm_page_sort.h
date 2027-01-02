@@ -396,15 +396,53 @@ inline void VmmPageKindAllocator::flush_pool() {
 }
 
 inline void VmmPageKindAllocator::release_all() {
-    (void)destroy_probe_resources();
-    for (auto it = live_slabs_.begin(); it != live_slabs_.end(); ) {
-        if (release_mapped_slab(it->second)) {
-            it = live_slabs_.erase(it);
+    int prev_dev = device_;
+    bool switched = false;
+    bool dev_ctx_ok = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    if (dev_ctx_ok && prev_dev != device_) {
+        if (cudaSetDevice(device_) == cudaSuccess) {
+            switched = true;
         } else {
+            dev_ctx_ok = false;
+        }
+    }
+
+    const bool probe_ok    = dev_ctx_ok && destroy_probe_resources();
+    const bool dev_sync_ok = dev_ctx_ok && (cudaDeviceSynchronize() == cudaSuccess);
+    (void)probe_ok;
+
+    if (!dev_sync_ok) {
+        /* P0-08: Never unmap live weight slabs after a failed synchronization;
+         * preserve ownership in quarantined_slabs_ instead of risking GPU use-after-unmap. */
+        for (auto it = live_slabs_.begin(); it != live_slabs_.end(); ) {
             quarantined_slabs_.push_back(std::move(it->second));
             it = live_slabs_.erase(it);
         }
+    } else {
+        for (auto it = live_slabs_.begin(); it != live_slabs_.end(); ) {
+            if (release_mapped_slab(it->second)) {
+                it = live_slabs_.erase(it);
+            } else {
+                quarantined_slabs_.push_back(std::move(it->second));
+                it = live_slabs_.erase(it);
+            }
+        }
+        /* Reclamation retry pass for any previously quarantined slabs/handles. */
+        if (!quarantined_slabs_.empty()) {
+            std::vector<MappedSlab> still_quarantined;
+            still_quarantined.reserve(quarantined_slabs_.size());
+            for (MappedSlab& q : quarantined_slabs_) {
+                if (!release_mapped_slab(q)) {
+                    still_quarantined.push_back(std::move(q));
+                }
+            }
+            quarantined_slabs_.swap(still_quarantined);
+            if (probe_va_ != 0) {
+                (void)destroy_probe_resources();
+            }
+        }
     }
+    if (switched) (void)cudaSetDevice(prev_dev);
     active_  = false;
     flushed_ = true;
 }
@@ -766,6 +804,15 @@ inline bool VmmPageKindAllocator::alloc_sorted(size_t bytes, void*& out_ptr) {
     }
 
     void* ptr = reinterpret_cast<void*>(va);
+    if (live_slabs_.find(ptr) != live_slabs_.end()) {
+        /* Defensive: never overwrite or drop ownership if a duplicate VA key exists. */
+        if (!release_mapped_slab(slab)) {
+            quarantined_slabs_.push_back(std::move(slab));
+        }
+        active_ = false;
+        ++stats_.fallback_slabs;
+        return false;
+    }
     live_slabs_.emplace(ptr, std::move(slab));
     ++stats_.mapped_slabs;
     stats_.mapped_bytes += aligned;
@@ -778,7 +825,13 @@ inline bool VmmPageKindAllocator::release_ptr(void* ptr) {
     auto it = live_slabs_.find(ptr);
     if (it == live_slabs_.end()) return false;
     if (!release_mapped_slab(it->second)) {
-        /* P0-08: Retain ownership in live_slabs_ if teardown failed. */
+        /* P0-08: If VA was already unmapped & freed (only cuMemRelease failed), move out of
+         * live_slabs_ into quarantined_slabs_ so future cuMemAddressReserve VA reuse never
+         * collides with a stale map entry. Otherwise retain live_slabs_ ownership. */
+        if (it->second.va == 0) {
+            quarantined_slabs_.push_back(std::move(it->second));
+            live_slabs_.erase(it);
+        }
         return false;
     }
     live_slabs_.erase(it);
