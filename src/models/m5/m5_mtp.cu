@@ -228,6 +228,11 @@ struct M5MtpModule {
     float*         d_draft_logits = nullptr; /* [V] */
     int32_t*          d_tok_scalar    = nullptr; /* [1] */
     int32_t*          d_draft_seq     = nullptr; /* [M5_SUFFIX_BIGJUMP_MAX_K] anchor, proposals and any causal padding */
+    /* Clean-room B3: Deferred batched MTP KV priming buffer (64 rows x 6 KiB = 384 KiB). */
+    M5Engine*             owner_eng    = nullptr;
+    m5_df::M5MtpPrimeState prime_state{};
+    int32_t*              d_prime_toks = nullptr; /* [64] */
+    __nv_bfloat16*        d_prime_h    = nullptr; /* [64, H] */
     M5SamplingParams* d_greedy_sp     = nullptr; /* [8] pre-initialized greedy params for draft & verify */
     M5SamplingParams* d_stoch_sp      = nullptr; /* [1] */
     M5SamplingParams* d_draft_sps     = nullptr; /* [8] per-depth sampling params for zero-sync draft loop */
@@ -9215,6 +9220,7 @@ size_t mtp_vmm_chunk_for_bytes(size_t bytes) {
 
 void mtp_release_slot_lane(M5MtpModule* mtp, uint32_t sess) {
     if (!mtp || sess >= mtp->slot_to_lane.size()) return;
+    mtp->prime_state.on_invalidate(sess);
     const int32_t lane = mtp->slot_to_lane[sess];
     if (lane >= 0 && (size_t)lane < mtp->lane_in_use.size()) {
         mtp->lane_in_use[(size_t)lane] = 0u;
@@ -9504,6 +9510,100 @@ void mtp_project_and_write_kv_batch(
 
         t0 += cur;
     }
+}
+
+/* Flush any deferred MTP KV priming rows (from verify_df2) into the target lane in one
+ * batched projection. O(1) no-op when prime_state.count == 0. */
+bool mtp_flush_pending_prime(M5Engine* eng, M5MtpModule* mtp, cudaStream_t st,
+                             uint32_t only_slot = UINT32_MAX) {
+    if (!mtp || mtp->prime_state.count == 0u) return true;
+    if (only_slot != UINT32_MAX && mtp->prime_state.slot != only_slot) return true;
+    if (!eng || !mtp->ready || !mtp->d_prime_toks || !mtp->d_prime_h) {
+        mtp->prime_state.clear();
+        return false;
+    }
+    const uint32_t p_slot = mtp->prime_state.slot;
+    const uint32_t p_lane = mtp->prime_state.lane;
+    const uint32_t p_rel  = mtp->prime_state.base_rel;
+    const uint32_t p_cnt  = mtp->prime_state.count;
+    mtp->prime_state.clear();
+    ++mtp->prime_state.deferred_flushes;
+
+    if (p_slot >= mtp->max_batch || mtp->slot_to_lane[p_slot] != (int32_t)p_lane ||
+        p_rel + p_cnt > mtp->max_ctx) {
+        return true;
+    }
+    if (!mtp_ensure_lane_mapped(mtp, p_lane, p_rel + p_cnt, st)) {
+        mtp->slot_kv_start[p_slot] = UINT32_MAX;
+        mtp->slot_kv_end[p_slot]   = 0u;
+        mtp_release_slot_lane(mtp, p_slot);
+        return false;
+    }
+    mtp_project_and_write_kv_batch(
+        eng, mtp, p_cnt,
+        mtp->d_prime_toks, 0u,
+        nullptr, mtp->d_prime_h, nullptr,
+        nullptr, nullptr,
+        p_lane, p_rel, st);
+    return true;
+}
+
+/* Stage accepted verify_df2 rows into the 64-row deferred prime buffer when enabled,
+ * falling back transparently to eager mtp_project_and_write_kv_batch otherwise. */
+bool mtp_defer_or_project_kv(M5Engine* eng, M5MtpModule* mtp,
+                             uint32_t sess, uint32_t lane, uint32_t rel0, uint32_t m_cnt,
+                             const int32_t* d_toks, const __nv_bfloat16* d_prev_h,
+                             const __nv_bfloat16* d_h_src, cudaStream_t st) {
+    if (m_cnt == 0u) return true;
+    if (!m5_df::mtp_defer_prime_enabled() || !mtp->d_prime_toks || !mtp->d_prime_h) {
+        if (!mtp_flush_pending_prime(eng, mtp, st, sess)) return false;
+        mtp_project_and_write_kv_batch(
+            eng, mtp, m_cnt, d_toks, 0u, d_prev_h, d_h_src, nullptr,
+            nullptr, nullptr, lane, rel0, st);
+        return true;
+    }
+    const m5_df::MtpPrimeAction act = mtp->prime_state.plan_append(sess, lane, rel0, m_cnt);
+    if (act == m5_df::MtpPrimeAction::NOOP) return true;
+    if (act == m5_df::MtpPrimeAction::EAGER_DIRECT) {
+        if (!mtp_flush_pending_prime(eng, mtp, st)) return false;
+        mtp_project_and_write_kv_batch(
+            eng, mtp, m_cnt, d_toks, 0u, d_prev_h, d_h_src, nullptr,
+            nullptr, nullptr, lane, rel0, st);
+        return true;
+    }
+    if (act == m5_df::MtpPrimeAction::FLUSH_THEN_APPEND) {
+        if (!mtp_flush_pending_prime(eng, mtp, st)) return false;
+    } else if (act == m5_df::MtpPrimeAction::DROP_AND_APPEND) {
+        mtp->prime_state.clear();
+    }
+
+    const uint32_t H   = mtp->hidden_size;
+    const uint32_t dst = mtp->prime_state.prepare_append_offset(sess, lane, rel0);
+    if (cudaMemcpyAsync(mtp->d_prime_toks + dst, d_toks, (size_t)m_cnt * sizeof(int32_t),
+                        cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+        return false;
+    }
+    if (d_prev_h != nullptr) {
+        if (cudaMemcpyAsync(mtp->d_prime_h + (size_t)dst * H, d_prev_h,
+                            (size_t)H * sizeof(__nv_bfloat16),
+                            cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+            return false;
+        }
+        if (m_cnt > 1u &&
+            cudaMemcpyAsync(mtp->d_prime_h + (size_t)(dst + 1u) * H, d_h_src,
+                            (size_t)(m_cnt - 1u) * H * sizeof(__nv_bfloat16),
+                            cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+            return false;
+        }
+    } else {
+        if (cudaMemcpyAsync(mtp->d_prime_h + (size_t)dst * H, d_h_src,
+                            (size_t)m_cnt * H * sizeof(__nv_bfloat16),
+                            cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+            return false;
+        }
+    }
+    mtp->prime_state.commit_append(m_cnt);
+    return true;
 }
 
 /* ============================================================================
@@ -10665,6 +10765,7 @@ bool run_batch_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
 
     for (uint32_t b = 0u; b < B; ++b) {
         const uint32_t s = slot_ids[b];
+        if (!mtp_flush_pending_prime(eng, mtp, st, s)) return false;
         const uint32_t mtp_bp = pre_pos[b] - 1u;
         draft_mtp_base_pos[b] = mtp_bp;
 
@@ -11868,6 +11969,7 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         const bool joint = want_dmtp && is_greedy && kd <= 7u && m5_df_joint_head(eng);
         bool stoch_sps_uploaded = false;
         if (want_dmtp) {
+            if (!mtp_flush_pending_prime(eng, mtp, st, sess)) return false;
             const uint32_t H_mtp = mtp->hidden_size;
             const uint32_t mtp_base_pos = draft_mtp_base_pos;
             uint32_t eff_kv_start = mtp->slot_kv_start[sess];
@@ -11980,6 +12082,7 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
             if (!draft_on_device_unsynced && cudaStreamSynchronize(st) != cudaSuccess) return false;
         }
     } else if (!used_suffix && allow_mtp) {
+        if (!mtp_flush_pending_prime(eng, mtp, st, sess)) return false;
         const uint32_t H = mtp->hidden_size;
         const uint32_t mtp_base_pos = draft_mtp_base_pos;
 
@@ -12867,7 +12970,10 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
         if (!m5_df_commit(eng, sess, pre_pos + stage_base, primary ? 3u : 0u,
                           accepted_in_len, primary)) return false;
         bool kept_mtp_kv = false;
-        if ((df_hybrid_avail || dmtp_ran) && pre_pos > 0u && stage_base == 0u) {
+        const bool keep_mtp_kv_elig =
+            mtp->ready && (pre_pos > 0u) && (stage_base == 0u) &&
+            (df_hybrid_avail || dmtp_ran || mtp->slot_to_lane[sess] >= 0);
+        if (keep_mtp_kv_elig) {
             if (dmtp_ran) {
                 // Native MTP-1 ALREADY wrote row 0 (h_anchor, cur_tok) into MTP KV at
                 // (draft_lane, draft_base_rel_pos) during the draft pass.
@@ -12909,6 +13015,7 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                     const uint32_t rel0   = draft_mtp_base_pos - s_start;
                     const uint32_t m_cnt  = 1u + n_acc;
                     mtp_cow_truncate_slot(mtp, sess, rel0);
+                    mtp->prime_state.on_truncate(sess, rel0);
                     if (rel0 + m_cnt <= mtp->max_ctx && mtp_ensure_lane_mapped(mtp, s_lane, rel0 + m_cnt, st)) {
                         const __nv_bfloat16* d_h_src = d_v_hidden;
                         if (primary) {
@@ -12919,14 +13026,13 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                                             (size_t)H * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, st);
                             d_h_src = d_v_hidden + (size_t)3u * H;
                         }
-                        mtp_project_and_write_kv_batch(
-                            eng, mtp, m_cnt,
-                            mtp->d_draft_seq + (primary ? 3u : 0u), 0u,
-                            mtp->slot_hidden + (size_t)sess * H, d_h_src, nullptr,
-                            nullptr, nullptr,
-                            s_lane, rel0, st);
-                        mtp->slot_kv_end[sess] = draft_mtp_base_pos + m_cnt;
-                        kept_mtp_kv = true;
+                        if (mtp_defer_or_project_kv(
+                                eng, mtp, sess, s_lane, rel0, m_cnt,
+                                mtp->d_draft_seq + (primary ? 3u : 0u),
+                                mtp->slot_hidden + (size_t)sess * H, d_h_src, st)) {
+                            mtp->slot_kv_end[sess] = draft_mtp_base_pos + m_cnt;
+                            kept_mtp_kv = true;
+                        }
                     }
                 }
             }
@@ -12979,6 +13085,7 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
             const uint32_t rel0   = draft_mtp_base_pos - s_start;
             const uint32_t m_cnt  = 1u + n_acc;
             mtp_cow_truncate_slot(mtp, sess, rel0);
+            mtp->prime_state.on_truncate(sess, rel0);
             if (rel0 + m_cnt <= mtp->max_ctx && mtp_ensure_lane_mapped(mtp, s_lane, rel0 + m_cnt, st)) {
                 if (mtp->h_draft_seq) {
                     mtp->h_draft_seq[0] = cur_tok;
@@ -12992,13 +13099,15 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                     cudaMemcpy(mtp->d_draft_seq, suf_toks, m_cnt * sizeof(int32_t),
                                cudaMemcpyHostToDevice);
                 }
-                mtp_project_and_write_kv_batch(
-                    eng, mtp, m_cnt,
-                    mtp->d_draft_seq, 0u,
-                    mtp->slot_hidden + (size_t)sess * H, d_v_hidden, nullptr,
-                    nullptr, nullptr,
-                    s_lane, rel0, st);
-                mtp->slot_kv_end[sess] = draft_mtp_base_pos + m_cnt;
+                if (mtp_defer_or_project_kv(
+                        eng, mtp, sess, s_lane, rel0, m_cnt,
+                        mtp->d_draft_seq, mtp->slot_hidden + (size_t)sess * H, d_v_hidden, st)) {
+                    mtp->slot_kv_end[sess] = draft_mtp_base_pos + m_cnt;
+                } else {
+                    mtp->slot_kv_start[sess] = UINT32_MAX;
+                    mtp->slot_kv_end[sess]   = 0u;
+                    mtp_release_slot_lane(mtp, sess);
+                }
             } else {
                 mtp->slot_kv_start[sess] = UINT32_MAX;
                 mtp->slot_kv_end[sess]   = 0u;
@@ -14472,6 +14581,10 @@ M5MtpModule* m5_mtp_create_from_engine(M5Engine* eng,
             mtp->free_gpu_if_owned(d_s2);
         }
     }
+    mtp->owner_eng    = eng;
+    mtp->prime_state.clear();
+    mtp->d_prime_toks = mtp->alloc_gpu<int32_t>(m5_df::M5MtpPrimeState::kDefaultCap);
+    mtp->d_prime_h    = mtp->alloc_gpu<__nv_bfloat16>((size_t)m5_df::M5MtpPrimeState::kDefaultCap * H);
     mtp->slot_pos.assign(mtp->max_batch, 0u);
     mtp->slot_kv_start.assign(mtp->max_batch, UINT32_MAX);
     mtp->slot_kv_end.assign(mtp->max_batch, 0u);
@@ -15409,6 +15522,11 @@ bool m5_mtp_save_slot_kv_history(const M5MtpModule* mtp, uint32_t sess,
     out_kv_end   = 0u;
     out_kv_bytes.clear();
     if (!mtp || !mtp->ready || sess >= mtp->max_batch) return false;
+    if (mtp->prime_state.count > 0u && mtp->prime_state.slot == sess) {
+        if (!mtp_flush_pending_prime(mtp->owner_eng, const_cast<M5MtpModule*>(mtp), mtp->stream, sess)) {
+            return false;
+        }
+    }
 
     const uint32_t ks   = mtp->slot_kv_start[sess];
     const uint32_t ke   = mtp->slot_kv_end[sess];
@@ -15511,6 +15629,7 @@ bool m5_mtp_restore_slot_kv_history(M5MtpModule* mtp, uint32_t sess,
                                     const void* kv_bytes, size_t kv_nbytes,
                                     uint32_t restored_pos) {
     if (!mtp || !mtp->ready || sess >= mtp->max_batch) return false;
+    mtp->prime_state.on_invalidate(sess);
     if (kv_start == UINT32_MAX || kv_end <= kv_start || !kv_bytes || kv_nbytes == 0u ||
         kv_end > restored_pos) {
         mtp->slot_kv_start[sess] = UINT32_MAX;
@@ -15654,6 +15773,7 @@ bool m5_mtp_ingest_prefill_chunk(M5Engine* eng, M5MtpModule* mtp, uint32_t sess,
         return false;
     }
     cudaStream_t st = eng->stream;
+    if (!mtp_flush_pending_prime(eng, mtp, st, sess)) return false;
     const uint32_t H = mtp->hidden_size;
 
     if (eng->df && !install_dflash2) {
@@ -15732,6 +15852,11 @@ bool m5_mtp_ingest_ar_decode_slots(M5Engine* eng, M5MtpModule* mtp, uint32_t B,
     }
 
     cudaStream_t st = eng->stream;
+    for (uint32_t b = 0u; b < B; ++b) {
+        if (slot_ids[b] < mtp->max_batch && !mtp_flush_pending_prime(eng, mtp, st, slot_ids[b])) {
+            return false;
+        }
+    }
     std::vector<int32_t>  fb_toks;
     std::vector<uint32_t> fb_slots, fb_lanes, fb_rels;
     int32_t*  h_toks  = mtp->h_ar_toks;

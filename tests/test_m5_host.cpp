@@ -5976,6 +5976,62 @@ int test_m5_w18_vmm_page_sort() {
     return 0;
 }
 
+int test_m5_w18_b3_mtp_deferred_prime() {
+    using m5_df::M5MtpPrimeState;
+    using m5_df::MtpPrimeAction;
+
+    M5MtpPrimeState st{};
+    CHECK(st.cap == 64u && st.count == 0u && st.slot == UINT32_MAX, "initial prime state empty");
+    CHECK(st.plan_append(0u, 0u, 10u, 0u) == MtpPrimeAction::NOOP, "m_cnt==0 -> NOOP");
+    CHECK(st.plan_append(0u, 0u, 10u, 65u) == MtpPrimeAction::EAGER_DIRECT, "m_cnt > cap -> EAGER_DIRECT");
+
+    /* Contiguous DF2 cycles accumulate without flush up to cap=64 */
+    uint32_t rel = 100u;
+    for (int cyc = 0; cyc < 16; ++cyc) {
+        CHECK(st.plan_append(0u, 2u, rel, 4u) == MtpPrimeAction::APPEND, "contiguous append within cap");
+        const uint32_t off = st.prepare_append_offset(0u, 2u, rel);
+        CHECK(off == (uint32_t)(cyc * 4), "exact sequential staging offset");
+        st.commit_append(4u);
+        rel += 4u;
+    }
+    CHECK(st.count == 64u && st.base_rel == 100u && st.deferred_rows == 64u, "filled 64 rows with 0 flushes");
+
+    /* Next contiguous DF2 cycle triggers FLUSH_THEN_APPEND */
+    CHECK(st.plan_append(0u, 2u, rel, 3u) == MtpPrimeAction::FLUSH_THEN_APPEND, "overflow triggers FLUSH_THEN_APPEND");
+    st.clear();
+    CHECK(st.plan_append(0u, 2u, rel, 3u) == MtpPrimeAction::APPEND, "post-flush append succeeds");
+    CHECK(st.prepare_append_offset(0u, 2u, rel) == 0u, "offset resets to 0 after flush");
+    st.commit_append(3u);
+
+    /* Cross-slot switch (C=1 DF2 -> C=2 slot 1) triggers FLUSH_THEN_APPEND to preserve slot 0 */
+    CHECK(st.plan_append(1u, 1u, 50u, 4u) == MtpPrimeAction::FLUSH_THEN_APPEND, "cross-slot flushes previous slot");
+
+    /* Same-slot speculative rewind/truncation discards unwound suffix cleanly */
+    CHECK(st.plan_append(0u, 2u, rel + 1u, 2u) == MtpPrimeAction::APPEND, "in-range rewind stays APPEND");
+    CHECK(st.prepare_append_offset(0u, 2u, rel + 1u) == 1u, "rewind shrinks count to 1 before appending");
+    st.commit_append(2u);
+    CHECK(st.count == 3u, "rewind + append yields exact count 3");
+
+    /* Truncation & invalidation */
+    st.on_truncate(0u, rel + 2u);
+    CHECK(st.count == 2u, "on_truncate shrinks count to 2");
+    st.on_truncate(0u, rel);
+    CHECK(st.count == 0u && st.slot == UINT32_MAX, "on_truncate <= base_rel clears state");
+
+    /* Gap or lane change drops stale staging safely */
+    CHECK(st.prepare_append_offset(0u, 2u, 200u) == 0u, "stage at 200");
+    st.commit_append(5u);
+    CHECK(st.plan_append(0u, 2u, 210u, 2u) == MtpPrimeAction::DROP_AND_APPEND, "gap -> DROP_AND_APPEND");
+    CHECK(st.plan_append(0u, 3u, 205u, 2u) == MtpPrimeAction::DROP_AND_APPEND, "lane change -> DROP_AND_APPEND");
+    st.on_invalidate(1u);
+    CHECK(st.count == 5u, "invalidate other slot leaves slot 0 untouched");
+    st.on_invalidate(0u);
+    CHECK(st.count == 0u && st.slot == UINT32_MAX, "invalidate slot 0 clears state");
+
+    std::puts("[PASS] W18 Part B B3 deferred batched MTP KV priming state machine (64-row staging, cross-slot flush, rewind, invalidate)");
+    return 0;
+}
+
 } /* anonymous namespace */
 
 int main(int argc, char** argv) {
@@ -6028,6 +6084,7 @@ int main(int argc, char** argv) {
     if (rc == 0 && test_m5_w17_reasoning_replay_turns(tmp_dir) != 0)             rc = 1;
     if (rc == 0 && test_m5_w18_consolidation_and_tool_replay() != 0)             rc = 1;
     if (rc == 0 && test_m5_w18_vmm_page_sort() != 0)                             rc = 1;
+    if (rc == 0 && test_m5_w18_b3_mtp_deferred_prime() != 0)                     rc = 1;
 
     if (rc == 0 && argc == 3 && std::string(argv[1]) == "--dflash2-metadata") {
         const std::string dir(argv[2]);

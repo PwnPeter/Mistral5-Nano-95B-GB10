@@ -1184,4 +1184,105 @@ inline bool validate_weights(const sparkles::m5::M5SafetensorsReader& r, std::st
     err.clear();
     return true;
 }
+
+/* Clean-room B3: Zero-Stall Deferred Batched MTP KV Priming State Machine (MIT).
+ * Buffers accepted (token, prev_hidden) pairs emitted by verify_df2 into a 64-row (384 KiB)
+ * GPU staging buffer instead of streaming 21-41 MB of MTP eh_proj + kv_proj weights on every
+ * consecutive DFlash-2 cycle. Flushes in a single batched Tensor Core GEMM right before any
+ * MTP/DMTP/C>=2-batch draft or KV snapshot, keeping mtp_slot_pos 100% synchronized across
+ * C=1 DF2 <-> MTP and C=1 DF2 -> C>=2 batched MTP transitions with 0-ULP bit-exact KV parity. */
+enum class MtpPrimeAction : uint8_t {
+    NOOP = 0,
+    APPEND,
+    FLUSH_THEN_APPEND,
+    DROP_AND_APPEND,
+    EAGER_DIRECT
+};
+
+inline bool mtp_defer_prime_enabled() noexcept {
+    static const bool enabled = []() -> bool {
+        const char* env = std::getenv("SPARKLES_M5_MTP_DEFER_PRIME");
+        if (!env || env[0] == '\0') return true;
+        return std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0 &&
+               std::strcmp(env, "FALSE") != 0 && std::strcmp(env, "off") != 0;
+    }();
+    return enabled;
+}
+
+struct M5MtpPrimeState {
+    static constexpr uint32_t kDefaultCap = 64u;
+
+    uint32_t slot     = UINT32_MAX;
+    uint32_t lane     = 0u;
+    uint32_t base_rel = 0u;
+    uint32_t count    = 0u;
+    uint32_t cap      = kDefaultCap;
+    uint64_t deferred_enqueues = 0ull;
+    uint64_t deferred_flushes  = 0ull;
+    uint64_t deferred_rows     = 0ull;
+
+    void clear() noexcept {
+        slot     = UINT32_MAX;
+        lane     = 0u;
+        base_rel = 0u;
+        count    = 0u;
+    }
+
+    void on_invalidate(uint32_t target_slot = UINT32_MAX) noexcept {
+        if (count == 0u) return;
+        if (target_slot == UINT32_MAX || slot == target_slot) {
+            clear();
+        }
+    }
+
+    void on_truncate(uint32_t target_slot, uint32_t new_rel_end) noexcept {
+        if (count == 0u || slot != target_slot) return;
+        if (new_rel_end <= base_rel) {
+            clear();
+        } else if (new_rel_end < base_rel + count) {
+            count = new_rel_end - base_rel;
+        }
+    }
+
+    /* Decide how to stage m_cnt rows at (target_slot, target_lane, rel0).
+     * Never mutates state; caller executes any returned flush/drop, then calls commit_append(). */
+    MtpPrimeAction plan_append(uint32_t target_slot, uint32_t target_lane,
+                               uint32_t rel0, uint32_t m_cnt) const noexcept {
+        if (m_cnt == 0u) return MtpPrimeAction::NOOP;
+        if (cap == 0u || m_cnt > cap) return MtpPrimeAction::EAGER_DIRECT;
+        if (count == 0u) return MtpPrimeAction::APPEND;
+        if (slot != target_slot) return MtpPrimeAction::FLUSH_THEN_APPEND;
+        if (lane != target_lane) return MtpPrimeAction::DROP_AND_APPEND;
+        if (rel0 == base_rel + count) {
+            return (count + m_cnt <= cap) ? MtpPrimeAction::APPEND : MtpPrimeAction::FLUSH_THEN_APPEND;
+        }
+        if (rel0 >= base_rel && rel0 < base_rel + count) {
+            const uint32_t kept = rel0 - base_rel;
+            return (kept + m_cnt <= cap) ? MtpPrimeAction::APPEND : MtpPrimeAction::FLUSH_THEN_APPEND;
+        }
+        return MtpPrimeAction::DROP_AND_APPEND;
+    }
+
+    /* Update metadata after caller copied m_cnt rows into staging at returned offset. */
+    uint32_t prepare_append_offset(uint32_t target_slot, uint32_t target_lane,
+                                   uint32_t rel0) noexcept {
+        if (count > 0u && slot == target_slot && lane == target_lane &&
+            rel0 >= base_rel && rel0 < base_rel + count) {
+            count = rel0 - base_rel;
+        }
+        if (count == 0u) {
+            slot     = target_slot;
+            lane     = target_lane;
+            base_rel = rel0;
+        }
+        return count;
+    }
+
+    void commit_append(uint32_t m_cnt) noexcept {
+        count += m_cnt;
+        ++deferred_enqueues;
+        deferred_rows += m_cnt;
+    }
+};
+
 } // namespace m5_df
