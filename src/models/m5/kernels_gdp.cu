@@ -610,11 +610,20 @@ __device__ __forceinline__ void gdp_st_na_u32(void* ptr, uint32_t v, uint64_t po
  *   BEFORE griddepcontrol.wait to overlap with the predecessor kernel's tail.
  * ============================================================================ */
 
+static inline bool m5_gdp_parse_bool_env(const char* env, bool def) {
+    if (!env || env[0] == '\0') return def;
+    if (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 ||
+        std::strcmp(env, "FALSE") == 0 || std::strcmp(env, "off") == 0 ||
+        std::strcmp(env, "OFF") == 0 || std::strcmp(env, "no") == 0 ||
+        std::strcmp(env, "NO") == 0) {
+        return false;
+    }
+    return true;
+}
+
 static inline bool m5_gdp_prefill_v4_enabled() {
     static const bool enabled = []() {
-        const char* env = std::getenv("SPARKLES_M5_GDP_PREFILL_V4");
-        if (!env || env[0] == '\0') return true;
-        return std::atoi(env) != 0;
+        return m5_gdp_parse_bool_env(std::getenv("SPARKLES_M5_GDP_PREFILL_V4"), true);
     }();
     return enabled;
 }
@@ -623,17 +632,14 @@ static inline bool m5_gdp_batch_v4_enabled() {
     static const bool enabled = []() {
         const char* env = std::getenv("SPARKLES_M5_GDP_BATCH_V4");
         if (!env || env[0] == '\0') env = std::getenv("SPARKLES_M5_GDP_V4");
-        if (!env || env[0] == '\0') return true;
-        return std::atoi(env) != 0;
+        return m5_gdp_parse_bool_env(env, true);
     }();
     return enabled;
 }
 
 static inline bool m5_gdp_pdl_enabled() {
     static const bool enabled = []() {
-        const char* env = std::getenv("SPARKLES_M5_PDL");
-        if (!env || env[0] == '\0') return true;
-        return std::atoi(env) != 0;
+        return m5_gdp_parse_bool_env(std::getenv("SPARKLES_M5_PDL"), true);
     }();
     return enabled;
 }
@@ -6193,7 +6199,7 @@ void launch_gdp_prefill(
         }
     }
 
-    if (fast_shape && T >= 16u && !g_gdp_verify_ckpt.armed && !packed_for_out &&
+    if (fast_shape && T >= 16u && T < 64u && !g_gdp_verify_ckpt.armed && !packed_for_out &&
         try_launch_gdp_w16(proj_all, conv_w, A_log, dt_bias, norm_w, conv_state,
                            ssm_state, out_normed, T, n_heads, norm_eps, has_g_clamp,
                            g_clamp_val, stream)) return;

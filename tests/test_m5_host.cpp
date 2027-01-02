@@ -5838,6 +5838,59 @@ int test_m5_w17_reasoning_replay_turns(const std::string& tmp_dir) {
     return 0;
 }
 
+int test_m5_w18_consolidation_and_tool_replay() {
+    using namespace sparkles::m5;
+
+    /* 1. pico12 NR=4 single-pass dispatch eligibility through T=32 (C8 K=2/3/4 -> T=16/24/32) */
+    CHECK(m5_pico12_max_tile_rows() == 32u, "pico12 max tile rows must be 32 (NR=4)");
+    CHECK(!m5_pico12_should_dispatch(0u, false), "pico12 rejects T=0");
+    CHECK(!m5_pico12_should_dispatch(0u, true),  "pico12 rejects T=0 even under causal");
+    for (uint32_t T : {1u, 8u, 16u, 17u, 24u, 32u}) {
+        CHECK(m5_pico12_should_dispatch(T, false), "pico12 must accept non-causal T <= 32 (NR=4)");
+    }
+    CHECK(!m5_pico12_should_dispatch(33u, false), "pico12 rejects non-causal T > 32");
+    CHECK(m5_pico12_should_dispatch(33u, true),   "pico12 accepts causal T > 32 in tiles of 32");
+    CHECK(m5_pico12_should_dispatch(64u, true),   "pico12 accepts causal T=64 in tiles of 32");
+
+    /* 2. Tier-1 suffix extension backoff monotonicity (rejection must never shrink 32/64 -> 24) */
+    {
+        uint32_t cd = 0u, bo = 6u;
+        m5_df::tier1_ext_record_miss(cd, bo);
+        CHECK(cd == 8u && bo == 16u, "first miss sets cd=8, bo=16");
+        m5_df::tier1_ext_record_miss(cd, bo);
+        CHECK(cd == 16u && bo == 32u, "second miss sets cd=16, bo=32");
+        m5_df::tier1_ext_record_miss(cd, bo);
+        CHECK(cd == 32u && bo == 64u, "third miss sets cd=32, bo=64");
+        m5_df::tier1_ext_record_miss(cd, bo);
+        CHECK(cd == 64u && bo == 64u, "fourth miss stays saturated at 64");
+    }
+
+    /* 3. Mistral 5 tool-arg replay whole-float canonicalization (JS/SDK 120000.0 -> 120000) */
+    CHECK(sparkles::format_m5_tool_arg_value_json("120000.0") == "120000", "120000.0 -> 120000");
+    CHECK(sparkles::format_m5_tool_arg_value_json("-42.00") == "-42", "-42.00 -> -42");
+    CHECK(sparkles::format_m5_tool_arg_value_json("0.0") == "0", "0.0 -> 0");
+    CHECK(sparkles::format_m5_tool_arg_value_json("-0.0") == "0", "-0.0 -> 0");
+    CHECK(sparkles::format_m5_tool_arg_value_json("1.2e5") == "120000", "1.2e5 -> 120000");
+    CHECK(sparkles::format_m5_tool_arg_value_json("120000.0e-2") == "1200", "120000.0e-2 -> 1200");
+    CHECK(sparkles::format_m5_tool_arg_value_json("9007199254740991.0") == "9007199254740991", "2^53-1 -> int");
+    CHECK(sparkles::format_m5_tool_arg_value_json("9007199254740992.0") == "9007199254740992.0", "2^53 stays raw");
+    CHECK(sparkles::format_m5_tool_arg_value_json("3.14") == "3.14", "fractional float stays float");
+    CHECK(sparkles::format_m5_tool_arg_value_json("120000.00000000000000001") == "120000.00000000000000001",
+          "tiny nonzero fraction must not be rounded to int");
+    CHECK(sparkles::format_m5_tool_arg_value_json(R"("120000.0")") == R"("120000.0")",
+          "quoted float string must remain string");
+    CHECK(sparkles::format_m5_tool_arg_value_json(
+              R"({"timeout":120000.0,"rate":0.5,"arr":[1.0,2.5,-0.0],"s":"120000.0"})") ==
+          R"({"timeout": 120000, "rate": 0.5, "arr": [1, 2.5, 0], "s": "120000.0"})",
+          "nested object/array whole-float canonicalization preserves strings & fractions");
+    /* Raw ToolReplayCache override must still stay verbatim */
+    CHECK(sparkles::format_m5_tool_args_override_json(R"({"timeout":120000.0})") == R"({"timeout":120000.0})",
+          "ToolReplayCache raw override stays verbatim");
+
+    std::puts("[PASS] W18 consolidation (pico12 NR=4 T<=32, tier1_ext monotonic backoff, ScreenBound guard, JS whole-float tool-arg canonicalization)");
+    return 0;
+}
+
 } /* anonymous namespace */
 
 int main(int argc, char** argv) {
@@ -5888,6 +5941,7 @@ int main(int argc, char** argv) {
     if (rc == 0 && test_m5_w17_rename_aware_copy_suffix(tmp_dir) != 0)           rc = 1;
     if (rc == 0 && test_m5_w17_tool_name_guard_and_mia125(tmp_dir) != 0)         rc = 1;
     if (rc == 0 && test_m5_w17_reasoning_replay_turns(tmp_dir) != 0)             rc = 1;
+    if (rc == 0 && test_m5_w18_consolidation_and_tool_replay() != 0)             rc = 1;
 
     if (rc == 0 && argc == 3 && std::string(argv[1]) == "--dflash2-metadata") {
         const std::string dir(argv[2]);

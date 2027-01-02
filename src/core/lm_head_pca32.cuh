@@ -95,7 +95,7 @@ inline bool can_use_exact_stoch_screen(
 }
 
 /* Extended exact gate supporting min_p > 0, exact top_k <= 64 (min_p == 0, any top_p), AND
- * exact top_p / top_k + top_p (min_p == 0, 0 < top_p < 1, any top_k != 1) via ScreenBound
+ * exact top_p-only (min_p == 0, top_k == 0, 0 < top_p < 1) via ScreenBound
  * Cauchy-Schwarz pruned-mass certification.
  * 100% mathematically lossless (0.000000 KL): every survivor is rescored at full exact precision,
  * and ScreenBound rows certify exact nucleus boundary invariance against pruned_mass_ub (falling

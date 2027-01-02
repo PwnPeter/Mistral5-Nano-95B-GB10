@@ -80,6 +80,13 @@ inline bool m5_pico12_eligible(uint32_t rows, uint32_t cols) {
            (rows & 15u) == 0u && (cols & 127u) == 0u;
 }
 
+/* Maximum tokens per single-pass pico12 launch (NR=4 -> 4 x 8 = 32 rows, covering C8 K=2/3/4 -> T=16/24/32). */
+constexpr uint32_t m5_pico12_max_tile_rows() noexcept { return 32u; }
+
+inline bool m5_pico12_should_dispatch(uint32_t T, bool causal_tiles) noexcept {
+    return T > 0u && (T <= m5_pico12_max_tile_rows() || causal_tiles);
+}
+
 /* Split-K warps per CTA. Depends on the shape only: if T changed it, T=1 decode and T=2..16 verify would add the
  * K slices in a different order and round differently. */
 inline uint32_t m5_pico12_kw(uint32_t cols) { return std::min(8u, cols / 128u); }
@@ -866,11 +873,12 @@ inline bool try_launch_bf16_pico12(const __nv_bfloat16* X, const M5LinearWeight&
 {
     const M5Pico12Weight* P = W.pico12;
     if (!P || W.format != M5_WEIGHT_BF16 || P->src != W.data || P->rows != W.rows || P->cols != W.cols) return false;
-    if ((((uintptr_t)X) & 15u) != 0u || (T > 16u && !m5_causal_tiles(T))) return false;
+    if ((((uintptr_t)X) & 15u) != 0u || !m5_pico12_should_dispatch(T, m5_causal_tiles(T))) return false;
+    constexpr uint32_t kTile = m5_pico12_max_tile_rows();
     const size_t y_stride = (size_t)W.rows * (FP32_OUT ? sizeof(float) : sizeof(__nv_bfloat16));
-    for (uint32_t t0 = 0u; t0 < T; t0 += 16u) {
+    for (uint32_t t0 = 0u; t0 < T; t0 += kTile) {
         launch_bf16_pico12<FP32_OUT, FUSE_RELU2>(X + (size_t)t0 * W.cols, *P, static_cast<uint8_t*>(Y) + t0 * y_stride,
-                                                 std::min(T - t0, 16u), accumulate, relu2_clamp, stream);
+                                                 std::min(T - t0, kTile), accumulate, relu2_clamp, stream);
     }
     return true;
 }

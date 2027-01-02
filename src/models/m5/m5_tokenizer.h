@@ -182,4 +182,9 @@ std::string format_m5_tool_arg_value_json(std::string_view raw_val);
  * strings like "123", "true", "false", "null", "3.14", "{}", "[]"). */
 std::string format_m5_tool_arg_value_json(std::string_view raw_val, bool force_string);
 
+/* Format a raw cached/override [ARGS] payload for Mistral V15 tool-call replay:
+ * preserves valid RFC 8259 JSON verbatim (ToolReplayCache exact prefix alignment) and
+ * safely escapes malformed/non-JSON overrides as a JSON string. */
+std::string format_m5_tool_args_override_json(std::string_view raw_override);
+
 } /* namespace sparkles */

@@ -147,7 +147,7 @@ struct M5MtpModule {
     std::vector<float>    b1_ext_num_ema;          /* [max_batch] Tier-1 MTP-3+Suffix tail acceptance numerator */
     std::vector<float>    b1_ext_den_ema;          /* [max_batch] Tier-1 MTP-3+Suffix tail acceptance denominator */
     std::vector<uint32_t> b1_ext_cooldown;         /* [max_batch] cooldown rounds after weak Tier-1 tail probe */
-    std::vector<uint32_t> b1_ext_backoff;          /* [max_batch] exponential backoff (6->12->24) */
+    std::vector<uint32_t> b1_ext_backoff;          /* [max_batch] exponential backoff (6/8->16->32->64) */
     /* Wave 21A: Decoupled per-slot EMA & cooldown for B==1 K in {16, 32} linear Suffix Big-Jump */
     std::vector<float>    b1_bj_num_ema;           /* [max_batch] Big-Jump acceptance numerator */
     std::vector<float>    b1_bj_den_ema;           /* [max_batch] Big-Jump acceptance denominator */
@@ -12744,8 +12744,7 @@ bool run_slot_spec_transactional(M5Engine* eng, M5MtpModule* mtp,
                 mtp->b1_ext_den_ema[sess]  = 2.5f;
             }
             if (!eos_truncated && ext_acc == 0u) {
-                mtp->b1_ext_cooldown[sess] = mtp->b1_ext_backoff[sess];
-                mtp->b1_ext_backoff[sess]  = std::min(24u, mtp->b1_ext_backoff[sess] * 2u);
+                m5_df::tier1_ext_record_miss(mtp->b1_ext_cooldown[sess], mtp->b1_ext_backoff[sess]);
             } else if (ext_acc >= 2u) {
                 mtp->b1_ext_backoff[sess]  = 6u;
             }
