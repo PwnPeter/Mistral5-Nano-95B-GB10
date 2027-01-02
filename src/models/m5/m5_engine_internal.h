@@ -1581,11 +1581,19 @@ struct M5Engine {
     cudaStream_t     stream = nullptr;
     std::string      model_dir;
 
-    /* GPU memory accounting (supports NVLink P2P multi-GPU expert sharding for 422B Flash) */
+    /* GPU memory accounting (supports NVLink P2P multi-GPU expert sharding for 422B Flash
+     * and optional GB10 2 MiB VMM physical page-kind sorted weight slabs on dev 0). */
     struct GpuAlloc {
-        int   dev = 0;
-        void* ptr = nullptr;
+        int   dev    = 0;
+        void* ptr    = nullptr;
+        bool  is_vmm = false;
     };
+    using VmmWeightAllocFn = bool (*)(void* ctx, size_t bytes, void*& out_ptr);
+    using VmmWeightFreeFn  = void (*)(void* ctx, void* ptr);
+
+    void*                 vmm_weight_ctx      = nullptr;
+    VmmWeightAllocFn      vmm_weight_alloc_fn = nullptr;
+    VmmWeightFreeFn       vmm_weight_free_fn  = nullptr;
     std::vector<int>      peer_gpus;
     std::vector<GpuAlloc> gpu_allocs;
     size_t                gpu_bytes = 0u;
@@ -2071,17 +2079,43 @@ struct M5Engine {
         return any_active;
     }
 
-    /* Helper allocators tracked in gpu_allocs (device 0 default, or peer GPU via NVLink P2P) */
+    /* Helper allocators tracked in gpu_allocs (device 0 default, or peer GPU via NVLink P2P).
+     * Large device-0 weight slabs (>= 8 MiB) automatically use the GB10 2 MiB VMM physical
+     * page-kind sorted allocator when active, falling back transparently to cudaMalloc. */
+    bool alloc_raw_gpu_on_device(size_t bytes, int dev, void*& out_ptr, bool& out_is_vmm) {
+        out_ptr    = nullptr;
+        out_is_vmm = false;
+        if (bytes == 0u) return true;
+        if (dev == 0 && vmm_weight_ctx && vmm_weight_alloc_fn &&
+            vmm_weight_alloc_fn(vmm_weight_ctx, bytes, out_ptr) && out_ptr != nullptr) {
+            out_is_vmm = true;
+            return true;
+        }
+        if (dev != 0) cudaSetDevice(dev);
+        const cudaError_t err = cudaMalloc(&out_ptr, bytes);
+        if (dev != 0) cudaSetDevice(0);
+        return err == cudaSuccess && out_ptr != nullptr;
+    }
+
+    void free_raw_gpu_on_device(int dev, void* ptr, bool is_vmm) {
+        if (!ptr) return;
+        if (is_vmm && vmm_weight_ctx && vmm_weight_free_fn) {
+            vmm_weight_free_fn(vmm_weight_ctx, ptr);
+            return;
+        }
+        if (dev != 0) cudaSetDevice(dev);
+        cudaFree(ptr);
+        if (dev != 0) cudaSetDevice(0);
+    }
+
     template <typename T>
     T* alloc_gpu_on_device(size_t count, int dev) {
         if (count == 0u) return nullptr;
         void* p = nullptr;
+        bool is_vmm = false;
         const size_t bytes = count * sizeof(T);
-        if (dev != 0) cudaSetDevice(dev);
-        const cudaError_t err = cudaMalloc(&p, bytes);
-        if (dev != 0) cudaSetDevice(0);
-        if (err != cudaSuccess) return nullptr;
-        gpu_allocs.push_back(GpuAlloc{dev, p});
+        if (!alloc_raw_gpu_on_device(bytes, dev, p, is_vmm)) return nullptr;
+        gpu_allocs.push_back(GpuAlloc{dev, p, is_vmm});
         gpu_bytes += bytes;
         return static_cast<T*>(p);
     }

@@ -3,7 +3,9 @@
  * (Nano & Flash — NemotronShortcut architecture).
  */
 
+#define SPARKLES_VMM_PAGE_SORT_IMPL
 #include "core/vmm_slab.h"
+#include "core/vmm_page_sort.h"
 #include "m5_common.cuh"
 #include "m5_engine_internal.h"
 #include "m5_dflash2.h"
@@ -2538,6 +2540,23 @@ M5Engine* m5_engine_create(const char* model_dir,
         return nullptr;
     }
 
+    /* Probe GB10 2 MiB LPDDR5X physical page-kind bimodal spread before allocating weights.
+     * Fails closed (< 4% spread or non-VMM GPU) cleanly back to cudaMalloc with 0 overhead. */
+    {
+        auto* page_sort = new sparkles::VmmPageKindAllocator();
+        if (page_sort->init(0, eng->stream)) {
+            eng->vmm_weight_ctx = page_sort;
+            eng->vmm_weight_alloc_fn = [](void* ctx, size_t bytes, void*& out_ptr) -> bool {
+                return static_cast<sparkles::VmmPageKindAllocator*>(ctx)->alloc_sorted(bytes, out_ptr);
+            };
+            eng->vmm_weight_free_fn = [](void* ctx, void* ptr) {
+                (void)static_cast<sparkles::VmmPageKindAllocator*>(ctx)->release_ptr(ptr);
+            };
+        } else {
+            delete page_sort;
+        }
+    }
+
     /* Probe NVLink P2P peer GPUs (enables 2x B200 expert sharding for 422B M5 Flash). */
     eng->peer_gpus.push_back(0);
     int num_gpus = 0;
@@ -3318,13 +3337,16 @@ M5Engine* m5_engine_create(const char* model_dir,
         }
         return 0;
     };
-    auto replace_alloc_ptr = [&](const void* old_ptr, void* new_ptr) {
+    auto replace_alloc_ptr = [&](const void* old_ptr, void* new_ptr, bool new_is_vmm) -> bool {
         for (M5Engine::GpuAlloc& a : eng->gpu_allocs) {
             if (a.ptr == old_ptr) {
-                a.ptr = new_ptr;
-                return;
+                const bool old_vmm = a.is_vmm;
+                a.ptr    = new_ptr;
+                a.is_vmm = new_is_vmm;
+                return old_vmm;
             }
         }
+        return false;
     };
 
     struct PendingOverlapColTr {
@@ -3337,8 +3359,10 @@ M5Engine* m5_engine_create(const char* model_dir,
     };
     std::vector<PendingOverlapColTr> overlap_tr;
     uint32_t ov_n_exp = 0u, ov_d_lat = 0u, ov_h_exp = 0u;
-    uint8_t* ov_cur_dst_w = nullptr;
-    uint8_t* ov_cur_dst_s = nullptr;
+    uint8_t* ov_cur_dst_w     = nullptr;
+    uint8_t* ov_cur_dst_s     = nullptr;
+    bool     ov_cur_dst_w_vmm = false;
+    bool     ov_cur_dst_s_vmm = false;
     if (m5_sparse_fc2_enabled()) {
         for (uint32_t l = 0u; l < c.num_hidden_layers; ++l) {
             const M5LayerWeights& lw = eng->layers[l];
@@ -3368,11 +3392,20 @@ M5Engine* m5_engine_create(const char* model_dir,
         if (!overlap_tr.empty()) {
             const size_t w_bytes = overlap_tr[0].rem_w;
             const size_t s_bytes = overlap_tr[0].rem_s;
-            if (cudaMalloc(&ov_cur_dst_w, w_bytes) != cudaSuccess ||
-                cudaMalloc(&ov_cur_dst_s, s_bytes) != cudaSuccess) {
-                if (ov_cur_dst_w) { cudaFree(ov_cur_dst_w); ov_cur_dst_w = nullptr; }
-                if (ov_cur_dst_s) { cudaFree(ov_cur_dst_s); ov_cur_dst_s = nullptr; }
+            void* pw = nullptr;
+            void* ps = nullptr;
+            if (!eng->alloc_raw_gpu_on_device(w_bytes, 0, pw, ov_cur_dst_w_vmm) ||
+                !eng->alloc_raw_gpu_on_device(s_bytes, 0, ps, ov_cur_dst_s_vmm)) {
+                if (pw) eng->free_raw_gpu_on_device(0, pw, ov_cur_dst_w_vmm);
+                if (ps) eng->free_raw_gpu_on_device(0, ps, ov_cur_dst_s_vmm);
+                ov_cur_dst_w = nullptr;
+                ov_cur_dst_s = nullptr;
+                ov_cur_dst_w_vmm = false;
+                ov_cur_dst_s_vmm = false;
                 overlap_tr.clear();
+            } else {
+                ov_cur_dst_w = static_cast<uint8_t*>(pw);
+                ov_cur_dst_s = static_cast<uint8_t*>(ps);
             }
         }
     }
@@ -3398,13 +3431,15 @@ M5Engine* m5_engine_create(const char* model_dir,
                 sparkles::m5::launch_m5_transpose_mxfp4_down_to_col(
                     src_w, src_s, ov_cur_dst_w, ov_cur_dst_s,
                     ov_n_exp, ov_d_lat, ov_h_exp, eng->stream);
-                replace_alloc_ptr(src_w, ov_cur_dst_w);
-                replace_alloc_ptr(src_s, ov_cur_dst_s);
+                const bool old_w_vmm = replace_alloc_ptr(src_w, ov_cur_dst_w, ov_cur_dst_w_vmm);
+                const bool old_s_vmm = replace_alloc_ptr(src_s, ov_cur_dst_s, ov_cur_dst_s_vmm);
                 ex.down_data      = ov_cur_dst_w;
                 ex.down_scale     = ov_cur_dst_s;
                 ex.down_col_major = true;
                 ov_cur_dst_w      = src_w;
                 ov_cur_dst_s      = src_s;
+                ov_cur_dst_w_vmm  = old_w_vmm;
+                ov_cur_dst_s_vmm  = old_s_vmm;
                 p.done            = true;
             }
             break;
@@ -3412,8 +3447,16 @@ M5Engine* m5_engine_create(const char* model_dir,
     });
     if (ov_cur_dst_w || ov_cur_dst_s) {
         cudaStreamSynchronize(eng->stream);
-        if (ov_cur_dst_w) { cudaFree(ov_cur_dst_w); ov_cur_dst_w = nullptr; }
-        if (ov_cur_dst_s) { cudaFree(ov_cur_dst_s); ov_cur_dst_s = nullptr; }
+        if (ov_cur_dst_w) {
+            eng->free_raw_gpu_on_device(0, ov_cur_dst_w, ov_cur_dst_w_vmm);
+            ov_cur_dst_w = nullptr;
+            ov_cur_dst_w_vmm = false;
+        }
+        if (ov_cur_dst_s) {
+            eng->free_raw_gpu_on_device(0, ov_cur_dst_s, ov_cur_dst_s_vmm);
+            ov_cur_dst_s = nullptr;
+            ov_cur_dst_s_vmm = false;
+        }
     }
     if (!copy_ok) {
         std::fprintf(stderr, "[m5_engine] bulk weight transfer failed (cuda=%s)\n", cudaGetErrorString(cudaGetLastError()));
@@ -3489,13 +3532,18 @@ M5Engine* m5_engine_create(const char* model_dir,
                 }
             }
 
-            uint8_t* tmp_w_orig = nullptr;
-            uint8_t* tmp_s_orig = nullptr;
+            void* tmp_w_raw = nullptr;
+            void* tmp_s_raw = nullptr;
+            bool  tmp_w_vmm = false;
+            bool  tmp_s_vmm = false;
             const bool full_alloc_ok =
-                (cudaMalloc(&tmp_w_orig, w_bytes) == cudaSuccess) &&
-                (cudaMalloc(&tmp_s_orig, s_bytes) == cudaSuccess);
+                eng->alloc_raw_gpu_on_device(w_bytes, k.dev, tmp_w_raw, tmp_w_vmm) &&
+                eng->alloc_raw_gpu_on_device(s_bytes, k.dev, tmp_s_raw, tmp_s_vmm);
+            uint8_t* tmp_w_orig = static_cast<uint8_t*>(tmp_w_raw);
+            uint8_t* tmp_s_orig = static_cast<uint8_t*>(tmp_s_raw);
 
             if (full_alloc_ok) {
+                if (k.dev != 0) cudaSetDevice(k.dev);
                 uint8_t* cur_dst_w = tmp_w_orig;
                 uint8_t* cur_dst_s = tmp_s_orig;
                 for (uint32_t l : grp_layers[gi]) {
@@ -3513,13 +3561,14 @@ M5Engine* m5_engine_create(const char* model_dir,
                 }
                 cudaStreamSynchronize(tr_stream);
                 /* Replace the last layer's original (now unused) pointer in gpu_allocs with tmp_*_orig, then free it. */
-                replace_alloc_ptr(cur_dst_w, tmp_w_orig);
-                replace_alloc_ptr(cur_dst_s, tmp_s_orig);
-                cudaFree(cur_dst_w);
-                cudaFree(cur_dst_s);
+                const bool old_w_vmm = replace_alloc_ptr(cur_dst_w, tmp_w_orig, tmp_w_vmm);
+                const bool old_s_vmm = replace_alloc_ptr(cur_dst_s, tmp_s_orig, tmp_s_vmm);
+                eng->free_raw_gpu_on_device(k.dev, cur_dst_w, old_w_vmm);
+                eng->free_raw_gpu_on_device(k.dev, cur_dst_s, old_s_vmm);
             } else {
-                if (tmp_w_orig) cudaFree(tmp_w_orig);
-                if (tmp_s_orig) cudaFree(tmp_s_orig);
+                if (tmp_w_orig) eng->free_raw_gpu_on_device(k.dev, tmp_w_orig, tmp_w_vmm);
+                if (tmp_s_orig) eng->free_raw_gpu_on_device(k.dev, tmp_s_orig, tmp_s_vmm);
+                if (k.dev != 0) cudaSetDevice(k.dev);
                 /* Low-VRAM fallback: chunked 64-expert in-place transpose (~106 MiB transient scratch). */
                 const uint32_t chunk_e = std::min(k.n_exp, 64u);
                 const size_t cw_bytes = (size_t)chunk_e * (size_t)k.d_lat * (size_t)(k.h_exp >> 1);
@@ -3553,6 +3602,18 @@ M5Engine* m5_engine_create(const char* model_dir,
             if (peer_stream) cudaStreamDestroy(peer_stream);
             if (k.dev != 0) cudaSetDevice(0);
         }
+    }
+
+    /* Immediately flush all transient 2 MiB VMM page-sort probe handles (0 MiB steady-state tax). */
+    if (eng->vmm_weight_ctx) {
+        auto* ps = static_cast<sparkles::VmmPageKindAllocator*>(eng->vmm_weight_ctx);
+        const sparkles::VmmPageSortStats st_ps = ps->stats();
+        ps->flush_pool();
+        eng->vmm_weight_alloc_fn = nullptr; /* Keep vmm_weight_free_fn live for teardown */
+        std::fprintf(stderr,
+                     "[m5_vmm_sort] spread=%.1f%% probed=%zu (fast=%zu slow=%zu) mapped=%zu slabs (%.1f MiB) fallback=%zu\n",
+                     st_ps.spread_pct, st_ps.pages_probed, st_ps.pages_fast, st_ps.pages_slow,
+                     st_ps.mapped_slabs, (double)st_ps.mapped_bytes / (1024.0 * 1024.0), st_ps.fallback_slabs);
     }
 
     eng->num_attn_layers = next_attn;
@@ -4103,11 +4164,16 @@ void m5_engine_free(M5Engine* eng) {
     }
     for (const M5Engine::GpuAlloc& a : eng->gpu_allocs) {
         if (!a.ptr) continue;
-        if (a.dev != 0) cudaSetDevice(a.dev);
-        cudaFree(a.ptr);
+        eng->free_raw_gpu_on_device(a.dev, a.ptr, a.is_vmm);
     }
     cudaSetDevice(0);
     eng->gpu_allocs.clear();
+    if (eng->vmm_weight_ctx) {
+        delete static_cast<sparkles::VmmPageKindAllocator*>(eng->vmm_weight_ctx);
+        eng->vmm_weight_ctx      = nullptr;
+        eng->vmm_weight_alloc_fn = nullptr;
+        eng->vmm_weight_free_fn  = nullptr;
+    }
     if (eng->stream) { cudaStreamDestroy(eng->stream); eng->stream = nullptr; }
     delete eng;
 }

@@ -15,6 +15,7 @@
 #include "m5_route_layout.h"
 #include "m5_dflash2.h"
 #include "m5_pico12.cuh"
+#include "core/vmm_page_sort.h"
 #include "m5_safetensors.h"
 #include "m5_tokenizer.h"
 #include "m5_vision.h"
@@ -5912,6 +5913,69 @@ int test_m5_w18_consolidation_and_tool_replay() {
     return 0;
 }
 
+int test_m5_w18_vmm_page_sort() {
+    /* 1. Bimodal GB10 LPDDR5X latencies (~8.5% spread): must pass gate & partition cleanly */
+    {
+        std::vector<float> ms;
+        for (int i = 0; i < 16; ++i) {
+            ms.push_back(0.080f + 0.0002f * (float)(i % 4)); /* fast kind */
+            ms.push_back(0.088f + 0.0002f * (float)(i % 4)); /* slow kind (~10% spread) */
+        }
+        std::vector<uint8_t> kinds;
+        float spread = 0.0f, p50 = 0.0f;
+        CHECK(sparkles::classify_page_latencies(ms, 4.0f, kinds, spread, &p50),
+              "bimodal 10% spread must activate page-kind sort");
+        CHECK(spread >= 8.0f && kinds.size() == 32u, "spread >= 8% and 32 classifications");
+        size_t n0 = 0u, n1 = 0u;
+        for (size_t i = 0u; i < kinds.size(); ++i) {
+            if ((i & 1u) == 0u) CHECK(kinds[i] == 0u, "even fast samples -> bucket 0");
+            else                CHECK(kinds[i] == 1u, "odd slow samples -> bucket 1");
+            if (kinds[i] == 0u) ++n0; else ++n1;
+        }
+        CHECK(n0 == 16u && n1 == 16u, "balanced 16/16 fast/slow split");
+    }
+
+    /* 2. Flat discrete-GPU HBM/GDDR timings (< 4% spread): fail-closed fallback */
+    {
+        std::vector<float> flat(32u, 0.050f);
+        for (size_t i = 0u; i < flat.size(); ++i) flat[i] += 0.00003f * (float)i; /* ~1.8% spread */
+        std::vector<uint8_t> kinds;
+        float spread = 0.0f;
+        CHECK(!sparkles::classify_page_latencies(flat, 4.0f, kinds, spread),
+              "flat < 4% spread must fail closed back to cudaMalloc");
+        CHECK(spread > 0.0f && spread < 4.0f && kinds.empty(), "flat spread recorded and kinds cleared");
+    }
+
+    /* 3. Degenerate / invalid samples (< 8 samples, zero, NaN, all-identical): fail-closed */
+    {
+        std::vector<uint8_t> kinds;
+        float spread = 0.0f;
+        CHECK(!sparkles::classify_page_latencies({0.08f, 0.10f, 0.08f, 0.10f}, 4.0f, kinds, spread),
+              "< 8 samples must fail closed");
+        std::vector<float> bad_nan(16u, 0.08f);
+        bad_nan[3] = std::nanf("");
+        CHECK(!sparkles::classify_page_latencies(bad_nan, 4.0f, kinds, spread),
+              "NaN timing must fail closed");
+        std::vector<float> all_eq(16u, 0.08f);
+        CHECK(!sparkles::classify_page_latencies(all_eq, 0.0f, kinds, spread),
+              "identical samples (empty slow bucket) must fail closed even at 0% threshold");
+    }
+
+    /* 4. Homogeneous bucket selector: alternates cleanly & never mixes buckets */
+    {
+        uint32_t rr = 0u;
+        CHECK(sparkles::pick_weight_page_bucket(8u, 16u, 16u, rr) == 0, "first balanced pick -> 0");
+        CHECK(sparkles::pick_weight_page_bucket(8u, 16u, 16u, rr) == 1, "second balanced pick -> 1");
+        CHECK(sparkles::pick_weight_page_bucket(8u, 4u, 12u, rr) == 1, "only bucket 1 satisfies 8 pages");
+        CHECK(sparkles::pick_weight_page_bucket(8u, 12u, 4u, rr) == 0, "only bucket 0 satisfies 8 pages");
+        CHECK(sparkles::pick_weight_page_bucket(8u, 7u, 7u, rr) == -1, "neither fits -> -1 (no mixing!)");
+        CHECK(sparkles::pick_weight_page_bucket(0u, 16u, 16u, rr) == -1, "0 pages rejected");
+    }
+
+    std::puts("[PASS] W18 Part B A5 GB10 2 MiB VMM physical page-kind classification & homogeneous bucket balancing");
+    return 0;
+}
+
 } /* anonymous namespace */
 
 int main(int argc, char** argv) {
@@ -5963,6 +6027,7 @@ int main(int argc, char** argv) {
     if (rc == 0 && test_m5_w17_tool_name_guard_and_mia125(tmp_dir) != 0)         rc = 1;
     if (rc == 0 && test_m5_w17_reasoning_replay_turns(tmp_dir) != 0)             rc = 1;
     if (rc == 0 && test_m5_w18_consolidation_and_tool_replay() != 0)             rc = 1;
+    if (rc == 0 && test_m5_w18_vmm_page_sort() != 0)                             rc = 1;
 
     if (rc == 0 && argc == 3 && std::string(argv[1]) == "--dflash2-metadata") {
         const std::string dir(argv[2]);
